@@ -1,0 +1,271 @@
+# Architectural Decisions
+
+Each decision records what was chosen, why, and what would make us revisit it.
+Decisions marked **Accepted** are in force; **Proposed** ones are planned with the
+Milestone that implements them.
+
+---
+
+## D-001 — Base the port on upstream `ButterscotchRunner/Butterscotch`, not the old fork
+
+**Status:** Accepted (Milestone 1)
+
+**Decision:** The working repository is a clone of `ButterscotchRunner/Butterscotch`.
+Upstream `main` is checked out on branch `xbox360`, preserving upstream history.
+`ceilingtilefan/Butterscotch-360` is a read-only reference clone outside the repository.
+
+**Pinned revision:** `af7f70188d128815ca7ed8c52f9e93fb8d939d39`
+(2026-11-14, "speed up wuffs decoding further, fix gmqoz decoding falling back to bzip2 a lot (#672)").
+
+**Why:** The task is to track the current runner, including its parser, VM, WAD-version
+support and renderer interface. The old fork predates all of that and its D3D9-oriented
+architecture is explicitly out of scope.
+
+**Consequence:** Xbox-specific code lives in new, clearly separated directories. Upstream
+files are modified only where the current architecture requires a platform hook, and every
+such patch is listed in `docs/ARCHITECTURE.md` ("Upstream modifications").
+
+---
+
+## D-002 — xSDK is a pinned external dependency
+
+**Status:** Accepted (Milestone 1)
+
+**Decision:** xSDK is not vendored into the Butterscotch tree. The build consumes an
+external xSDK checkout through its own CMake toolchain file. The required revision is
+recorded here and in `docs/PORTING_STATUS.md`; the update procedure is in
+`docs/ARCHITECTURE.md`.
+
+**Pinned revision:** `ade2c81d914634834d77394c5d9f8c4575f395bc`
+(2026-11-14).
+
+**Why:** xSDK ships its own toolchain, `libxsdk.a`, shader tooling and packaging scripts.
+Copying it into the game repository would make both projects harder to update and would
+hide which xSDK revision a build used.
+
+**Revisit if:** xSDK begins publishing versioned releases with a stable ABI, at which
+point pinning a release tag instead of a commit is preferable.
+
+---
+
+## D-003 — Use the modern platform model (`main.c` + `loop()`), not the legacy `ps2` model
+
+**Status:** Accepted (Milestone 1)
+
+**Decision:** `PLATFORM=xbox360` follows the same model as `src/switch` and `src/vita`:
+the platform backend provides `main()` (which parses/constructs `CommandLineArgs` and
+calls `loop()` from `src/loop.c`) and the `platform*` functions declared in
+`src/platformdefs.h`. `src/loop.c` stays in the build and continues to own DataWin
+loading, VM creation, the Renderer/AudioSystem choice, the Runner and the frame loop.
+
+**Why:** Upstream documents `ps2`, `ps3` and `android` as legacy ("This list should
+NEVER grow"). Those platforms remove `src/loop.c` and duplicate the whole startup and
+main loop. Following that model would fork the engine and make upstream updates
+expensive.
+
+**Consequence:** The Xbox 360 backend must not re-implement game loading. Anything
+xSDK-specific is reached through the platform functions, the Renderer vtable and the
+AudioSystem vtable.
+
+---
+
+## D-004 — Add a native renderer enum value and one renderer-creation hook
+
+**Status:** Accepted (Milestone 1, implemented with Milestone 3)
+
+**Decision:** Add `XBOX360` to `enum GraphicsAPI` in `src/platformdefs.h`, guarded so
+other builds are unaffected, and add the corresponding branch in `src/loop.c`'s renderer
+selection. The renderer is created by `X360Renderer_create()` in `src/xbox360/`.
+
+`src/loop.c` currently hard-codes per-renderer texture preloading (`GLRenderer_ensureTextureLoaded`
+/ `GLLegacyRenderer_ensureTextureLoaded`). A platform upload hook is added for the Xbox
+renderer in the same block, so eager texture loading keeps working.
+
+**Why:** `loop.c` is shared, but renderer selection is genuinely a platform concern.
+A single enum value plus a creation branch is the smallest patch that preserves upstream
+behaviour. The alternative — a separate main loop — was rejected in D-003.
+
+**Upstream note:** This patch is a candidate for an upstream abstraction (a renderer
+factory), but it is kept minimal until the port proves the interface.
+
+---
+
+## D-005 — Rendering is eDRAM-based and every frame is resolved
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** The renderer follows the Xenos model directly:
+
+1. `xsdk_present_begin()` returns the address of the next front buffer (1280x720;
+   letterboxed on 4:3 by xSDK).
+2. Drawing goes to an eDRAM colour target with an optional depth buffer.
+3. Transparent/ordered drawing is done in eDRAM with blending enabled.
+4. `xsdk_gpu_resolve()` copies the target into that front buffer and clears eDRAM.
+
+Off-screen surfaces are tiled `XSDK_FORMAT_A8R8G8B8` textures filled by
+`xsdk_gpu_resolve_texture()`. Reading a surface or the screen uses
+`xsdk_texture_download_rows()` only when the engine explicitly asks for pixels
+(`surface_get_pixels`), never per frame.
+
+**Why:** There is no framebuffer the CPU writes. Xenos only presents what a resolve
+copies out of eDRAM. Pretending otherwise would produce a black or stale screen.
+
+**Consequence:** Changing render targets mid-frame ends the current eDRAM pass. The
+renderer must flush batched geometry, resolve the outgoing target, then re-establish
+target, depth state, shaders, literals and texture slot 0, because a resolve invalidates
+them (xSDK `docs/GUIDE.md`, "Textures, render targets and resolves").
+
+---
+
+## D-006 — No OpenGL layer, no D3D9 compatibility layer
+
+**Status:** Accepted
+
+**Decision:** `ENABLE_LEGACY_GL` and `ENABLE_MODERN_GL` are forced `OFF` for
+`PLATFORM=xbox360`, and no `vendor/glad`, GLFW, SDL or GLES code is linked. The Xenos
+renderer implements `src/renderer.h` directly.
+
+**Why:** The task forbids D3D9 as the graphics architecture, and there is no OpenGL
+implementation for the Xbox 360 in this toolchain. A translation layer would add an
+untestable failure surface.
+
+**Consequence:** GameMaker GLSL shaders cannot be passed through. They need conversion
+to xSDK's shader pipeline (see D-007).
+
+---
+
+## D-007 — Shaders: built-in shader pairs ahead of time; GameMaker shaders are a staged feature
+
+**Status:** Proposed (Milestone 4, partial by design)
+
+**Decision:**
+- The renderer's own sprite, tile, text and primitive pipelines use GLSL sources
+  compiled at build time with `xsdk_add_shaders()`. They are not generated at runtime.
+- GameMaker shader assets (`gpu_set_shader`, `shader_set`, uniforms, samplers) require
+  translating the game's GLSL/GLSL ES source into xSDK's supported GLSL subset, then
+  compiling it. This is investigated in Milestone 4.
+- Until a shader is successfully compiled, `gpuSetShader` logs the shader name and the
+  reason once, and the draw is rejected rather than silently drawn with a default shader.
+
+**Why:** xSDK's shader compiler (xost) accepts a documented subset of GLSL 4.50 and
+shader-model-3 HLSL, not arbitrary GLSL ES 1.0 from GameMaker. Pretending every game
+shader works would be a false compatibility claim; silently substituting a white texture
+or the default shader is explicitly forbidden by the porting specification.
+
+**Revisit if:** xost gains a GLSL ES front end, or a reliable transpiler is added.
+
+---
+
+## D-008 — Audio: xSDK render driver plus a dedicated bounded mixer/feeder
+
+**Status:** Proposed (Milestone 6)
+
+**Decision:** Implement `AudioSystem` (`src/audio_system.h`) backed by
+`xsdk_audio_open/next_frame/queue_frame`:
+
+- Decoding (OGG via upstream `stb_vorbis`, WAV via the existing parsers) happens on the
+  engine/audio thread, never in xSDK's callback.
+- One feeder thread waits in `xsdk_audio_next_frame()`, mixes the active voices into the
+  256-sample, 6-channel, 48 kHz float frame, applies gain/fades, and queues it.
+- Sample-rate conversion is done by the mixer with a bounded per-voice state. Source
+  rates other than 48 kHz must be resampled, not replayed at the wrong speed.
+- The number of frames ahead is fixed at open time (default 8, i.e. ~43 ms); the queue
+  never grows without bound.
+- Missing/underrun frames are explicit silence and are counted; xSDK stats
+  (`silent`, `fewest_queued`, `longest_wait_us`) are exposed in diagnostics.
+
+**Why:** xSDK's audio callback is a kernel thread and must stay short. Decoding or
+allocating there would cause dropouts. The old port's wrong playback speed is
+specifically called out as a regression to avoid, so rate conversion is part of the
+design rather than an afterthought.
+
+---
+
+## D-009 — Filesystem: upstream `OverlayFileSystem` over xSDK path semantics
+
+**Status:** Proposed (Milestone 5)
+
+**Decision:** Keep upstream `OverlayFileSystem` (game directory plus save overlay) and
+its `FileSystem` vtable. Implement the backend with newlib/POSIX calls that xSDK
+provides, rooted at `game:\` (title directory). Writes and saves go to the same overlay
+directory that upstream uses; on console the save location is chosen explicitly
+(`game:\` is read-only on a disc, so a writable drive such as `hdd:` is used and
+documented per deployment).
+
+**Why:** The parser and VM expect the existing file abstraction. xSDK already supplies
+`open/read/write/stat/opendir` and drives (`game:`, `hdd:`, `usb:`, `dvd:`), so a second
+filesystem layer is unnecessary.
+
+**Open question:** exact save-folder default for disc vs. HDD deployments; resolved in
+Milestone 5 with the launcher layout.
+
+---
+
+## D-010 — All WAD versions stay enabled; desktop-only features are compile-time disabled
+
+**Status:** Accepted (Milestone 1)
+
+**Decision:** `ENABLE_WAD14`, `ENABLE_WAD16`, `ENABLE_WAD17` stay `ON` unless a measured
+size problem forces a single-version build. For `PLATFORM=xbox360`:
+`ENABLE_LEGACY_GL=OFF`, `ENABLE_MODERN_GL=OFF`, `VIDEO_BACKEND=none`,
+`ENABLE_FILE_PICKER=OFF`, and the VM tracing/profiler defaults are `OFF` in Release
+(available in Debug).
+
+**Why:** WAD version support is the core compatibility surface (Undertale 1.08 uses
+WAD16; DELTARUNE data is used as a parser regression). Removing it to save binary size
+before measuring would be an unjustified compatibility cut.
+
+**Consequence:** The link must not pull in GL, GLAD, FFmpeg, tinyfd or desktop audio.
+
+---
+
+## D-011 — Physics stays upstream
+
+**Status:** Accepted (Milestone 1)
+
+**Decision:** Build upstream Box2D as it does today (`ENABLE_PHYSICS`), with its existing
+`-fno-fast-math -ffp-contract=off` flags, unless cross-compilation proves it impossible.
+No physics rewrite.
+
+**Why:** Physics behaviour is part of compatibility, and Box2D is portable C.
+
+---
+
+## D-012 — Unsupported operations fail loudly, once
+
+**Status:** Accepted
+
+**Decision:** Every renderer/audio/filesystem entry point that cannot yet do the right
+thing either returns an honest failure (`false`, `0`, `-1`) or logs a single, rate-limited
+diagnostic naming the operation. No function reports success while doing nothing.
+
+**Why:** Required by the porting specification and by basic debugging sanity: a silent
+no-op turns a missing feature into an unexplained visual or gameplay bug.
+
+---
+
+## D-013 — Frame pacing comes from `xsdk_present_begin`
+
+**Status:** Accepted (Milestone 2)
+
+**Decision:** Do not implement a custom vblank loop. `platformSwapBuffers()` ends the
+frame with `xsdk_present_end()`; the next `platformSwapBuffers()`/frame begins with
+`xsdk_present_begin()`, which blocks until a front buffer is free. `platformSleepUntil`
+uses `clock_gettime(CLOCK_MONOTONIC)` + `nanosleep` for the engine's own pacing.
+
+**Why:** xSDK owns the display, the scaler and vblank pacing. A second timing mechanism
+would fight it and is exactly the class of bug the specification warns about.
+
+---
+
+## D-014 — Threads: one drawing thread, one audio feeder, explicit placement
+
+**Status:** Proposed (Milestones 2 and 6)
+
+**Decision:** The main thread owns the VM, input, renderer and all GPU calls, as xSDK
+requires. The audio feeder is a separate thread created with an explicit stack size and
+placed away from the main thread's hardware thread so a long frame cannot starve audio.
+No other threads are created by the port.
+
+**Why:** xSDK's GPU layer is not thread-safe; the audio feeder must run independently to
+avoid underruns. Thread placement is one of the platform's documented capabilities.

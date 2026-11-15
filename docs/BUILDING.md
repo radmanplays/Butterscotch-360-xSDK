@@ -1,0 +1,100 @@
+# Building the Xbox 360 Port
+
+Commands are written for a POSIX shell. On Termux, `$HOME` is inside the app sandbox;
+the examples use `$HOME/ref`.
+
+## 1. Prerequisites
+
+- xSDK's toolchain for `powerpc-xsdk-elf` (binutils 2.47, GCC 15.3.0, newlib
+  4.6.0.20260123), built by xSDK's `tools/toolchain/build.sh` and installed to
+  `$HOME/xsdk-gcc` by default.
+- xSDK at the pinned revision, built once so that `build/libxsdk.a` exists.
+- CMake 3.25+ and Ninja.
+- For titles with GLSL/HLSL shaders: `glslang` (and `glslang-xenon` for HLSL) plus
+  xSDK's xost build, `build/host/libxsc.so`.
+
+```sh
+git clone https://github.com/xenosworks/xsdk "$HOME/ref/xsdk"
+git -C "$HOME/ref/xsdk" checkout ade2c81d914634834d77394c5d9f8c4575f395bc
+
+# Toolchain (long; see xSDK docs/GETTING_STARTED.md for host requirements).
+PREFIX="$HOME/xsdk-gcc" WORK="$HOME/xsdk-gcc-work" JOBS=3 \
+    bash "$HOME/ref/xsdk/tools/toolchain/build.sh"
+
+# xSDK itself: produces build/libxsdk.a.
+make -C "$HOME/ref/xsdk" -j4
+```
+
+## 2. Milestone 1 probe (no Butterscotch engine code)
+
+This is what `PLATFORM=xbox360` builds until the Xenos renderer is wired in. It opens the
+GPU and display, resolves a cleared frame, reads a pixel back, and logs PASS/FAIL.
+
+```sh
+cmake -S . -B build-xbox360 -G Ninja \
+  -DPLATFORM=xbox360 \
+  -DCMAKE_TOOLCHAIN_FILE="$HOME/ref/xsdk/cmake/xsdk.cmake" \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-xbox360
+# -> build-xbox360/xbox360_probe.xex
+```
+
+Deploy the `.xex` and its log to a writable drive the console can see. xSDK writes
+`<title>.log` (here `xbox360_probe.log`) next to the executable on `game:\`; with
+`net_log.txt` beside the `.xex`, xSDK streams the same lines to `tools/net_log.py` on a
+PC. See xSDK `docs/GETTING_STARTED.md`.
+
+The probe exits after 180 frames or when Back is pressed. Its exit status is 0 only if
+every check passed; the last log line reports the counts.
+
+## 3. Full engine (not enabled yet)
+
+The full target is gated while the renderer and audio backend are being written:
+
+```sh
+cmake -S . -B build-xbox360 -G Ninja \
+  -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DCMAKE_TOOLCHAIN_FILE="$HOME/ref/xsdk/cmake/xsdk.cmake" \
+  -DCMAKE_BUILD_TYPE=Release
+```
+
+Do not expect this to link yet. `docs/PORTING_STATUS.md` records the exact state.
+
+## 4. Host sanity build (no console toolchain)
+
+This checks that the shared engine and the new CMake branches still configure and compile
+for a desktop target. It uses the no-op renderer and no video, so no GL/FFmpeg is needed.
+
+```sh
+cmake -S . -B build-host -G Ninja \
+  -DBACKEND=noop -DENABLE_NOOP_RENDERER=ON \
+  -DENABLE_LEGACY_GL=OFF -DENABLE_MODERN_GL=OFF \
+  -DVIDEO_BACKEND=none -DCMAKE_BUILD_TYPE=Release
+cmake --build build-host -j4
+```
+
+## 5. Debug and Release
+
+- `CMAKE_BUILD_TYPE=Release`: optimised, assertions and VM tracing off by default.
+- `CMAKE_BUILD_TYPE=Debug`: keeps diagnostics. Console stack traces are limited; the log
+  is the primary tool.
+- `-DWERROR=ON` turns warnings into errors for CI-style checks.
+
+## 6. Reading results
+
+- Console log: `<title>.log` in the title's directory (`game:\`).
+- The probe prints `PASS`/`FAIL` lines and `probe: checks: N passed, M failed`.
+- A failed `xsdk_present_begin` with `0xC00000B5` means the GPU stopped responding; see
+  xSDK `docs/PITFALLS.md`.
+- The port logs its pinned Butterscotch/xSDK revisions at startup.
+
+## 7. Clean rebuild of the toolchain
+
+Changing xSDK's toolchain patches or options requires deleting the install and work tree,
+as xSDK documents:
+
+```sh
+rm -rf "$HOME/xsdk-gcc" "$HOME/xsdk-gcc-work"
+```
+
+then repeat section 1.

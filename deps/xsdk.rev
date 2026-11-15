@@ -1,0 +1,15 @@
+# Pinned xSDK revision. This is a dependency, not vendored source.
+# Clone it outside the Butterscotch tree and pass its toolchain file to CMake:
+#
+#   git clone https://github.com/xenosworks/xsdk "$HOME/ref/xsdk"
+#   git -C "$HOME/ref/xsdk" checkout ade2c81d914634834d77394c5d9f8c4575f395bc
+#   make -C "$HOME/ref/xsdk"                     # builds build/libxsdk.a
+#   cmake -S . -B build-xbox360 -DPLATFORM=xbox360 \
+#         -DCMAKE_TOOLCHAIN_FILE="$HOME/ref/xsdk/cmake/xsdk.cmake"
+#
+# Updating the pin is described in docs/ARCHITECTURE.md, section 10.
+
+repo=https://github.com/xenosworks/xsdk
+commit=ade2c81d914634834d77394c5d9f8c4575f395bc
+toolchain=powerpc-xsdk-elf (binutils 2.47, GCC 15.3.0, newlib 4.6.0.20260123)
+requires=build/libxsdk.a, src/xsdk.ld, cmake/xsdk.cmake, tools/elf2xex.py

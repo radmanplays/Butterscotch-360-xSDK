@@ -31,6 +31,25 @@ endif()
 
 project(butterscotch C)
 
+# Xbox 360: xSDK's toolchain file defines XSDK and supplies xsdk_add_xex(). Until the native renderer
+# is wired into loop.c (see docs/PORTING_STATUS.md), PLATFORM=xbox360 builds the self-checking probe
+# title from tools/xbox360_probe. Set BUTTERSCOTCH_XBOX360_ENGINE=ON once the renderer and audio
+# backends exist; the full engine configuration then runs with the platform hooks below.
+if(PLATFORM STREQUAL "xbox360")
+    if(NOT XSDK)
+        message(FATAL_ERROR
+            "PLATFORM=xbox360 requires xSDK's toolchain file:\n"
+            "  -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake")
+    endif()
+    if(NOT BUTTERSCOTCH_XBOX360_ENGINE)
+        add_executable(xbox360_probe tools/xbox360_probe/main.c)
+        set_target_properties(xbox360_probe PROPERTIES C_STANDARD 17 C_EXTENSIONS ON)
+        target_compile_options(xbox360_probe PRIVATE -Wall -Wextra -Werror)
+        xsdk_add_xex(xbox360_probe TITLE_ID 0x42535443 NAME "Butterscotch 360 Probe")
+        return()
+    endif()
+endif()
+
 if (PLATFORM STREQUAL "vita")
     include("${VITASDK}/share/vita.cmake" REQUIRED)
     set(VITA_APP_NAME "Butterscotch")
@@ -105,6 +124,8 @@ if(AUDIO_BACKEND STREQUAL "")
         set(AUDIO_BACKEND "openal")
     elseif(PLATFORM STREQUAL "ps2")
         set(AUDIO_BACKEND "ps2")
+    elseif(PLATFORM STREQUAL "xbox360")
+        set(AUDIO_BACKEND "xbox360")
     else()
         set(AUDIO_BACKEND "miniaudio")
     endif()
@@ -121,6 +142,8 @@ elseif(AUDIO_BACKEND STREQUAL "web")
     file(GLOB AUDIO_SOURCES src/audio/web/*.c src/audio/miniaudio/*.c)
 elseif(AUDIO_BACKEND STREQUAL "ps2")
     file(GLOB AUDIO_SOURCES src/audio/ps2/*.c)
+elseif(AUDIO_BACKEND STREQUAL "xbox360")
+    file(GLOB AUDIO_SOURCES src/audio/xbox360/*.c)
 elseif(NOT AUDIO_BACKEND STREQUAL "none")
     message(FATAL_ERROR "Invalid AUDIO_BACKEND!")
 endif()
@@ -140,6 +163,13 @@ option(ENABLE_MODERN_GL "Enable the modern OpenGL renderer" ON)
 option(ENABLE_NOOP_RENDERER "Enable the no-op renderer (headless stub, no drawing)" OFF)
 option(ENABLE_PHYSICS "Enable Box2D physics support" ON)
 option(ENABLE_FMOD "Enable standalone FMOD bank/event compatibility" ON)
+option(ENABLE_XBOX360_RENDERER "Enable the native Xbox 360 (Xenos) renderer" OFF)
+if(PLATFORM STREQUAL "xbox360")
+    # There is no OpenGL on the console, and desktop video/file-picker backends have no place there.
+    set(ENABLE_XBOX360_RENDERER ON CACHE BOOL "Enable the native Xbox 360 (Xenos) renderer" FORCE)
+    set(ENABLE_LEGACY_GL OFF CACHE BOOL "Enable the legacy OpenGL renderer" FORCE)
+    set(ENABLE_MODERN_GL OFF CACHE BOOL "Enable the modern OpenGL renderer" FORCE)
+endif()
 # Noop renderer is exclusive to the noop desktop backend (no window, no GL).
 # Auto-enable for BACKEND=noop and reject otherwise.
 if(BACKEND STREQUAL "noop")
@@ -170,6 +200,9 @@ if(ENABLE_MODERN_GL)
 endif()
 if(ENABLE_NOOP_RENDERER)
     add_compile_definitions(ENABLE_NOOP_RENDERER)
+endif()
+if(ENABLE_XBOX360_RENDERER)
+    add_compile_definitions(ENABLE_XBOX360_RENDERER)
 endif()
 if(ENABLE_PHYSICS)
     add_compile_definitions(ENABLE_PHYSICS)
@@ -207,7 +240,11 @@ else()
 endif()
 
 # Video playback backend
-set(VIDEO_BACKEND "ffmpeg" CACHE STRING "Video playback backend (ffmpeg or none)")
+if(PLATFORM STREQUAL "xbox360")
+    set(VIDEO_BACKEND "none" CACHE STRING "Video playback backend (ffmpeg or none)")
+else()
+    set(VIDEO_BACKEND "ffmpeg" CACHE STRING "Video playback backend (ffmpeg or none)")
+endif()
 set(BUTTERSCOTCH_FFMPEG_STATIC_LIBS "")
 
 if(NOT VIDEO_BACKEND STREQUAL "ffmpeg" AND NOT VIDEO_BACKEND STREQUAL "none")
@@ -326,6 +363,9 @@ elseif(AUDIO_BACKEND STREQUAL "web")
 elseif(AUDIO_BACKEND STREQUAL "ps2")
     target_include_directories(butterscotch PUBLIC src/audio/ps2)
     add_compile_definitions(USE_PS2_AUDIO)
+elseif(AUDIO_BACKEND STREQUAL "xbox360")
+    target_include_directories(butterscotch PUBLIC src/audio/xbox360)
+    add_compile_definitions(USE_XBOX360_AUDIO)
 endif()
 
 # stb_ds
@@ -719,6 +759,47 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
             ${CMAKE_SOURCE_DIR}/vendor/gamecontrollerdb.txt
             $<TARGET_FILE_DIR:butterscotch>/gamecontrollerdb.txt
     )
+elseif(PLATFORM STREQUAL "xbox360")
+    # Native Xenos renderer; no OpenGL sources, no desktop window backend.
+    add_compile_definitions(PLATFORM_XBOX360)
+
+    set(VM_GML_PROFILER_DEFAULT OFF)
+    set(VM_TRACING_DEFAULT OFF)
+    set(VM_OPCODE_PROFILER_DEFAULT OFF)
+    set(VM_STUB_LOGS_DEFAULT OFF)
+    set(ENABLE_FILE_PICKER OFF)
+
+    # Texture decoding only; gl_common and gl/ are deliberately absent.
+    file(GLOB IMAGE_SOURCES src/image/*.c)
+    target_sources(butterscotch PRIVATE ${IMAGE_SOURCES})
+    target_include_directories(butterscotch PRIVATE ${CMAKE_SOURCE_DIR}/src/image)
+
+    option(ENABLE_VM_GML_PROFILER "Enable Butterscotch VM/interpreter profiler" ${VM_GML_PROFILER_DEFAULT})
+    if(ENABLE_VM_GML_PROFILER)
+        add_compile_definitions(ENABLE_VM_GML_PROFILER)
+    endif()
+    option(ENABLE_VM_TRACING "Enable Butterscotch VM/interpreter tracing checks" ${VM_TRACING_DEFAULT})
+    if(ENABLE_VM_TRACING)
+        add_compile_definitions(ENABLE_VM_TRACING)
+    endif()
+    option(ENABLE_VM_OPCODE_PROFILER "Enable Butterscotch VM opcode count profiler" ${VM_OPCODE_PROFILER_DEFAULT})
+    if(ENABLE_VM_OPCODE_PROFILER)
+        add_compile_definitions(ENABLE_VM_OPCODE_PROFILER)
+    endif()
+    option(ENABLE_VM_STUB_LOGS "Enable VM unknown/stubbed function logs" ${VM_STUB_LOGS_DEFAULT})
+    if(ENABLE_VM_STUB_LOGS)
+        add_compile_definitions(ENABLE_VM_STUB_LOGS)
+    endif()
+    option(ENABLE_FILE_PICKER "Enable file picker" OFF)
+
+    # stb_image headers are used by the software paths and the image module even when wuffs decodes.
+    target_include_directories(butterscotch PUBLIC vendor/stb/image)
+
+    set(PLATFORM_LIBRARIES bzip2 stb_ds sha1 stb_vorbis)
+    target_link_libraries(butterscotch PRIVATE ${PLATFORM_LIBRARIES})
+
+    # Packs build/butterscotch.elf into butterscotch.xex beside it.
+    xsdk_add_xex(butterscotch TITLE_ID 0x42535443 NAME "Butterscotch")
 elseif(PLATFORM STREQUAL "android")
     if (NOT ENABLE_MODERN_GL)
         message(FATAL_ERROR "Android requires modern gl!")

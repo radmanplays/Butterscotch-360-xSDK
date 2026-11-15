@@ -1,0 +1,288 @@
+# Architecture
+
+This document describes the implemented and planned structure of the Xbox 360 port.
+It is deliberately concrete about which parts exist in source today and which are still
+design. "Implemented" means code exists and compiles; it does not imply hardware testing.
+
+Status labels used throughout the project:
+
+- **Host-tested** — built and exercised on the host machine.
+- **Cross-compiled** — built with `powerpc-xsdk-elf`; not run.
+- **Emulator-tested** — run under Xenia or another emulator.
+- **Console-tested** — run on a physical Xbox 360.
+
+As of Milestone 1, nothing is emulator- or console-tested.
+
+---
+
+## 1. Layers
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ Game data (data.win) and GameMaker bytecode                      │
+├──────────────────────────────────────────────────────────────────┤
+│ Upstream Butterscotch: DataWin parser, VM, Runner, main loop     │
+│   src/data_win.c, src/vm.c, src/runner.c, src/loop.c             │
+├──────────────────────────────────────────────────────────────────┤
+│ Upstream interfaces: Renderer, AudioSystem, FileSystem,          │
+│ platformdefs.h platform* functions, runner_gamepad.h             │
+├──────────────────────────────────────────────────────────────────┤
+│ Xbox 360 backend (this port)                                     │
+│   src/xbox360/        platform, startup, input, renderer         │
+│   src/audio/xbox360/  xSDK audio backend                         │
+├──────────────────────────────────────────────────────────────────┤
+│ xSDK (pinned, external): GPU, shaders, present, audio, threads,  │
+│ newlib/POSIX, XAM input, ELF→XEX packaging                       │
+├──────────────────────────────────────────────────────────────────┤
+│ Kernel / XAM / Xenos hardware                                    │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+The port does not modify the DataWin parser, the VM or the Runner. The only shared
+files patched are listed in section 9.
+
+---
+
+## 2. Startup and lifetime
+
+`PLATFORM=xbox360` uses the modern platform model (see D-003).
+
+1. xSDK's `xsdk_start` (inside `libxsdk.a`) opens the log, runs constructors and calls
+   the title's `main`.
+2. `src/xbox360/main.c` builds a `CommandLineArgs` with:
+   - `dataWinPath` on `game:\` (the title's own directory),
+   - a writable save folder,
+   - `renderer = XBOX360`,
+   - `osType = OS_XBOX360`,
+   - lazy-loading flags appropriate to the measured memory budget.
+3. `loop()` in `src/loop.c` loads DataWin, creates the VM, calls `platformInit`, creates
+   the Xbox 360 renderer and audio system, creates the Runner, and runs the frame loop.
+4. On exit, `loop()` destroys the Runner, renderer and audio system and calls
+   `platformExit`, which closes presentation and the GPU. xSDK then returns to the
+   dashboard.
+
+`platformInit(reqW, reqH, title, headless, fullscreen)`:
+
+- opens the log and writes the pinned revision/hash line,
+- calls `xsdk_gpu_open()`,
+- calls `xsdk_present_open(XSDK_DISPLAY_720P, buffers, interval, &w, &h)` and stores the
+  returned drawable size,
+- reports the real size through `platformGetWindowSize`.
+
+`headless` is not supported on the console: the backend logs the reason and refuses,
+rather than pretending to render.
+
+## 3. Frame loop and timing
+
+Per frame, `src/loop.c` calls `platformHandleEvents`, updates the VM and Runner, and
+calls `platformSwapBuffers` at the end.
+
+- `platformSwapBuffers()` submits the frame with `xsdk_present_end()`. The *next* frame's
+  `xsdk_present_begin()` paces it to a front buffer coming off screen.
+- The renderer's `beginFrame` records the drawable size; `clearScreen` begins the eDRAM
+  pass; the final `endFrameEnd` resolves to the front-buffer address obtained from
+  `xsdk_present_begin`.
+- `platformSleepUntil` waits with `clock_gettime(CLOCK_MONOTONIC)` and `nanosleep`, and
+  returns immediately if the deadline has passed. The engine's speed control therefore
+  cannot drift.
+
+There is no separate vblank thread and no busy-wait.
+
+## 4. Rendering
+
+### 4.1 Coordinate and colour conventions
+
+GameMaker draws in pixels with y downwards and a top-left origin. The engine's
+`applyProjection` supplies matrices in upstream's GL convention. The Xbox 360 shaders
+convert to D3D clip space (y up, z 0..1) and map pixel coordinates to the viewport.
+`box`/GUI drawing is submitted through the same pipeline with an orthographic projection.
+
+Colours in the renderer interface are GameMaker BGR (`0xBBGGRR`) with a separate alpha.
+They are converted once to the `A8R8G8B8` representation the GPU samples and blends.
+
+### 4.2 Frame structure and targets
+
+Xenos draws only into eDRAM. A frame is one eDRAM pass, optionally with depth:
+
+```
+present_begin -> address, width, height
+  set_target(width, height)          (colour + depth, viewport)
+  clear if requested
+  ... opaque geometry ...
+  ... alpha-blended geometry (sorted/submitted in engine order) ...
+  resolve(address, width, height, clear)
+present_end
+```
+
+`beginView` sets the viewport and scissor for the room view. `beginGUI` sets an
+orthographic projection over the GUI rectangle. `setRenderTarget(surfaceID)` ends the
+current pass (flush + resolve) and starts one into an off-screen texture of the surface's
+size. `setRenderTarget(-1)`/`RENDER_TARGET_HOST_FRAMEBUFFER` ends the off-screen pass,
+resolves the surface texture, and re-establishes the on-screen target. Because a resolve
+invalidates target/depth/shader/literal/slot-0 state, the renderer re-applies all of it.
+
+Surfaces are `XSDK_FORMAT_A8R8G8B8` tiled textures, created with
+`xsdk_texture_create`. Their dimensions are rounded up to the resolve's 32-pixel width
+requirement, and the engine-visible size stays the requested size.
+
+### 4.3 Geometry batching
+
+There is no index buffer requirement for sprite work. Each sprite/tile/primitive batch
+appends vertices to one dynamic vertex buffer in GPU memory:
+
+- Allocations are whole 64 KiB pages, allocated once and reused per frame.
+- Vertex layout: position (float2), colour (float4 or packed), texcoord (float2). The
+  exact format is fixed by the build-time shader.
+- A batch is flushed when the texture, blend state, shader, projection or target
+  changes, or when the buffer would overflow.
+- Writes use `xsdk_gpu_invalidate()` after CPU writes and before draws; buffers are not
+  rewritten while a queued draw can still read them (fence before reuse, or a
+  multi-buffered ring sized to the frames in flight).
+- No per-frame `malloc` on the draw path: the ring and staging arrays are preallocated
+  and grow only up to a measured cap.
+
+### 4.4 Textures
+
+GameMaker texture pages arrive as PNG/QOI/BZip2 blobs (`Texture` in `src/data_win.h`).
+`ImageDecoder_decodeToRgba` (wuffs, with the bzip2 fallback) produces RGBA8. The renderer
+uploads that into a tiled `A8R8G8B8` texture with `xsdk_texture_upload`, then calls
+`xsdk_gpu_invalidate`.
+
+- Texture pages may be non-power-of-two; xSDK accepts the actual dimensions.
+- Filtering is point or linear per `gpu_set_texfilter`, via the sampler state.
+- Wrap mode is clamp for the default sprite pipeline; GM repeats are handled by
+  generating the needed UVs/geometry rather than by relying on desktop wrap behaviour.
+- Texture upload is deferred until first use when `lazyTextures` is on. The CPU blob is
+  released after upload.
+- Texture memory is tracked per page and reported in diagnostics.
+
+Atlas sub-rects come from `TexturePageItem` (`targetX/targetY/sourceX/sourceY/...`) and
+are converted to normalized UVs exactly as the GL renderers do, including the
+`textureGetUVs` contract.
+
+### 4.5 Fonts and text
+
+Fonts are texture pages plus glyph metrics from the data file. Text is drawn as a
+textured quad batch through the same sprite shader. xSDK's `xsdk_text_*` fixed bitmap
+font is used only for developer diagnostics (frame time, memory), never for game text.
+
+### 4.6 Blending, alpha test, colour write
+
+- `gpuSetBlendMode`/`gpuSetBlendModeExt` map GL blend factors to `XsdkBlend`. Unsupported
+  factor pairs are logged once and fall back to the closest defined pair.
+- Alpha test is implemented in the pixel shader (comparison + `discard`) because Xenos
+  has no fixed-function alpha test. `gpuSetAlphaTestRef` updates the constant.
+- `gpuSetColorWriteEnable` maps to the blend state's write mask.
+- Premultiplied vs. straight alpha is matched to upstream's GL output; verified with
+  reference screenshots in Milestone 4.
+
+### 4.7 Shaders
+
+- Built-in pipelines: GLSL sources under `src/xbox360/shaders/`, compiled at build time
+  by `xsdk_add_shaders()`.
+- GameMaker shaders: the asset's GLSL is inspected and translated into xSDK's supported
+  GLSL subset where possible. Each compile failure is logged with the shader name and
+  reason. `shadersSupported()` returns true because built-in shaders exist; per-asset
+  success is tracked separately.
+- Uniforms/samplers are bound by name through `xsdk_shader_constant` metadata.
+
+This is the highest-risk area and is isolated so the rest of the renderer works with the
+built-in shaders even when a game shader is unsupported.
+
+## 5. Audio
+
+`src/audio/xbox360/x360_audio_system.c` implements `src/audio_system.h`.
+
+- Sources are decoded with the upstream decoders (OGG/WAV) on a worker/engine thread.
+- A single feeder thread calls `xsdk_audio_next_frame()` and mixes all active voices
+  into one 6-channel 48 kHz float frame of 256 samples, with per-voice resampling,
+  gain, pitch and looping.
+- Voice state is allocated from a fixed pool; sounds that cannot get a voice are
+  reported, not silently dropped.
+- Fades and gain ramps are computed per sample block, not per xSDK callback.
+- The queue is bounded by `xsdk_audio_open(frames_ahead)`; the code never submits more
+  than one frame per `next_frame` call.
+- `xsdk_audio_stats()` is sampled periodically and exposed through the port's
+  diagnostics. Underruns are logged at a rate limit.
+
+Channel mapping: mono → front left/right; stereo → front left/right; anything else is
+downmixed to the 5.1 layout with documented weights. Master volume multiplies every
+channel.
+
+## 6. Input
+
+`src/xbox360/x360_input.c` polls `XamInputGetState` once per `platformHandleEvents`
+call, debounces nothing, and fills the upstream gamepad state:
+
+- Buttons map to `runner_gamepad.h` constants.
+- Sticks are passed through with the deadzone policy documented in
+  `docs/COMPATIBILITY.md`; triggers map to the engine's trigger fields.
+- Rumble is sent with `XamInputSetState` only when the requested value changes.
+- Keyboard and mouse are absent on the console. `platformGetMousePos` reports a fixed
+  position, and keyboard events are never fabricated; games that require them are listed
+  as unsupported rather than given fake input.
+
+## 7. Filesystem
+
+Upstream `OverlayFileSystem` is kept. It resolves reads against the game directory and
+writes against the save overlay. On the console the game directory is `game:\`, and the
+save overlay is a writable directory documented per deployment (D-009). xSDK maps
+`game:`, `hdd:`, `usb:` and `dvd:` and provides POSIX file calls, so the backend is thin.
+
+All file opens are checked. A missing data file, texture blob or audio asset produces a
+named error; no path silently returns an empty buffer.
+
+## 8. Memory
+
+See `docs/MEMORY.md` for the budget and allocation rules. Summary:
+
+- CPU heap: newlib `malloc`; large allocations are avoided on hot paths.
+- GPU memory: few large `xsdk_gpu_alloc` blocks, suballocated on 64 KiB pages, with
+  explicit fences.
+- Textures/surfaces: one GPU allocation per texture or surface; freed when the engine
+  frees them.
+- Diagnostics: per-category counters, peak, failures.
+
+## 9. Upstream modifications
+
+This list must stay small and reviewed. Each entry names the file, the change and why.
+
+| File | Change | Reason |
+|---|---|---|
+| `CMakeLists.txt` | Add `PLATFORM=xbox360` toolchain validation, audio backend, feature defaults, console link/packaging block. | Native xSDK build. |
+| `src/platformdefs.h` | Add `XBOX360` to `enum GraphicsAPI`. | Select the native renderer. |
+| `src/loop.c` | Create `X360Renderer`, `ensureTextureLoaded` hook, create `X360AudioSystem`. | Shared loop must know the backend (D-004). |
+
+Planned, not yet applied: none beyond the above.
+
+Everything else is new files under `src/xbox360/`, `src/audio/xbox360/` and `docs/`.
+
+## 10. Pinned dependencies and update procedure
+
+Recorded pins live in `docs/PORTING_STATUS.md`.
+
+**Updating Butterscotch:**
+
+1. `git fetch upstream`, confirm `upstream/main` is the intended revision.
+2. Merge into `xbox360`; resolve conflicts. Conflict resolution must preserve the three
+   patched upstream files' intent, not blindly take either side.
+3. Re-run the host build (`BACKEND=noop`) and the cross build.
+4. Re-run the renderer/audio smoke tests available in the environment.
+5. Record the new pin and results in `PORTING_STATUS.md`.
+
+**Updating xSDK:**
+
+1. Check out the new xSDK revision in the external clone.
+2. Read its `docs/GETTING_STARTED.md` and `docs/PITFALLS.md` for changed requirements.
+3. Rebuild the toolchain if the revision changes GCC/binutils/newlib patches.
+4. Rebuild `libxsdk.a` and the project; run the samples the port depends on.
+5. Update the pin and note any API changes in `DECISIONS.md`.
+
+## 11. Diagnostics
+
+- `platformLog` routes to `xsdk_log_write`, which writes `<title>.log` in `game:\`.
+- Debug builds keep assertions and VM tracing; Release removes them.
+- Runtime counters: frame time, GPU waits/fences, audio underruns, memory by category,
+  texture/surface counts, draw calls and batches.
+- A developer overlay can use xSDK's text API; it is compiled out of Release.
+- All logs include the pinned Butterscotch and xSDK revisions at startup.
