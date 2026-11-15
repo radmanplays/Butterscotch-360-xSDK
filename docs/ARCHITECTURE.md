@@ -50,43 +50,50 @@ files patched are listed in section 9.
 1. xSDK's `xsdk_start` (inside `libxsdk.a`) opens the log, runs constructors and calls
    the title's `main`.
 2. `src/xbox360/main.c` builds a `CommandLineArgs` with:
-   - `dataWinPath` on `game:\` (the title's own directory),
-   - a writable save folder,
-   - `renderer = XBOX360`,
+   - `dataWinPath = "game:/data.win"` (the title's own directory),
+   - `saveFolder = "game:/"` provisionally (writable when the title runs from the hard
+     disk; D-009's disc/HDD save split is still open),
+   - `renderer = NOOP` for the Milestone 2 bootstrap; Milestone 3 changes it to `XBOX360`,
    - `osType = OS_XBOX360`,
-   - lazy-loading flags appropriate to the measured memory budget.
+   - in-memory DataWin loading (`DATAWINLOADTYPE_LOAD_IN_MEMORY_AHEAD_OF_TIME`).
 3. `loop()` in `src/loop.c` loads DataWin, creates the VM, calls `platformInit`, creates
-   the Xbox 360 renderer and audio system, creates the Runner, and runs the frame loop.
+   the renderer and audio system, creates the Runner, and runs the frame loop.
 4. On exit, `loop()` destroys the Runner, renderer and audio system and calls
-   `platformExit`, which closes presentation and the GPU. xSDK then returns to the
-   dashboard.
+   `platformExit`, which resolves any unfinished frame, closes presentation and the GPU.
+   xSDK then returns to the dashboard.
 
 `platformInit(reqW, reqH, title, headless, fullscreen)`:
 
-- opens the log and writes the pinned revision/hash line,
+- writes the pinned revision line to the xSDK log,
+- refuses `headless` (the console has no hidden window or off-screen fallback),
 - calls `xsdk_gpu_open()`,
-- calls `xsdk_present_open(XSDK_DISPLAY_720P, buffers, interval, &w, &h)` and stores the
+- calls `xsdk_present_open(XSDK_DISPLAY_720P, 2, 1, &w, &h)` and stores the
   returned drawable size,
-- reports the real size through `platformGetWindowSize`.
-
-`headless` is not supported on the console: the backend logs the reason and refuses,
-rather than pretending to render.
+- reports the real size through `platformGetWindowSize`,
+- registers the `xsdk_on_terminate` handler, which only raises a flag read by
+  `platformHandleEvents`.
 
 ## 3. Frame loop and timing
 
-Per frame, `src/loop.c` calls `platformHandleEvents`, updates the VM and Runner, and
-calls `platformSwapBuffers` at the end.
+Per frame, `src/loop.c` calls `platformHandleEvents`, updates the VM and Runner, calls
+`platformSwapBuffers` at the end, then `platformSleepUntil`.
 
-- `platformSwapBuffers()` submits the frame with `xsdk_present_end()`. The *next* frame's
-  `xsdk_present_begin()` paces it to a front buffer coming off screen.
-- The renderer's `beginFrame` records the drawable size; `clearScreen` begins the eDRAM
-  pass; the final `endFrameEnd` resolves to the front-buffer address obtained from
-  `xsdk_present_begin`.
-- `platformSleepUntil` waits with `clock_gettime(CLOCK_MONOTONIC)` and `nanosleep`, and
-  returns immediately if the deadline has passed. The engine's speed control therefore
-  cannot drift.
-
-There is no separate vblank thread and no busy-wait.
+- `platformHandleEvents` polls all four `XamInputGetState` slots. Keyboard and mouse are
+  never fabricated.
+- The renderer's `beginFrame` calls `X360_presentBegin()`, which calls
+  `xsdk_present_begin()` and records the front-buffer address. The renderer then binds
+  eDRAM with `xsdk_gpu_set_target` and draws the room, GUI and overlay into it.
+- `platformSwapBuffers()` runs after `Runner_drawGUI`, so the GUI is part of the same
+  eDRAM pass. It resolves eDRAM into the acquired front buffer with
+  `xsdk_gpu_resolve(address, w, h, 0xFF000000)` and calls `xsdk_present_end()`.
+  (An earlier draft put the resolve in `endFrameEnd`; the upstream loop draws the GUI
+  after that callback, so the resolve was moved to the swap.)
+- With the no-op bootstrap renderer nothing acquires the frame, so
+  `platformSwapBuffers()` acquires it itself. This keeps vblank pacing and the present
+  path exercised before the renderer exists; it intentionally draws nothing.
+- `platformSleepUntil` sleeps with `xsdk_thread_sleep` while more than 1 ms remains and
+  yields for the final millisecond. It never waits a whole frame and cannot drift: the
+  deadline is absolute (`nowNanos()` from `clock_gettime(CLOCK_MONOTONIC)`).
 
 ## 4. Rendering
 
@@ -247,13 +254,17 @@ See `docs/MEMORY.md` for the budget and allocation rules. Summary:
 
 This list must stay small and reviewed. Each entry names the file, the change and why.
 
-| File | Change | Reason |
-|---|---|---|
-| `CMakeLists.txt` | Add `PLATFORM=xbox360` toolchain validation, audio backend, feature defaults, console link/packaging block. | Native xSDK build. |
-| `src/platformdefs.h` | Add `XBOX360` to `enum GraphicsAPI`. | Select the native renderer. |
-| `src/loop.c` | Create `X360Renderer`, `ensureTextureLoaded` hook, create `X360AudioSystem`. | Shared loop must know the backend (D-004). |
+| File | Change | Reason | Status |
+|---|---|---|---|
+| `CMakeLists.txt` | Add `PLATFORM=xbox360` toolchain validation, audio backend, feature defaults, console link/packaging block, no-op engine bootstrap. | Native xSDK build. | Applied |
+| `src/platformdefs.h` | Add `XBOX360` to `enum GraphicsAPI`. | Select the native renderer. | Applied (no selector yet) |
+| `src/loop.c` | Create `X360Renderer`, `ensureTextureLoaded` hook, create `X360AudioSystem`. | Shared loop must know the backend (D-004). | Pending Milestones 3–4 |
+| `src/loop.c` | Exclude `PLATFORM_XBOX360` from the POSIX crash-signal handler (`sigaction` is not provided by newlib/xSDK). | The console kernel owns fatal-error handling; the code would not link/behave as on desktop. | Applied |
 
-Planned, not yet applied: none beyond the above.
+The platform layer itself is new code: `src/xbox360/main.c`, `platform.c`, `log.c`,
+`x360_input.c`, `x360_input.h`, `x360_platform.h`. Nothing else is new:
+`src/loop.c` and the renderer/audio selection are still unmodified, which is why the
+engine bootstrap selects `NOOP`.
 
 Everything else is new files under `src/xbox360/`, `src/audio/xbox360/` and `docs/`.
 

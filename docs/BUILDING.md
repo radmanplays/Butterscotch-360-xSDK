@@ -13,6 +13,30 @@ the examples use `$HOME/ref`.
 - For titles with GLSL/HLSL shaders: `glslang` (and `glslang-xenon` for HLSL) plus
   xSDK's xost build, `build/host/libxsc.so`.
 
+### 1.1 GitHub Codespaces / devcontainer
+
+This repo includes `.devcontainer/` for continuing the port in GitHub Codespaces (or a
+local VS Code devcontainer). The container installs host build packages but does **not**
+build the cross toolchain or xSDK automatically (they are large and long-running).
+
+After the container is created:
+
+```sh
+export XSDK_ROOT="${XSDK_ROOT:-$HOME/xsdk}"
+git clone https://github.com/xenosworks/xsdk "$XSDK_ROOT"
+git -C "$XSDK_ROOT" checkout ade2c81d914634834d77394c5d9f8c4575f395bc
+
+PREFIX="${XSDK_PREFIX:-$HOME/xsdk-gcc}" WORK="${XSDK_WORK:-$HOME/xsdk-gcc-work}" JOBS=$(nproc) \
+  bash "$XSDK_ROOT/tools/toolchain/build.sh"
+
+make -C "$XSDK_ROOT" -j"$(nproc)" build/libxsdk.a build/host/libxsc.so
+```
+
+Then use `-DCMAKE_TOOLCHAIN_FILE="$XSDK_ROOT/cmake/xsdk.cmake"` for probe/engine builds
+(sections 2–3). Cross-compiles are produced in the Codespace; physical Xbox 360 testing
+still requires console hardware. Keep `deps/xsdk.rev` and `docs/PORTING_STATUS.md` in
+sync with the revisions actually used.
+
 ```sh
 git clone https://github.com/xenosworks/xsdk "$HOME/ref/xsdk"
 git -C "$HOME/ref/xsdk" checkout ade2c81d914634834d77394c5d9f8c4575f395bc
@@ -24,6 +48,11 @@ PREFIX="$HOME/xsdk-gcc" WORK="$HOME/xsdk-gcc-work" JOBS=3 \
 # xSDK itself: produces build/libxsdk.a.
 make -C "$HOME/ref/xsdk" -j4
 ```
+
+If `sourceware.org` times out while fetching newlib, place the same archive in
+`$WORK/src/newlib-4.6.0.20260123.tar.gz` from a sourceware mirror (for example
+`https://mirrors.kernel.org/sourceware/newlib/`) and rerun the script; it verifies the
+archive's SHA-256 and skips downloads that are already present.
 
 ## 2. Milestone 1 probe (no Butterscotch engine code)
 
@@ -47,18 +76,37 @@ PC. See xSDK `docs/GETTING_STARTED.md`.
 The probe exits after 180 frames or when Back is pressed. Its exit status is 0 only if
 every check passed; the last log line reports the counts.
 
-## 3. Full engine (not enabled yet)
+## 3. Engine bootstrap (no renderer output yet)
 
-The full target is gated while the renderer and audio backend are being written:
+The engine target is gated while the renderer and audio backend are being written. It now
+builds the Milestone 2 platform layer with the upstream no-op renderer: DataWin parsing,
+the VM, input polling and display pacing run, but nothing is drawn.
 
 ```sh
-cmake -S . -B build-xbox360 -G Ninja \
+cmake -S . -B build-xbox360-engine -G Ninja \
   -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DCMAKE_TOOLCHAIN_FILE="$HOME/ref/xsdk/cmake/xsdk.cmake" \
   -DCMAKE_BUILD_TYPE=Release
+cmake --build build-xbox360-engine
+# -> build-xbox360-engine/butterscotch.xex
 ```
 
-Do not expect this to link yet. `docs/PORTING_STATUS.md` records the exact state.
+Do not expect graphical output yet. `docs/PORTING_STATUS.md` records the exact state.
+
+## 3.1 Host syntax check of the platform layer
+
+This compiles the console layer against xSDK's headers with the host compiler. It catches
+API misuse and type errors but does not prove PowerPC code generation.
+
+```sh
+clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -D__XSDK__ \
+  -DENABLE_WAD14 -DENABLE_WAD16 -DENABLE_WAD17 -DENABLE_PHYSICS -DENABLE_FMOD \
+  -I"$HOME/ref/xsdk/include" -Isrc -Isrc/xbox360 \
+  -Ivendor/stb/ds -Ivendor/stb/vorbis -Ivendor/stb/image -Ivendor/box2d/include \
+  -Ivendor/md5 -Ivendor/sha1 -Ivendor/base64 -Ivendor/miniaudio \
+  src/xbox360/platform.c src/xbox360/x360_input.c src/xbox360/log.c src/xbox360/main.c \
+  src/xbox360/x360_renderer.c
+```
 
 ## 4. Host sanity build (no console toolchain)
 

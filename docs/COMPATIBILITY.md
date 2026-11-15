@@ -6,7 +6,7 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-15 (Milestone 1).
+Last updated: 2026-11-15 (Milestone 2 code complete; cross build pending).
 
 ---
 
@@ -14,11 +14,11 @@ Last updated: 2026-11-15 (Milestone 1).
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | planned in Milestone 1; see `PORTING_STATUS.md` |
-| Platform startup / display | not implemented |
-| Xenos renderer | not implemented |
-| Audio backend | not implemented |
-| Input | not implemented |
+| Build system (`PLATFORM=xbox360`) | probe and engine bootstrap paths configured on the host; cross build pending |
+| Platform startup / display | implemented; host syntax-checked only |
+| Xenos renderer | not implemented (bootstrap uses the no-op renderer) |
+| Audio backend | not implemented (no-op audio system) |
+| Input | four-controller mapping implemented; host syntax-checked only |
 | Game loading / VM | upstream code retained; not yet run on console |
 | Physical console testing | not available in this environment |
 
@@ -78,9 +78,10 @@ renderer, not a claim of current support.
 
 | Case | Status |
 |---|---|
-| 1280x720 on 16:9 | none |
-| 4:3 letterboxing (xSDK behaviour) | none |
-| Game logical resolutions other than 1280x720 | none |
+| Present chain (eDRAM resolve to front buffer, vblank pacing) | implemented in `platform.c`; syntax-checked only |
+| 1280x720 on 16:9 | platform reports 1280x720; renderer output none |
+| 4:3 letterboxing (xSDK behaviour) | handled by xSDK; not console-tested |
+| Game logical resolutions other than 1280x720 | engine application surface; not tested |
 | GUI positioning under scaling | none |
 | Resolution changes | none (xSDK exposes 720p only) |
 
@@ -104,20 +105,20 @@ renderer, not a claim of current support.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Buttons, sticks, triggers | none | Milestone 2 |
-| Rumble | none | Milestone 2 |
-| Four controllers | none | only controller 1 planned initially |
-| Keyboard / mouse | unsupported | console has no keyboard/mouse path in xSDK |
+| Buttons, sticks, triggers | implemented (`cross-compiled` pending) | `XamInputGetState` mapping in `src/xbox360/x360_input.c`; no console test |
+| Rumble | not implemented | upstream GML has no rumble entry point; no fake support added |
+| Four controllers | implemented (`cross-compiled` pending) | slots 0–3 map to XAM users 0–3 |
+| Keyboard / mouse | unsupported | console has no keyboard/mouse path in xSDK; position is fixed, events are not fabricated |
 | Chatpad, wheel, guitar | unsupported | xSDK lacks capabilities query |
 
 ## 6. Filesystem and saves
 
 | Feature | Status | Notes |
 |---|---|---|
-| Read game data from `game:\` | none | Milestone 2/5 |
-| Overlay/save directory | none | D-009 |
+| Read game data from `game:/` | implemented via upstream overlay FS | `dataWinPath = game:/data.win`; console test pending |
+| Overlay/save directory | provisional `game:/` | writable on HDD launches; D-009 disc/HDD split still open |
 | Save data packages (XAM) | not planned initially | document per-game need |
-| External assets | none | same filesystem backend |
+| External assets | same filesystem backend | paths are not yet console-tested |
 | Disc vs. HDD deployment | design | save path differs |
 
 ## 7. Known limitations (current, honest)
@@ -139,8 +140,13 @@ Append-only. Every entry states the exact command and the real result.
 |---|---|---|---|
 | 2026-11-15 | Upstream checkout | `git log -1` on branch `xbox360` | `af7f701…` present |
 | 2026-11-15 | xSDK checkout | `git -C <xsdk> rev-parse HEAD` | `ade2c81…` |
-| 2026-11-15 | Toolchain build | `bash tools/toolchain/build.sh` (Termux) | in progress at time of writing; see `PORTING_STATUS.md` |
-| 2026-11-15 | Host configure/build (`BACKEND=noop`) | see `PORTING_STATUS.md` | see there |
+| 2026-11-15 | Toolchain build | `PREFIX=$HOME/xsdk-gcc WORK=$HOME/xsdk-gcc-work JOBS=1 nice -n 19 ionice -c 3 bash $HOME/ref/xsdk/tools/toolchain/build.sh` (Termux) | first attempt: newlib download timeout (exit 28); binutils completed 16:07; `gcc-stage1` interrupted repeatedly by device/session restarts (likely memory/thermal/Android kill pressure), restarted 17:33 with `JOBS=1` (nohup; 411 existing `.o` reusable) and lowered to `nice 19`/idle IO for stability (in progress) |
+| 2026-11-15 | xSDK host shader compiler | `make -C $HOME/ref/xsdk -j2 build/host/libxsc.so` | exit 0; `build/host/libxsc.so` built (host, ~1.7M) |
+| 2026-11-15 | Host configure/build (`BACKEND=noop`) | see `PORTING_STATUS.md` §5.3, §5.6 | configure passes; link fails on 20 pre-existing GL symbols (Android host) |
+| 2026-11-15 | Probe syntax check | `clang -fsyntax-only … tools/xbox360_probe/main.c` | exit 0 |
+| 2026-11-15 | Platform-layer syntax check | `clang -fsyntax-only … src/xbox360/{platform,x360_input,log,main}.c` | exit 0 with `-Werror` |
+| 2026-11-15 | X360 renderer skeleton syntax check | `clang -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -D__XSDK__ -DENABLE_WAD14 -DENABLE_WAD16 -DENABLE_WAD17 -Isrc -Ivendor/stb/ds -Ivendor/stb/vorbis -Ivendor/stb/image -Ivendor/md5 -Ivendor/sha1 -Ivendor/base64 -Ivendor/miniaudio -Ivendor/box2d/include -I$HOME/ref/xsdk/include src/xbox360/x360_renderer.c` | exit 0 |
+| 2026-11-15 | CMake rejects missing toolchain | `cmake -S . -B build-xcheck -DPLATFORM=xbox360` | exit 1 with the xSDK toolchain message |
 
 ## 9. Regression targets
 

@@ -52,6 +52,9 @@
 #ifdef ENABLE_NOOP_RENDERER
 #include "noop_renderer.h"
 #endif
+#ifdef ENABLE_XBOX360_RENDERER
+#include "xbox360/x360_renderer.h"
+#endif
 #include "overlay_file_system.h"
 #if defined(USE_OPENAL)
 #include "al_audio_system.h"
@@ -406,7 +409,7 @@ static void dumpAllSurfaces(GLRenderer* gl, const char* filenamePattern, int fra
 
 InputRecording* globalInputRecording = nullptr;
 
-#ifndef __wasi__
+#if !defined(__wasi__) && !defined(PLATFORM_XBOX360)
 
 #if defined(__has_feature)
     #if __has_feature(address_sanitizer)
@@ -463,7 +466,7 @@ void saveInputRecording() {
     }
 }
 
-#if !defined(_WIN32) && !defined(PLATFORM_VITA) && !defined(__SWITCH__) && !defined(__wasi__)
+#if !defined(_WIN32) && !defined(PLATFORM_VITA) && !defined(__SWITCH__) && !defined(__wasi__) && !defined(PLATFORM_XBOX360)
 #define USE_CRASH_SIGNAL_HANDLER
 typedef struct { int key; struct sigaction value; } PreviousSignalActionEntry;
 static PreviousSignalActionEntry* previousSignalActions = nullptr;
@@ -905,6 +908,11 @@ int loop(CommandLineArgs args, const char *argv0) {
             renderer = NoopRenderer_create();
         }
 #endif
+#ifdef ENABLE_XBOX360_RENDERER
+        if (gfx == XBOX360) {
+            renderer = X360Renderer_create();
+        }
+#endif
 #ifdef ENABLE_LEGACY_GL
         if (gfx == LEGACY_GL) {
             renderer = GLLegacyRenderer_create();
@@ -1007,7 +1015,7 @@ int loop(CommandLineArgs args, const char *argv0) {
         }
         if (globalInputRecording != nullptr) {
             globalInputRecording->filterDebugKeys = args.debug;
-#ifndef __wasi__
+#if !defined(__wasi__) && !defined(PLATFORM_XBOX360)
             installCrashHandlers();
 #endif
         }

@@ -248,17 +248,45 @@ no-op turns a missing feature into an unexplained visual or gameplay bug.
 
 **Status:** Accepted (Milestone 2)
 
-**Decision:** Do not implement a custom vblank loop. `platformSwapBuffers()` ends the
-frame with `xsdk_present_end()`; the next `platformSwapBuffers()`/frame begins with
-`xsdk_present_begin()`, which blocks until a front buffer is free. `platformSleepUntil`
-uses `clock_gettime(CLOCK_MONOTONIC)` + `nanosleep` for the engine's own pacing.
+**Decision:** Do not implement a custom vblank loop. The frame is acquired with
+`xsdk_present_begin()` (called by the renderer's `beginFrame` through
+`X360_presentBegin`, or lazily by the no-op bootstrap swap), and ended with
+`xsdk_gpu_resolve()` + `xsdk_present_end()` in `platformSwapBuffers`. Acquisition blocks
+until a front buffer is free. `platformSleepUntil` uses `clock_gettime(CLOCK_MONOTONIC)`
+for the deadline and `xsdk_thread_sleep` for the bulk of the wait, yielding only for the
+last millisecond.
 
 **Why:** xSDK owns the display, the scaler and vblank pacing. A second timing mechanism
 would fight it and is exactly the class of bug the specification warns about.
 
+**Consequence:** The resolve must happen after `Runner_drawGUI`, which is why presentation
+lives in `platformSwapBuffers` rather than `endFrameEnd`.
+
 ---
 
-## D-014 — Threads: one drawing thread, one audio feeder, explicit placement
+## D-014 — Platform layer owns the GPU and display; renderer owns eDRAM passes
+
+**Status:** Accepted (Milestone 2)
+
+**Decision:** `platformInit` opens the GPU and the 720p presentation chain;
+`platformExit` resolves any unfinished frame, closes presentation and closes the GPU.
+The renderer acquires the front buffer and binds eDRAM, but does not flip. Platform code
+(`src/xbox360/platform.c`, `x360_input.c`, `log.c`) is isolated from engine code; the
+shared engine only sees the standard `platform*` interface and, in Milestone 3, the
+renderer factory.
+
+**Why:** Keeping device lifetime in one place prevents double-open/double-close on
+`game_change` and gives shutdown a single, testable path. It also keeps xSDK types out of
+the VM and renderer interface.
+
+**Consequence:** For Milestone 2 the engine bootstrap selects the upstream no-op renderer
+and `platformSwapBuffers` acquires/presents the frame itself. This is an explicit
+bootstrap configuration, not a renderer; Milestone 3 removes the fallback from `main.c`
+and `CMakeLists.txt`.
+
+---
+
+## D-015 — Threads: one drawing thread, one audio feeder, explicit placement
 
 **Status:** Proposed (Milestones 2 and 6)
 

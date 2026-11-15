@@ -166,7 +166,10 @@ option(ENABLE_FMOD "Enable standalone FMOD bank/event compatibility" ON)
 option(ENABLE_XBOX360_RENDERER "Enable the native Xbox 360 (Xenos) renderer" OFF)
 if(PLATFORM STREQUAL "xbox360")
     # There is no OpenGL on the console, and desktop video/file-picker backends have no place there.
-    set(ENABLE_XBOX360_RENDERER ON CACHE BOOL "Enable the native Xbox 360 (Xenos) renderer" FORCE)
+    # The Xenos renderer is selected in Milestone 3; until X360Renderer_create() exists the engine
+    # bootstrap uses the no-op renderer so the platform/VM path can be exercised on the console.
+    set(ENABLE_XBOX360_RENDERER OFF CACHE BOOL "Enable the native Xbox 360 (Xenos) renderer" FORCE)
+    set(ENABLE_NOOP_RENDERER ON CACHE BOOL "Enable the no-op renderer (headless stub, no drawing)" FORCE)
     set(ENABLE_LEGACY_GL OFF CACHE BOOL "Enable the legacy OpenGL renderer" FORCE)
     set(ENABLE_MODERN_GL OFF CACHE BOOL "Enable the modern OpenGL renderer" FORCE)
 endif()
@@ -177,7 +180,7 @@ if(BACKEND STREQUAL "noop")
     set(ENABLE_LEGACY_GL OFF CACHE BOOL "Enable the legacy OpenGL renderer" FORCE)
     set(ENABLE_MODERN_GL OFF CACHE BOOL "Enable the modern OpenGL renderer" FORCE)
 endif()
-if(ENABLE_NOOP_RENDERER AND NOT BACKEND STREQUAL "noop")
+if(ENABLE_NOOP_RENDERER AND NOT BACKEND STREQUAL "noop" AND NOT PLATFORM STREQUAL "xbox360")
     message(FATAL_ERROR "ENABLE_NOOP_RENDERER is exclusive to BACKEND=noop")
 endif()
 if(NOT ENABLE_WAD14 AND NOT ENABLE_WAD16 AND NOT ENABLE_WAD17)
@@ -365,7 +368,9 @@ elseif(AUDIO_BACKEND STREQUAL "ps2")
     add_compile_definitions(USE_PS2_AUDIO)
 elseif(AUDIO_BACKEND STREQUAL "xbox360")
     target_include_directories(butterscotch PUBLIC src/audio/xbox360)
-    add_compile_definitions(USE_XBOX360_AUDIO)
+    # USE_XBOX360_AUDIO is defined by the backend once src/audio/xbox360 exists. Until then the
+    # engine intentionally falls back to the no-op audio system rather than submitting silence
+    # through a backend that is not implemented.
 endif()
 
 # stb_ds

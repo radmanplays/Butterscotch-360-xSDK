@@ -2,7 +2,8 @@ build*/
 .gitignore
 .cache
 CMakeUserPresets.json
-.devcontainer/
+# Local devcontainer overrides (keep shared config committed)
+.devcontainer/*.local.json
 compat/config.mk
 /.vs
 *.log

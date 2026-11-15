@@ -42,7 +42,10 @@ enum GraphicsAPI {
     SOFTWARE,
     MODERN_GL,
     LEGACY_GL,
-    NOOP
+    NOOP,
+    // Native Xbox 360 renderer (Xenos). Selected once X360Renderer_create() exists; the enum value
+    // is part of the shared interface so loop.c and platformdefs.h agree on it.
+    XBOX360
 };
 
 enum GlTextureFormat {
