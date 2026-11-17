@@ -136,7 +136,8 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
 - [x] **Milestone 1 minimal XEX built with xSDK**: `tools/xbox360_probe/main.c` packaged to
       `butterscotch_probe.xex` (397,312 bytes, valid `XEX2` header).
 - [ ] Host desktop build linked end to end (host is Android; pre-existing GL link issue noted).
-- [x] Milestone 3 renderer **implementation written** (host-side; **not yet cross-compiled**).
+- [x] Milestone 3 renderer **implementation written and cross-compiled** (PowerPC; links into
+      the engine `.xex` — section 5.10; **not yet run** on emulator/console).
       `src/xbox360/x360_renderer.c` (≈67 KB, single source with no per-function `#ifdef`s) now
       implements the full `Renderer` vtable:
       - **Page upload**: `DataWin_loadTxtrIfNeeded` → optional external file → `ImageDecoder_decodeToRgba`
@@ -271,8 +272,8 @@ cmake -S <repo> -B /tmp/opencode/engine-build -G Ninja \
 ```
 
 Result: **configure succeeds** (103 compile steps generated) and `xsdk_add_shaders` runs the
-host toolchain, producing `/tmp/opencode/engine-build/butterscotch_shaders.h` (4,713 bytes,
-exit 0). The **build** itself has not completed (section 6).
+host toolchain, producing `butterscotch_shaders.h` (4,713 bytes, exit 0). The build was
+completed later — see section 5.10.
 
 ### 5.8 Platform-layer syntax check (host)
 
