@@ -1,0 +1,162 @@
+# Testing the Xbox 360 Port
+
+This is the ordered test plan for the Xbox 360 port, and the record of how far it has actually
+been verified. **A build that compiles is not a tested build.** Everything below the "currently
+verified" line still has to be run on hardware or a working emulator.
+
+## Verification levels
+
+Each level is a real, observable step. A claim must name the highest level it reached.
+
+| Level | What it means |
+|---|---|
+| **cross-compiled** | The PowerPC toolchain produced the object/ELF; nothing ran. |
+| **packaged** | A valid `XEX2` was produced and assembled into a package. |
+| **emulator launched** | Xenia loaded the `.xex` and reached the first log line. |
+| **title menu reached** | The game's own title screen was drawn and the log shows the DataWin loaded. |
+| **gameplay reached** | A room loaded and instances ran (input moves the player). |
+| **input tested** | Every button/stick/trigger produces the expected in-game effect. |
+| **audio tested** | Music and SFX are audible, at the right pitch/speed, and loops/stop correctly. |
+| **console tested** | The above ran on physical Xbox 360 hardware. |
+
+### Currently verified
+
+| Level | Status |
+|---|---|
+| cross-compiled | **yes** — engine `.xex`, byte-identical on a clean rebuild |
+| packaged | **yes** — `tools/xbox360/package.sh` produces `.xex` + launcher + README |
+| emulator launched | **no** — no Xenia build for this host (Linux aarch64) |
+| title menu reached | **no** |
+| gameplay reached | **no** |
+| input tested | **no** |
+| audio tested | **no** |
+| console tested | **no** |
+
+The port is therefore a **test-ready build that needs runtime verification**, not a verified one.
+
+## What you need
+
+- A packaged directory: `tools/xbox360/package.sh <build-dir> dist/xbox360` (see `BUILDING.md`).
+- `data.win` from the game you are entitled to test, placed **beside** `butterscotch.xex`.
+  Undertale 1.08 (GameMaker 1.4.1804, WAD16) is the target. Do not commit it.
+- Either an RGH/JTAG Xbox 360 with an FTP dashboard, or Xenia Canary on Windows.
+
+## Known environment limits
+
+- **Xenia cannot get past display init.** Xenia has no display controller, so
+  `xsdk_present_open` fails with `0xC00000BB` and the title ends there (xSDK
+  `docs/GETTING_STARTED.md` §9). Xenia proves only that the `.xex` loads, the C runtime runs and
+  the platform layer reaches the display call. Use it as a crash/start-up smoke check; the console
+  is the real test.
+- **`xenia_scan` reports 694 skipped instructions** (692 `rldic` + 2 `mcrf`; wuffs, box2d, newlib
+  `_dtoa_r`, ~299 engine/VM functions). These are a Xenia limitation, not a port defect: the
+  console executes them correctly (D-022). Under Xenia the affected functions are unreliable.
+
+## Logs
+
+- **Console:** `butterscotch.log` beside the `.xex` (`game:\`).
+- **Xenia:** `cache\butterscotch.log` under Xenia's folder; `DbgPrint` output is in `xenia.log`.
+- With `net_log.txt` beside the `.xex`, xSDK streams the same lines over the network to
+  `tools/net_log.py` on a PC — the easiest way to watch a console run.
+
+## Ordered smoke test
+
+Run the steps in order. Stop at the first failure and report it with the log excerpt. Do not skip
+ahead: a later pass with an earlier failure is not a pass.
+
+### 1. Start-up (Xenia or console)
+
+| Check | Expected |
+|---|---|
+| The `.xex` loads | Log begins `butterscotch-xbox360: Butterscotch <rev>, xSDK <rev>` |
+| Platform init | `butterscotch-xbox360: starting 'Butterscotch'` |
+| GPU + display open | No `xsdk_gpu_open failed` / `xsdk_present_open failed` **on a console** |
+| DataWin parse | Log shows the game data loaded; no parse error |
+| First frame | A cleared frame is presented; on a console the screen is not black for long |
+
+Xenia note: `xbox360: xsdk_present_open failed: 0xC00000BB` is **expected** and ends the run. That
+still confirms the `.xex` and platform layer load.
+
+### 2. Title screen
+
+| Check | Expected |
+|---|---|
+| Title graphics draw | Sprites/backgrounds/text visible and correctly positioned |
+| Colours | Not washed out, not inverted, alpha correct |
+| Texture pages | No missing/white pages where the game expects art |
+| Scale/aspect | 16:9 1280x720; 4:3 letterboxes (xSDK) |
+
+### 3. Input
+
+| Check | Expected |
+|---|---|
+| D-pad / left stick | Menu navigation, movement |
+| Face buttons | Confirm/cancel as the game defines |
+| Triggers / shoulders | As the game defines |
+| Start / Back | Pause; Back may also exit the probe |
+| Controllers 2–4 | Recognised in slots 1–3 |
+
+### 4. Gameplay
+
+| Check | Expected |
+|---|---|
+| Room load / transition | Rooms render, no crash |
+| Sprite rotation/scale/colour | Matches the desktop build |
+| Blending | Additive/subtractive effects correct |
+| Depth / 3D scenes | Correct occlusion |
+| Save | Writes without error (path depends on launch drive; see `COMPATIBILITY.md` §6) |
+
+### 5. Audio
+
+| Check | Expected |
+|---|---|
+| Music plays | Audible, correct pitch and speed (not fast/slow) |
+| SFX play | Audible, correct volume, not clipped |
+| Simultaneous sounds | Several voices mix without dropouts |
+| Looping | Seamless; no click or gap at the loop point |
+| Stop / pause / resume | Immediate and correct |
+| Group volume | `audio_sound_gain`/group changes take effect |
+| Title exit | The feeder thread stops; no hang at exit |
+
+### 6. Stability
+
+| Check | Expected |
+|---|---|
+| 30-minute run | No crash, no memory growth, no audio underrun |
+| Return to dashboard | Clean exit, log flushed |
+
+## Unsupported features (expected to log, not crash)
+
+These paths are not implemented. A title that uses one logs a **single** warning and renders
+without that feature. Seeing the warning is expected; a crash is not.
+
+- Text/fonts — `X360: drawText is not implemented yet` (and `drawTextColor`, `drawTextUI`).
+- Surfaces — `draw_surface`, `surface_copy`, `surface_get_pixels`, `surface_set_pixels`,
+  `surface_upload_pixels`, `surface_get_texture`, `set_render_target to a user surface`.
+- GML shaders — `GML shaders (shader_set)`.
+- `draw_vertex_buffer`.
+- Audio streaming — `createStream`/`destroyStream` are unsupported (whole-asset decode instead).
+
+If any of these appears and the game misbehaves in exactly that area, that is the documented
+limitation, not a new bug.
+
+## Reporting a failure
+
+Include, in this order:
+
+1. **Level reached** (from the table above) and the step number that failed.
+2. **Hardware/emulator**: console model and dashboard, or Xenia build and version.
+3. **Artifact**: the `butterscotch.xex` sha256 (`sha256sum butterscotch.xex`).
+4. **Game**: title, version, and `data.win` size (do not attach the file).
+5. **The log**, from the first line to the failure, verbatim (redact personal paths if needed).
+6. **What you expected vs. what happened**, and whether it reproduces every launch.
+
+For a rendering fault, a photo/screenshot of the screen is the most useful evidence. For an audio
+fault, note which sound, what it should sound like, and what it does instead (pitch, speed, loop
+point).
+
+## Recording a result
+
+When a step passes, add a row to the test record in `docs/COMPATIBILITY.md` with the date, the
+exact command, and the real result — and raise the corresponding row in "Currently verified"
+above. Do not mark a feature working because it compiles.

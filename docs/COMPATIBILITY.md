@@ -6,7 +6,9 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-17 (Milestone 1 probe **and** the full engine with the native Xenos renderer both cross-compile to a valid `.xex`; nothing has been run on an emulator or console).
+Last updated: 2026-11-17 (Milestone 1 probe **and** the full engine with the native Xenos renderer
+both cross-compile to a valid `.xex`; the audio backend is now a real mixer. Nothing has been run
+on an emulator or console, so every "implemented" row below is **cross-compiled but unrun**.)
 
 ---
 
@@ -16,8 +18,8 @@ Last updated: 2026-11-17 (Milestone 1 probe **and** the full engine with the nat
 |---|---|
 | Build system (`PLATFORM=xbox360`) | probe `.xex` and the full engine `.xex` **cross-compiled** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) |
 | Platform startup / display | implemented; exercised by the cross-compiled probe; engine `.xex` not yet run |
-| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI; **never run** on emulator/console; surfaces/text/fonts/shaders stubbed |
-| Audio backend | silent stub only (`src/audio/xbox360/`) |
+| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI; **never run** on emulator/console; surfaces/text/fonts/shaders log a one-time warning and fail (D-021) |
+| Audio backend | real mixer implemented (`src/audio/xbox360/`): Ogg Vorbis + WAV decode, resampling, gain/pitch/pan/fades, 6-channel 48 kHz output on an xSDK feeder thread (D-020); **cross-compiled, never run** |
 | Input | four-controller mapping implemented; not console-tested |
 | Game loading / VM | upstream code retained; not yet run on console |
 | Physical console testing | not available in this environment |
@@ -59,20 +61,21 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 | Nine-slice sprites | implemented via `drawSpritePart` defaults | 4 |
 | Tiles and tilemaps | implemented via `drawSpritePart` defaults | 4 |
 | Room backgrounds | implemented (same path) | 4 |
-| Fonts and text | stub (logged) | 4 |
+| Fonts and text | stub; logs once (`x360WarnOnce`) | 4 |
 | Blending modes and alpha | implemented (cross-compiled; unrun) | 4 |
 | Alpha test | implemented in the fragment shader | 4 |
 | Colour write mask | implemented (cross-compiled; unrun) | 4 |
 | Primitives (points/lines/triangles) | implemented (cross-compiled; unrun) | 4 |
-| Vertex buffers (`drawVertexBuffer`) | stub (logged) | 4 |
-| Surfaces (create/use/free/resize) | bookkeeping only, no GPU storage | 4 |
+| Vertex buffers (`drawVertexBuffer`) | stub; logs once | 4 |
+| Surfaces (create/use/free/resize) | bookkeeping only, no GPU storage; logs once | 4 |
 | Application surface | accepted as the eDRAM target | 4 |
-| `surface_get_pixels` / `set_pixels` | stub (returns false) | 4 |
-| `drawSurface` / `surfaceCopy` | stub | 4 |
+| `surface_get_pixels` / `set_pixels` | stub; returns false, logs once | 4 |
+| `drawSurface` / `surfaceCopy` | stub; logs once | 4 |
+| User-surface render target | refused (returns false) and logs once, rather than drawing to eDRAM | 4 |
 | Viewports, scissor, cameras | implemented (cross-compiled; unrun) | 4 |
 | GUI layer | implemented (cross-compiled; unrun) | 4 |
 | Depth state / 3D | depth test/write/cull implemented; depth surfaces stubbed | 4 |
-| GameMaker shaders | stub (`shadersSupported()` returns false; see D-007) | 4 |
+| GameMaker shaders | stub (`shadersSupported()` returns false, `shader_set` logs once; see D-007, D-021) | 4 |
 | Fog | state tracked only, not applied | 4 |
 | MRT / render-to-texture chains | not implemented | 4+ |
 
@@ -89,23 +92,26 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 
 ## 4. Audio
 
-The backend is currently a **silent stub** (`src/audio/xbox360/`, Milestone 4 bootstrap): it
-links and satisfies the `AudioSystem` vtable but produces no sound. All rows below are
-unimplemented until the real mixer lands.
+The backend is a real mixer (`src/audio/xbox360/`, Milestone 4, D-020). It links and satisfies the
+`AudioSystem` vtable with an actual xSDK output path. It is **cross-compiled, never run**, so no row
+below is verified on an emulator or console.
 
 | Feature | Status | Milestone |
 |---|---|---|
-| 48 kHz / 6-channel output through xSDK | none | 6 |
-| OGG playback | none | 6 |
-| WAV playback | none | 6 |
-| Sample-rate conversion | none | 6 |
-| Pitch and gain | none | 6 |
-| Looping | none | 6 |
-| Pause/resume/stop | none | 6 |
-| Multiple simultaneous sounds | none | 6 |
-| Streaming music | none | 6 |
-| External audio files | none | 6 |
-| Audio underrun reporting | none | 6 |
+| 48 kHz / 6-channel output through xSDK | implemented via a feeder thread (`xsdk_audio_open`/`next_frame`/`queue_frame`); unrun | 4 |
+| OGG playback | implemented (`stb_vorbis`, whole-asset decode); unrun | 4 |
+| WAV playback | implemented (PCM 8/16/24/32-bit, float32, `WAVE_FORMAT_EXTENSIBLE`); unrun | 4 |
+| Sample-rate conversion | implemented (linear interpolation to 48 kHz); unrun | 4 |
+| Pitch and gain | implemented (per-voice rate from `SOND` pitch; gain from volume × group gain) | 4 |
+| Looping | implemented (seamless, position wraps within the decoded buffer) | 4 |
+| Pause/resume/stop | implemented (`pauseSound`/`resumeSound`/`stopSound`/`stopAll`) | 4 |
+| Multiple simultaneous sounds | implemented (32-voice pool, LRU steal) | 4 |
+| Streaming music | not implemented; `createStream`/`destroyStream` log and return failure (whole-asset decode instead) | 4 |
+| External audio files | implemented (`SOND` file path via the overlay filesystem) | 4 |
+| Audio groups (`AGRP`) | implemented from `audiogroup<N>.dat`; a missing/unloaded group fails clearly (D-023) | 4 |
+| Spatial audio | `setSoundSpatial` maps x to left/right pan; `setListenerPosition` is accepted (no distance model) | 4 |
+| Fades | implemented (`setGroupGain` over time; per-voice fade in/out) | 4 |
+| Audio underrun reporting | xSDK reports; not surfaced by the port | 4 |
 
 ## 5. Input
 
@@ -130,11 +136,21 @@ unimplemented until the real mixer lands.
 ## 7. Known limitations (current, honest)
 
 - No physical Xbox 360 is available in this environment; console results cannot be
-  produced here.
+  produced here. No working Xenia environment is available either (Xenia has no Linux build and
+  no display controller).
+- Xenia cannot run this title past display init: `xsdk_present_open` fails with `0xC00000BB`
+  because Xenia has no display controller (xSDK `docs/GETTING_STARTED.md` §9). Xenia is therefore
+  a start-up smoke check only; see `TESTING.md`.
+- `xenia_scan` reports 694 skipped instructions in the engine image; these are a Xenia limitation
+  (692 `rldic` + 2 `mcrf`), not a port defect (D-022).
 - Shader-model compatibility for arbitrary GameMaker shaders is unproven. Games relying
   heavily on custom shaders must be treated as unsupported until tested.
 - Video playback is disabled.
 - Keyboard/mouse-dependent games are unsupported.
+- Surfaces, text/fonts and `surface_get_pixels` are not implemented; they log a one-time warning
+  (D-021). A game that needs them will render incorrectly, visibly and diagnosably.
+- Audio is a whole-asset mixer, not a streaming one: a very large music track is decoded to PCM
+  in full at first play. Streaming (`audio_create_stream`) is not implemented and logs.
 - The old port's known 4:3 problems are not inherited by design, but the new path is
   untested.
 
@@ -160,6 +176,13 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-17 | Engine cross-build | `cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-build2 -G Ninja -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc -DCMAKE_BUILD_TYPE=Release` then `cmake --build /tmp/opencode/engine-build2` | **success** (exit 0): `butterscotch` ELF 5,052,832 B (`PowerPC`, `EXEC`), `butterscotch.xex` 3,190,784 B, header `XEX2`. One compile fix needed in `x360_renderer.c` (`x360LoadPage`: `Txtr` has no `present`) |
 | 2026-11-17 | Engine `.xex` packaging | `xsdk_add_xex` POST_BUILD (`xenia_scan.py` + `elf2xex.py`) | **success**: valid `XEX2`; `xenia_scan` reports 694 skipped instructions (wuffs/box2d/newlib) |
 | 2026-11-17 | Engine runtime (emulator/console) | — | **not run**: no Xenia (Linux aarch64) and no console in this environment; all rendering behaviour remains unverified |
+| 2026-11-17 | Renderer defect fixes | `ninja -C engine-clean CMakeFiles/butterscotch.dir/src/xbox360/x360_renderer.c.obj` | **success**, no warnings. Page state now stored as indexes (fixes use-after-free after page-capacity realloc); `textureSetStage` flushes before switching page; shader/texture leaks fixed with per-resource ready flags; unsupported entry points log once (D-021) |
+| 2026-11-17 | Real audio backend | `ninja -C engine-clean CMakeFiles/butterscotch.dir/src/audio/xbox360/x360_audio_system.c.obj` | **success**, no warnings. `stb_vorbis` + WAV decode, LRU refcounted cache, 32-voice mixer, feeder thread (D-020) |
+| 2026-11-17 | AUDO parse gate | build + `git diff src/loop.c` | **fixed**: `options.parseAudo` is now set for `USE_XBOX360_AUDIO` too; previously the embedded `AUDO` chunk was never parsed on xbox360 |
+| 2026-11-17 | Input warning | `ninja … src/xbox360/x360_input.c.obj` | **fixed**: `-Wstringop-truncation` gone; the controller GUID is now written with `snprintf(slot->guid, sizeof(slot->guid), …)` |
+| 2026-11-17 | Clean reproducible engine build | `rm -rf /tmp/opencode/engine-clean2` then the exact configure/build in `PORTING_STATUS.md` §5.11 | **success**, no warnings, and byte-identical to the incremental build: `butterscotch.xex` sha256 `03c0acf3…` (3,309,568 B), `butterscotch` ELF 5,216,992 B sha256 `83d6958a…` |
+| 2026-11-17 | `xenia_scan` investigation | `python3 <xsdk>/tools/xenia_scan.py butterscotch.elf` (categorised) | **expected**: 694 skipped = 692 `rldic` + 2 `mcrf`; wuffs 384, box2d 8, newlib 3, engine/VM ~299 functions; a Xenia gap, not a port defect (D-022) |
+| 2026-11-17 | Test package | `tools/xbox360/package.sh /tmp/opencode/engine-clean <out>` | **success**: `butterscotch.xex` (3,309,568 B, header `XEX2`) + `run.sh` + `README.txt` |
 
 ## 9. Regression targets
 

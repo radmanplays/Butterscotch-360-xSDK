@@ -1,9 +1,15 @@
 # Porting Status
 
-**Last updated:** 2026-11-17 (the **full Xbox 360 engine now cross-compiles to a valid `.xex`**; the renderer is still unverified on hardware)
+**Last updated:** 2026-11-17 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, the
+**audio backend is a real mixer**, and a **clean rebuild is byte-identical**; nothing has run on
+hardware)
 **Branch:** `xbox360`
-**HEAD:** `7ccaca2 xbox360: full engine cross-compiles with native Xenos renderer` (committed and pushed to `origin/xbox360`; see section 9)
-**Current milestone:** 3 — native Xenos renderer. Toolchain, `libxsdk.a`, the probe `.xex` and now the **full engine `.xex`** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) all build. Exactly one compile error was found and fixed to get there (section 5.10). The engine has **not** been run on an emulator or console, so no rendering behaviour is verified (sections 6–7).
+**HEAD:** `5a5baba` plus this session's local commits (see section 9)
+**Current milestone:** 4 — real audio backend, renderer defect fixes, and a test package. The
+probe `.xex` and the full engine `.xex` (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`,
+`ENABLE_XBOX360_RENDERER=ON`) both build, and a fresh configure/build reproduces the engine `.xex`
+byte for byte. The engine has **not** been run on an emulator or console, so no rendering or audio
+behaviour is verified (sections 6–7).
 
 ---
 
@@ -166,7 +172,29 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
       `PLATFORM=xbox360` CMake branch, generated for every xbox360 build because the renderer
       source is globbed in either way. `src/xbox360/platform.c`/`x360_platform.h` now track a
       configurable resolve/clear colour (`X360_setResolveClear`) used by `platformSwapBuffers`.
-- [x] Milestone 4 bootstrap (host-side, **silent stub**): added `src/audio/xbox360/x360_audio_system.{h,c}` implementing the `AudioSystem` vtable as a no-op (correct interface, safe defaults), wired `AUDIO_BACKEND=xbox360` to define `USE_XBOX360_AUDIO` in CMake, and selected in `src/loop.c`. No real xSDK audio mixer/output yet.
+- [x] Milestone 4 — **real audio backend** (`src/audio/xbox360/x360_audio_system.{h,c}`, D-020).
+      No silent stub remains: the backend decodes whole assets to PCM on the main thread (Ogg
+      Vorbis via `stb_vorbis`; PCM/float WAV including `WAVE_FORMAT_EXTENSIBLE`), mixes 32 voices
+      with linear-interpolation resampling to 48 kHz, per-voice gain/pitch/pan/fades and seamless
+      looping, and feeds 256-sample 6-channel float frames to xSDK from a dedicated feeder thread
+      (`xsdk_audio_open`/`next_frame`/`queue_frame`/`close`). An `RTL_CRITICAL_SECTION` guards the
+      voice pool and an LRU refcounted decode cache. Embedded `AUDO`, external files and
+      `playEncoded` are implemented; `AGRP` groups load from `audiogroup<N>.dat` (D-023);
+      streaming is the one unsupported path and logs. `src/loop.c` now sets `options.parseAudo`
+      for `USE_XBOX360_AUDIO` (previously the embedded `AUDO` chunk was never parsed on xbox360).
+- [x] Renderer defect fixes (D-021): page state is stored as **indexes** and resolved on use,
+      fixing a use-after-free after `x360EnsurePageCapacity` reallocates; `x360TextureSetStage`
+      flushes the batch before switching page; shader and white-texture leaks are fixed with
+      per-resource ready flags; and every unimplemented entry point (text/fonts, surfaces and
+      readback, GML shaders/uniforms, `draw_vertex_buffer`, user-surface render targets) logs a
+      one-time warning and fails visibly instead of silently no-op'ing.
+- [x] Input warning fixed: `src/xbox360/x360_input.c` writes the controller GUID with
+      `snprintf(slot->guid, sizeof(slot->guid), …)`; `-Wstringop-truncation` is gone.
+- [x] Test packaging: `tools/xbox360/package.sh` assembles a package (`.xex` + `run.sh` +
+      `README.txt`) from any build directory; `tools/xbox360/run.sh` launches it under Xenia
+      (Windows) or copies it to a console over FTP, with every path configurable.
+- [x] `.gitignore` covers `build-xbox360/`, `dist/`, `*.xex` and `*.elf` so build/package output
+      never lands in the source repository.
 
 ---
 
@@ -368,6 +396,38 @@ the ELF, confirming the renderer is compiled into the engine image.
 No other compile or link errors. This is a **cross-compiled** result only: the engine has
 **not** been executed under an emulator or on a console (see sections 6–7).
 
+### 5.11 Clean reproducible engine build — VERIFIED (2026-11-17)
+
+After the renderer fixes, the audio backend, the `loop.c` `parseAudo` gate and the input fix, the
+engine was rebuilt from scratch to confirm the result is reproducible and not an artefact of an
+incremental build directory.
+
+**Configure (fresh directory):**
+
+```sh
+rm -rf /tmp/opencode/engine-clean
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-clean -G Ninja \
+  -DPLATFORM=xbox360 \
+  -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/opencode/engine-clean
+```
+
+Result: **success, no warnings or errors**, and the outputs are **byte-identical** to the
+incremental build (`engine-clean`), which confirms reproducibility:
+
+| Artifact | Size | sha256 |
+|---|---|---|
+| `butterscotch` (ELF) | 5,216,992 bytes | `83d6958ac909443bc9df87779145dc393fbeda6df6e686eda5ab38a92f8b2e02` |
+| `butterscotch.xex` | 3,309,568 bytes | `03c0acf3adce103f1b553255814935ccc52524b532714ad5f2c2b98dc888ae6e` |
+
+The `.xex` header is `XEX2`. `xsdk_add_xex` runs `xenia_scan.py`, which reports the same 694
+skipped instructions (D-022). See `docs/TESTING.md` for the ordered smoke test to run on
+hardware.
+
 ## 6. Blockers
 
 1. **No emulator or console (current blocker).** There is no Xenia (Linux aarch64) and no
@@ -378,11 +438,11 @@ No other compile or link errors. This is a **cross-compiled** result only: the e
 2. **Renderer compiles but is unverified and partially complete.** It links into the engine
    `.xex` but has never executed. **Surfaces / render-target switching,
    `surface_get_pixels`/`set_pixels`, depth/stencil surfaces, text/fonts and the GameMaker
-   shader system remain stubbed** and are logged rather than silently faked (D-012).
-   `ENABLE_XBOX360_RENDERER` stays opt-in.
-3. **Audio is stub-only.** `src/audio/xbox360/` is wired as a silent `AudioSystem`
-   implementation (build/link scaffold), but there is no real xSDK audio init/mixer/submit
-   path and no decoded playback yet.
+   shader system remain unimplemented**; each now logs a one-time warning and fails visibly rather
+   than silently faking a result (D-021). `ENABLE_XBOX360_RENDERER` stays opt-in.
+3. **Audio is implemented but unverified.** `src/audio/xbox360/` is a real mixer (D-020), not a
+   stub, but it has never run, so no playback, pitch, loop or mixing behaviour is verified.
+   Streaming (`audio_create_stream`) is the one unsupported path and logs.
 4. **Git/repo tooling unreliable on the workspace mount.** `git status`/`diff` time out or
    hang and a prior `git commit` failed with index errors. A copy of `.git` was made into the
    `/tmp` tree so commits can be attempted from a reliable filesystem (section 7).
@@ -400,9 +460,9 @@ No other compile or link errors. This is a **cross-compiled** result only: the e
 2. **Iterate Milestone 3** to close the remaining stubs (now that the engine builds):
    surfaces / render-target switching and `surface_get_pixels`/`set_pixels`; then text/fonts;
    then the GameMaker shader system (D-007). Keep changes isolated to `src/xbox360/`.
-3. **Replace the audio stub with a real Milestone 4 backend**: xSDK audio init, a bounded
-   ring of 256-sample 48 kHz float frames, decoding/resampling/mixing off the real-time
-   path, and correct gain/pitch/loop semantics per `COMPATIBILITY.md`.
+3. **Verify the audio backend on hardware.** It is implemented (D-020) but unrun: confirm
+   output, pitch, looping, fades, group gain and simultaneous voices against the desktop build,
+   and check the feeder thread starts and stops cleanly at title exit.
 4. After each verifiable step, update `PORTING_STATUS.md`, `COMPATIBILITY.md`,
    `ARCHITECTURE.md`/`DECISIONS.md` as needed, and commit logically scoped changes from a
    healthy git environment.
@@ -460,33 +520,30 @@ Committed through `dbf402b`: project docs (`docs/*`, `AGENTS.md`), `deps/xsdk.re
 `src/platformdefs.h` (`XBOX360`), guarded hooks in `src/loop.c`, Xbox 360 platform layer
 and renderer skeleton in `src/xbox360/*`, and devcontainer/scripts.
 
-This session (working tree, **uncommitted**, 2026-11-17):
+This session (2026-11-17, local commits on `xbox360`; **not pushed**):
 
-- `CMakeLists.txt` — `ENABLE_XBOX360_RENDERER` opt-in for engine builds; `USE_XBOX360_AUDIO`
-  for the xbox360 audio backend; `xsdk_add_shaders(butterscotch src/xbox360/shaders/x360.vert
-  src/xbox360/shaders/x360.frag)` in the `PLATFORM=xbox360` branch (unconditional).
-- `src/loop.c` — create `X360Renderer` when `ENABLE_XBOX360_RENDERER`; select
-  `X360AudioSystem` when `USE_XBOX360_AUDIO`.
-- `src/xbox360/x360_renderer.c` — the full native Xenos renderer (≈67 KB); **cross-compiled
-  and linked** into the engine `.xex` (section 5.10). One fix was needed to compile:
-  `x360LoadPage` now bounds-checks `dw->txtr.count` and tests the loaded `txtr->present`
-  instead of the non-existent `dw->txtr.present`.
-- `src/xbox360/x360_renderer.h` — `X360Renderer_create()`.
-- `src/xbox360/shaders/x360.vert`, `x360.frag` — GLSL 450 renderer shaders (new).
-- `src/xbox360/platform.c`, `x360_platform.h` — resolve-clear colour plumbing
-  (`X360_setResolveClear`), present contract.
-- `src/audio/xbox360/x360_audio_system.{h,c}` — silent `AudioSystem` stub backend (new).
-- `docs/PORTING_STATUS.md`, `docs/DECISIONS.md`, `docs/COMPATIBILITY.md`,
-  `docs/ARCHITECTURE.md`, `docs/BUILDING.md` — this update (status, decisions D-016–D-019,
-  compatibility tables/test record, renderer/audio sections, engine build commands).
+- `src/xbox360/x360_renderer.c` — defect fixes (page-index state instead of page pointers, fixing
+  a use-after-free after capacity realloc; `textureSetStage` flushes before switching page;
+  shader/white-texture leak fixes; user-surface render target refused) and one-time warnings on
+  every unimplemented entry point (D-021).
+- `src/audio/xbox360/x360_audio_system.{h,c}` — **real** mixer, replacing the silent stub
+  (D-020, D-023).
+- `src/loop.c` — `options.parseAudo` is now also set for `USE_XBOX360_AUDIO`, so the embedded
+  `AUDO` chunk is parsed on xbox360.
+- `src/xbox360/main.c` — comment corrected: `textures.bin` is a PS Vita bundle and is not used on
+  xbox360; only `data.win` (plus any files the game reads) is needed.
+- `src/xbox360/x360_input.c` — controller GUID written with `snprintf` (warning fix).
+- `tools/xbox360/package.sh`, `tools/xbox360/run.sh`, `tools/xbox360/README.txt` — test packaging
+  and a path-configurable launcher (new).
+- `.gitignore` — ignores `build-xbox360/`, `dist/`, `*.xex`, `*.elf`.
+- `docs/PORTING_STATUS.md`, `docs/COMPATIBILITY.md`, `docs/DECISIONS.md` (D-020–D-023),
+  `docs/BUILDING.md`, `docs/TESTING.md` (new), `README.md` — this update.
 
 No upstream VM, parser or core renderer implementations were modified. The probe build,
 `libxsdk.a` and the cross toolchain live outside the repository under `/tmp/opencode/`.
 
-**Commit/push:** **done, from the `/tmp` copy.** Git plumbing (`status`/`diff`/`commit`)
-hangs on the `/root` mount, so the tree **and** `.git` were copied to `/tmp/opencode/bs-src`,
-where `git status`/`add`/`commit`/`push` all work. The work above was committed as
-`7ccaca2 xbox360: full engine cross-compiles with native Xenos renderer` and pushed to
-`origin/xbox360` (`dbf402b..7ccaca2`), authenticated via the logged-in `gh` account
-(`radmanplays`, `repo` scope). The workspace mount still cannot run git reliably, so continue
-using the `/tmp` copy for further commits until it is healthy.
+**Commit:** local only, from the `/tmp` copy. Git plumbing (`status`/`diff`/`commit`) hangs on the
+`/root` mount, so the tree **and** `.git` were copied to `/tmp/opencode/bs-src`, where git works.
+Earlier work was pushed as `7ccaca2`, `f735768`, `4ee8b5f`, `5a5baba` (`origin/xbox360` = `5a5baba`).
+This session's commits are **local only** and are not pushed. The workspace mount still cannot run
+git reliably, so continue using the `/tmp` copy for further commits until it is healthy.

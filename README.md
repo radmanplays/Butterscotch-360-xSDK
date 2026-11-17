@@ -138,6 +138,7 @@ MIPS big-endian builds do not have ffmpeg compiled in and won't work with functi
 | PlayStation 3 | [butterscotch-ps3.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-ps3.zip) | To be used with the [preprocessor](https://github.com/ButterscotchRunner/ButterscotchPreprocessor). |
 | PlayStation Vita | [butterscotch-vita.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-vita.zip) | Place data.win in `ux0:/data/butterscotch/` directory. Requires `libshacccg.suprx` to be installed in `ur0:/data/` |
 | Nintendo Switch | [butterscotch-switch.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-switch.zip) | Place data.win in `sdmc:/switch/butterscotch/` directory OR compile from source with data.win file in `<cmake build dir>/romfs` directory (requires devkitPro). |
+| Xbox 360 (this fork) | build from source (see below) | Native xSDK/Xenos port. Requires an RGH/JTAG console; no nightly build is published for this fork. |
 
 
 ### Other
@@ -164,6 +165,99 @@ make
 If you are using CLion, set the platform in `Settings` > `Build, Execution, Deployment` > `CMake` and add `-DBACKEND=glfw3`
 
 Then run Butterscotch with `./butterscotch` - it will automatically search for `data.win`, `assets/game.unx`, `assets/game.droid` or `../Resources/game.ios` relative to the binary, otherwise you can specify a path with `./butterscotch /path/to/data.win`. You can also run ./butterscotch with no arguments to get to the TUI where you can add games to access them easier.
+
+## Xbox 360 port (this fork)
+
+This fork adds a native Xbox 360 backend that builds a `.xex` against
+[xSDK](https://github.com/xenosworks/xsdk), a from-scratch homebrew SDK that drives Xenos directly.
+It uses no Microsoft tooling and no leaked SDK material. The upstream VM, parser and engine are
+kept unmodified; the platform layer, renderer and audio backend live in `src/xbox360/` and
+`src/audio/xbox360/`.
+
+**Status — test-ready, not verified.** The engine and the Milestone 1 probe both cross-compile to a
+valid `XEX2`, and a clean rebuild is byte-identical. **Nothing has run on an emulator or console**,
+so no rendering, audio or input behaviour is verified. See `docs/TESTING.md` for the verification
+levels and the ordered smoke test, and `docs/COMPATIBILITY.md` for what is implemented.
+
+| Area | State |
+|---|---|
+| Platform startup / display (720p) | implemented; not run |
+| Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI); not run |
+| Text/fonts, surfaces, GML shaders | not implemented; each logs a one-time warning |
+| Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); not run |
+| Input | four controllers mapped; not run |
+| Video playback, keyboard/mouse | unsupported |
+
+### Building
+
+Prerequisites: the xSDK `powerpc-xsdk-elf` toolchain, xSDK built once so `build/libxsdk.a` and
+`build/host/libxsc.so` exist, CMake 3.25+ and Ninja, and `glslang` (for the renderer shaders).
+The full walkthrough, including cloning and building xSDK at the pinned revision, is in
+[`docs/BUILDING.md`](docs/BUILDING.md).
+
+```sh
+cmake -S . -B build-xbox360-engine -G Ninja \
+  -DPLATFORM=xbox360 \
+  -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=<xsdk-toolchain-prefix> \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build-xbox360-engine
+# -> build-xbox360-engine/butterscotch.xex
+```
+
+Omit `-DBUTTERSCOTCH_XBOX360_ENGINE=ON` to build the self-checking Milestone 1 probe
+(`xbox360_probe.xex`) instead.
+
+### Test package
+
+```sh
+tools/xbox360/package.sh build-xbox360-engine dist/xbox360
+```
+
+This writes `dist/xbox360/butterscotch.xex`, `run.sh` and `README.txt` (`dist/` is git-ignored).
+`data.win` is the game's own data file and is **not** included: put the `data.win` you are
+entitled to use beside the `.xex`. Undertale 1.08 (GameMaker 1.4.1804, WAD16) is the target.
+
+### Running
+
+```sh
+# Xenia on Windows — start-up smoke check only: Xenia has no display controller, so the title
+# stops at xsdk_present_open with 0xC00000BB.
+dist/xbox360/run.sh xenia
+
+# An RGH/JTAG console with an FTP dashboard; launch the .xex from the dashboard afterwards.
+CONSOLE=192.168.0.50 FTP_USER=user FTP_PASS=pass dist/xbox360/run.sh console
+```
+
+The console log is `butterscotch.log` beside the `.xex`. `run.sh` takes every path from the
+environment (`XENIA`, `XENIA_ARGS`, `CONSOLE`, `FTP_USER`, `FTP_PASS`, `FTP_DIR`); nothing is
+hard-coded.
+
+### Runtime assets
+
+The `.xex` is not self-contained. It needs `data.win` (and any files the game reads) in the same
+directory on `game:\`. The PS Vita `textures.bin` bundle is not used on Xbox 360.
+
+### Controls
+
+The standard Xbox 360 controller, four players, mapped to Butterscotch's gamepad state: D-pad and
+both sticks, A/B/X/Y, Start/Back, both shoulders and both analog triggers. Rumble, keyboard and
+mouse are not implemented.
+
+### Known issues
+
+- Xenia cannot get past display init (`0xC00000BB`), so it only proves the title loads.
+- `xenia_scan` reports 694 skipped instructions; this is a Xenia limitation, not a port defect
+  (see `docs/DECISIONS.md` D-022).
+- Surfaces, text/fonts and GameMaker shaders are unimplemented and log a one-time warning.
+- Audio is whole-asset (not streaming): a large track is decoded to PCM at first play.
+
+### License and attribution
+
+Butterscotch's license is in [`LICENSE`](LICENSE). The port links xSDK (see its own license) and
+the vendored `stb_vorbis` (public domain / MIT). It ships **no** Microsoft SDK material and **no**
+game data.
 
 ## CLI parameters
 

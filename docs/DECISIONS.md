@@ -376,3 +376,85 @@ colour is not possible, which is a documented limitation rather than a silent no
 
 **Consequence:** A game that clears depth mid-frame without clearing colour gets the
 frame-start depth clear only; this is recorded in `COMPATIBILITY.md`.
+
+---
+
+## D-020 — Audio is a real mixer: whole-asset decode on the main thread, mixing on an xSDK feeder thread
+
+**Status:** Accepted (Milestone 4)
+
+**Decision:** `src/audio/xbox360/x360_audio_system.c` implements the `AudioSystem` vtable with a
+real output path, not a stub:
+- Assets are decoded **once, whole**, to interleaved `int16` PCM on the calling (main) thread and
+  held in an LRU cache (48 slots / 48 MB, refcounted, idle entries evicted only). Ogg Vorbis uses
+  `stb_vorbis`; PCM/float WAV (8/16/24/32-bit and `WAVE_FORMAT_EXTENSIBLE`) uses a hand-written
+  parser. This is `src/audio/xbox360/` only; no upstream code changed.
+- A dedicated thread created with `xsdk_thread_create` pulls 256-sample, 6-channel, 48 kHz float
+  frames with `xsdk_audio_next_frame` and submits them with `xsdk_audio_queue_frame` (xSDK has no
+  mixer). Mixing (linear-interpolation resampling, per-voice gain, pan, fades, looping) happens on
+  that thread; decode and cache insertion never run there.
+- A voice holds a decode reference while it plays and drops it when it ends, is stopped, or is
+  stolen, so the cache can evict; an `RTL_CRITICAL_SECTION` guards the voice pool and cache.
+- Embedded `AUDO` audio is the primary path; external files referenced by `SOND` and
+  `playEncoded` (used by the FMOD compatibility layer) are also implemented.
+
+**Why:** `PORTING_SPEC.md` §5 forbids a silent audio stub. Decoding off the feeder thread keeps
+the mixer fed during load; the feeder thread is required because xSDK hands out frames rather than
+providing a callback.
+
+**Consequence:** A sound whose data cannot be decoded, or whose `AGRP` group is not loaded, is
+logged and produces no voice rather than silence or wrong audio.
+
+---
+
+## D-021 — Unsupported renderer features warn once instead of silently no-op'ing
+
+**Status:** Accepted (Milestone 3/4)
+
+**Decision:** Every `Renderer` entry point the Xenos backend does not implement (text/fonts,
+surfaces and surface readback, GML shaders and uniforms, `draw_vertex_buffer`, user-surface
+render targets) logs a single `X360: <feature> is not implemented yet` warning through
+`x360WarnOnce()` and then behaves as a defined failure (returns `false`/`-1`/`0`, or draws
+nothing). `x360SetRenderTarget` refuses a user surface instead of accepting it and drawing to
+eDRAM anyway.
+
+**Why:** `PORTING_SPEC.md` §5 and the project brief require unsupported features to fail
+visibly, so a title that needs them is diagnosable from the log rather than appearing to work.
+
+**Revisit if:** any of these gains a real implementation; then remove its warning.
+
+---
+
+## D-022 — `xenia_scan`'s 694 skipped instructions are a Xenia limitation, not a port defect
+
+**Status:** Accepted (informational)
+
+**Decision:** `xsdk_add_xex` runs `tools/xenia_scan.py`, which reports **694 instructions Xenia
+skips** in the engine image. They are 692 `rldic` and 2 `mcrf` in wuffs (image decode), box2d,
+newlib `_dtoa_r`/`plan_values`, and ~299 engine/VM functions. This is recorded as an emulator
+limitation: xSDK's own test title and the reference `Dusklight` show the same pattern, and xSDK's
+`docs/GETTING_STARTED.md` states the console executes these correctly.
+
+**Why:** The count looks alarming and must not be mistaken for a broken build or a port bug.
+`xenia_scan` is a static scan; it does not run anything.
+
+**Consequence:** Under Xenia the affected functions are unreliable, so Xenia is used only as a
+crash/startup smoke check and the console log is authoritative. Recorded in `COMPATIBILITY.md`
+and `TESTING.md`.
+
+---
+
+## D-023 — Audio groups (`AGRP`) load from `audiogroup<N>.dat`; a missing group fails clearly
+
+**Status:** Accepted (Milestone 4)
+
+**Decision:** `groupLoad` mirrors the miniaudio backend: group 0 is `data.win`; group *N* is
+parsed from `audiogroup<N>.dat` (or the `AGRP` entry's `path`) with `parseAudo` enabled and the
+main game's `lazyLoadAudio`/`mappedFile` settings. If the file is missing, an empty `DataWin` is
+recorded so later group indexes stay aligned. `groupIsLoaded` returns whether the index is in the
+loaded array, and `playSound` of a sound in a group that is not loaded logs a warning and produces
+no voice (it does not silently fall back to `data.win`).
+
+**Why:** The miniaudio backend already does this, and silently substituting the main `data.win`
+for a group's audio would play the wrong sound. Undertale 1.08 keeps its audio in `data.win`
+(group 0), but other WAD16 titles use groups.

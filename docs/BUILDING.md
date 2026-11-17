@@ -117,6 +117,29 @@ clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -D__XSDK__ \
   src/xbox360/x360_renderer.c
 ```
 
+## 3.2 Package and run
+
+`tools/xbox360/package.sh` copies the `.xex`, a launcher and a README into a package directory
+(default `dist/xbox360`, which is git-ignored):
+
+```sh
+tools/xbox360/package.sh build-xbox360-engine dist/xbox360
+```
+
+`data.win` is the game's own data file and is **not** included; put the `data.win` you are
+entitled to use beside the `.xex`. Then:
+
+```sh
+# Xenia on Windows (start-up smoke check only; Xenia has no display controller)
+dist/xbox360/run.sh xenia
+
+# A console over FTP (RGH/JTAG dashboard with FTP)
+CONSOLE=192.168.0.50 FTP_USER=user FTP_PASS=pass dist/xbox360/run.sh console
+```
+
+`run.sh` reads `XENIA`, `XENIA_ARGS`, `CONSOLE`, `FTP_USER`, `FTP_PASS` and `FTP_DIR` from the
+environment; no machine-specific path is baked in. The full test checklist is in `docs/TESTING.md`.
+
 ## 4. Host sanity build (no console toolchain)
 
 This checks that the shared engine and the new CMake branches still configure and compile
