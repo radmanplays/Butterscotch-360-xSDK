@@ -4,14 +4,14 @@
 #include "common.h"
 #include "audio_system.h"
 
-// Stub Xbox 360 audio backend (Milestone 4 bootstrap).
-// Silent/no-op implementation compatible with the engine's AudioSystem interface so the
-// console build can link and run without audio. Replace with an xSDK-backed mixer that feeds
-// 256-sample 48 kHz float frames (no decoding/allocation in the real-time callback).
-
-typedef struct {
-    AudioSystem base;
-} X360AudioSystem;
+// Native Xbox 360 audio backend.
+//
+// Decodes embedded (AUDO) or external sound data -- Ogg Vorbis and PCM WAV -- to 16-bit PCM,
+// mixes the active voices into the kernel's 256-sample, 48 kHz, six-channel float frames on a
+// dedicated feeder thread, and plays them through xsdk_audio_*. The structure is opaque; only
+// the AudioSystem base is exposed and it must remain the first member so the vtable callbacks
+// can cast an AudioSystem* back to the backend.
+typedef struct X360AudioSystem X360AudioSystem;
 
 X360AudioSystem* X360AudioSystem_create(void);
 

@@ -592,7 +592,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             options.parseTgin = false;
         } while(0);
 #endif
-#if defined(USE_MINIAUDIO) || defined(USE_OPENAL)
+#if defined(USE_MINIAUDIO) || defined(USE_OPENAL) || defined(USE_XBOX360_AUDIO)
         if (!args.headless)
             options.parseAudo = true;
 #endif
