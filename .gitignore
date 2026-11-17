@@ -12,3 +12,9 @@ compat/config.mk
 src/android/frontend/.gradle/
 src/android/frontend/app/.cxx/
 src/android/frontend/local.properties
+
+# Xbox 360 build and package output
+build-xbox360/
+dist/
+*.xex
+*.elf
