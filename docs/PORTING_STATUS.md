@@ -4,7 +4,7 @@
 **audio backend is a real mixer**, and a **clean rebuild is byte-identical**; nothing has run on
 hardware)
 **Branch:** `xbox360`
-**HEAD:** `5a5baba` plus this session's local commits (see section 9)
+**HEAD:** `5085508 docs(xbox360): record audio backend, renderer fixes, packaging and test plan` (local only; the four code/docs commits below it are `55d4450`, `7856414`, `cb79746`, `8912f37`)
 **Current milestone:** 4 — real audio backend, renderer defect fixes, and a test package. The
 probe `.xex` and the full engine `.xex` (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`,
 `ENABLE_XBOX360_RENDERER=ON`) both build, and a fresh configure/build reproduces the engine `.xex`
@@ -541,6 +541,16 @@ This session (2026-11-17, local commits on `xbox360`; **not pushed**):
 
 No upstream VM, parser or core renderer implementations were modified. The probe build,
 `libxsdk.a` and the cross toolchain live outside the repository under `/tmp/opencode/`.
+
+**Local commits (this session, on top of `5a5baba`):**
+
+| Commit | Subject |
+|---|---|
+| `8912f37` | `xbox360: fix renderer page-state lifetime and warn on unsupported features` |
+| `cb79746` | `xbox360: real audio backend (Ogg/WAV decode, mixer, xSDK feeder thread)` |
+| `7856414` | `xbox360: silence input GUID warning and correct the asset comment` |
+| `55d4450` | `xbox360: test packaging and launch helpers` |
+| `5085508` | `docs(xbox360): record audio backend, renderer fixes, packaging and test plan` |
 
 **Commit:** local only, from the `/tmp` copy. Git plumbing (`status`/`diff`/`commit`) hangs on the
 `/root` mount, so the tree **and** `.git` were copied to `/tmp/opencode/bs-src`, where git works.
