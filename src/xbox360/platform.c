@@ -38,6 +38,7 @@ static bool s_frame_begun = false;
 static bool s_present_failing = false;
 static uint32_t s_frame_address = 0;
 static volatile bool s_terminate_requested = false;
+static uint32_t s_resolve_clear = X360_EDRAM_CLEAR_ARGB;
 
 static void x360_on_terminate(void) {
     // Called by the kernel when Xbox Home ends the title. Only signal the frame loop here: no
@@ -115,6 +116,7 @@ bool platformInit(int32_t reqW, int32_t reqH, const char *title, bool headless, 
     s_frame_address = 0;
     s_present_failing = false;
     s_terminate_requested = false;
+    s_resolve_clear = X360_EDRAM_CLEAR_ARGB;
     s_platform_open = true;
 
     xsdk_on_terminate(x360_on_terminate);
@@ -135,7 +137,7 @@ void platformExit(void) {
     // A frame can be left acquired if the engine stops between beginFrame and swap. Resolve it so
     // the GPU is not torn down with an unfinished target.
     if (s_frame_begun) {
-        xsdk_gpu_resolve(s_frame_address, (uint32_t) s_width, (uint32_t) s_height, X360_EDRAM_CLEAR_ARGB);
+        xsdk_gpu_resolve(s_frame_address, (uint32_t) s_width, (uint32_t) s_height, s_resolve_clear);
         xsdk_present_end();
         s_frame_begun = false;
     }
@@ -166,7 +168,7 @@ void platformSwapBuffers(void) {
     if (!s_frame_begun && !X360_presentBegin())
         return;
 
-    xsdk_gpu_resolve(s_frame_address, (uint32_t) s_width, (uint32_t) s_height, X360_EDRAM_CLEAR_ARGB);
+    xsdk_gpu_resolve(s_frame_address, (uint32_t) s_width, (uint32_t) s_height, s_resolve_clear);
 
     // Queue the frame; the vblank callback shows it once the GPU has finished it. The display stays
     // alive if present_end fails, and the next frame tries again.
@@ -215,6 +217,10 @@ void platformSetWindowSize(int32_t width, int32_t height) {
 void platformSetWindowTitle(const char *title) {
     // There is no title bar; keep the name in the log for game_change diagnostics.
     logInfo("xbox360: title '%s'\n", title != NULL ? title : "");
+}
+
+void X360_setResolveClear(uint32_t argb) {
+    s_resolve_clear = argb;
 }
 
 void *platformGetProcAddress(const char *name) {

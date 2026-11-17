@@ -76,22 +76,31 @@ PC. See xSDK `docs/GETTING_STARTED.md`.
 The probe exits after 180 frames or when Back is pressed. Its exit status is 0 only if
 every check passed; the last log line reports the counts.
 
-## 3. Engine bootstrap (no renderer output yet)
+## 3. Engine (native Xenos renderer)
 
-The engine target is gated while the renderer and audio backend are being written. It now
-builds the Milestone 2 platform layer with the upstream no-op renderer: DataWin parsing,
-the VM, input polling and display pacing run, but nothing is drawn.
+The engine target is gated behind `BUTTERSCOTCH_XBOX360_ENGINE=ON`. Add
+`-DENABLE_XBOX360_RENDERER=ON` to build and select the native Xenos renderer; without it the
+build selects the upstream no-op renderer, which is still useful for exercising DataWin
+parsing, the VM, input polling and presentation pacing without drawing.
+
+`-DXSDK_TOOLCHAIN=<prefix>` overrides the toolchain location (CMake's cache default is
+`$ENV{HOME}/xsdk-gcc`), which is how a toolchain built elsewhere (for example
+`/tmp/opencode/xsdk-gcc`) is used.
 
 ```sh
 cmake -S . -B build-xbox360-engine -G Ninja \
-  -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON \
   -DCMAKE_TOOLCHAIN_FILE="$HOME/ref/xsdk/cmake/xsdk.cmake" \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-xbox360-engine
 # -> build-xbox360-engine/butterscotch.xex
 ```
 
-Do not expect graphical output yet. `docs/PORTING_STATUS.md` records the exact state.
+`xsdk_add_shaders()` compiles `src/xbox360/shaders/x360.{vert,frag}` for **every** xbox360
+build (the renderer source is always compiled), so `glslang` and `build/host/libxsc.so` must
+be present even for a no-op-renderer engine build. `docs/PORTING_STATUS.md` records which
+renderer features are implemented and which are still stubs.
 
 ## 3.1 Host syntax check of the platform layer
 

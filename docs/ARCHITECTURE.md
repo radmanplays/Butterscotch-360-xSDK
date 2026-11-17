@@ -11,7 +11,8 @@ Status labels used throughout the project:
 - **Emulator-tested** — run under Xenia or another emulator.
 - **Console-tested** — run on a physical Xbox 360.
 
-As of Milestone 1, nothing is emulator- or console-tested.
+As of Milestone 3, the probe `.xex` is cross-compiled; the renderer code exists but is not
+yet cross-compiled, and nothing is emulator- or console-tested.
 
 ---
 
@@ -53,7 +54,8 @@ files patched are listed in section 9.
    - `dataWinPath = "game:/data.win"` (the title's own directory),
    - `saveFolder = "game:/"` provisionally (writable when the title runs from the hard
      disk; D-009's disc/HDD save split is still open),
-   - `renderer = NOOP` for the Milestone 2 bootstrap; Milestone 3 changes it to `XBOX360`,
+   - `renderer = XBOX360` when built with `ENABLE_XBOX360_RENDERER`, otherwise `NOOP` (the
+     bootstrap renderer used to exercise parsing/VM/presentation without drawing),
    - `osType = OS_XBOX360`,
    - in-memory DataWin loading (`DATAWINLOADTYPE_LOAD_IN_MEMORY_AHEAD_OF_TIME`).
 3. `loop()` in `src/loop.c` loads DataWin, creates the VM, calls `platformInit`, creates
@@ -100,9 +102,11 @@ Per frame, `src/loop.c` calls `platformHandleEvents`, updates the VM and Runner,
 ### 4.1 Coordinate and colour conventions
 
 GameMaker draws in pixels with y downwards and a top-left origin. The engine's
-`applyProjection` supplies matrices in upstream's GL convention. The Xbox 360 shaders
-convert to D3D clip space (y up, z 0..1) and map pixel coordinates to the viewport.
-`box`/GUI drawing is submitted through the same pipeline with an orthographic projection.
+`applyProjection` supplies matrices in upstream's GL convention. Xenos clip space already
+matches D3D9's (y down in screen space, z 0..w), so the renderer uses the matrices **as-is**
+and applies none of the GL renderer's `z = 2z - w` / `flipClipY` fix-ups (D-018). Front-face
+winding is clockwise to match the flipped Y. `box`/GUI drawing is submitted through the same
+pipeline with an orthographic projection.
 
 Colours in the renderer interface are GameMaker BGR (`0xBBGGRR`) with a separate alpha.
 They are converted once to the `A8R8G8B8` representation the GPU samples and blends.
@@ -122,31 +126,33 @@ present_end
 ```
 
 `beginView` sets the viewport and scissor for the room view. `beginGUI` sets an
-orthographic projection over the GUI rectangle. `setRenderTarget(surfaceID)` ends the
-current pass (flush + resolve) and starts one into an off-screen texture of the surface's
-size. `setRenderTarget(-1)`/`RENDER_TARGET_HOST_FRAMEBUFFER` ends the off-screen pass,
-resolves the surface texture, and re-establishes the on-screen target. Because a resolve
-invalidates target/depth/shader/literal/slot-0 state, the renderer re-applies all of it.
-
-Surfaces are `XSDK_FORMAT_A8R8G8B8` tiled textures, created with
-`xsdk_texture_create`. Their dimensions are rounded up to the resolve's 32-pixel width
-requirement, and the engine-visible size stays the requested size.
+orthographic projection over the GUI rectangle. **Off-screen render targets are not
+implemented yet (stub).** The intended design: `setRenderTarget(surfaceID)` ends the current
+pass (flush + resolve) and starts one into an off-screen texture of the surface's size;
+`setRenderTarget(-1)`/`RENDER_TARGET_HOST_FRAMEBUFFER` ends the off-screen pass and
+re-establishes the on-screen target; and because a resolve invalidates
+target/depth/shader/literal/slot-0 state, the renderer re-applies all of it. Surfaces are
+intended to be `XSDK_FORMAT_A8R8G8B8` tiled textures created with `xsdk_texture_create`,
+their dimensions rounded up to the resolve's 32-pixel width requirement while the
+engine-visible size stays the requested size. Today `createSurface`/`surfaceExists`/
+`surfaceResize`/`surfaceFree`/`surfaceGetWidth`/`surfaceGetHeight` track bookkeeping only, and
+`drawSurface`/`surfaceCopy`/`surfaceGetPixels`/`surfaceSetPixels` are stubs.
 
 ### 4.3 Geometry batching
 
-There is no index buffer requirement for sprite work. Each sprite/tile/primitive batch
-appends vertices to one dynamic vertex buffer in GPU memory:
+Sprite work needs no index buffer. Each sprite/tile/primitive batch appends six-vertex quads
+(or raw vertices) to a CPU staging array, then flushes them into GPU memory:
 
-- Allocations are whole 64 KiB pages, allocated once and reused per frame.
-- Vertex layout: position (float2), colour (float4 or packed), texcoord (float2). The
-  exact format is fixed by the build-time shader.
-- A batch is flushed when the texture, blend state, shader, projection or target
-  changes, or when the buffer would overflow.
-- Writes use `xsdk_gpu_invalidate()` after CPU writes and before draws; buffers are not
-  rewritten while a queued draw can still read them (fence before reuse, or a
-  multi-buffered ring sized to the frames in flight).
-- No per-frame `malloc` on the draw path: the ring and staging arrays are preallocated
-  and grow only up to a measured cap.
+- Vertex layout `X360Vertex { float x,y,z; float r,g,b,a; float u,v; }` (stride 36),
+  `XSDK_PRIMITIVE_TRIANGLE_LIST`, non-indexed (`xsdk_gpu_draw` auto-indexes).
+- GPU storage is one 4 MB bump arena (`xsdk_gpu_alloc`). Every flush bump-allocates its own
+  region, so regions are never reused within a frame and queued draws stay valid; the arena
+  wraps only after a `xsdk_gpu_fence`/`xsdk_gpu_wait`.
+- A batch is flushed when the texture, blend/depth/raster/alpha-test state, matrix or target
+  changes, or when it reaches 4096 quads.
+- CPU writes to GPU memory use volatile 32-bit stores, followed by `xsdk_gpu_invalidate()`
+  before the draw.
+- No per-frame `malloc` on the draw path: the staging array and arena are allocated once.
 
 ### 4.4 Textures
 
@@ -169,9 +175,10 @@ are converted to normalized UVs exactly as the GL renderers do, including the
 
 ### 4.5 Fonts and text
 
-Fonts are texture pages plus glyph metrics from the data file. Text is drawn as a
-textured quad batch through the same sprite shader. xSDK's `xsdk_text_*` fixed bitmap
-font is used only for developer diagnostics (frame time, memory), never for game text.
+**Not implemented (stub).** The intended design is fonts as texture pages plus glyph metrics
+from the data file, drawn as a textured quad batch through the same sprite shader; xSDK's
+`xsdk_text_*` fixed bitmap font would be used only for developer diagnostics, never for game
+text. `drawText`/`drawTextColor`/`drawTextUI` currently log once and draw nothing.
 
 ### 4.6 Blending, alpha test, colour write
 
@@ -187,18 +194,22 @@ font is used only for developer diagnostics (frame time, memory), never for game
 
 - Built-in pipelines: GLSL sources under `src/xbox360/shaders/`, compiled at build time
   by `xsdk_add_shaders()`.
-- GameMaker shaders: the asset's GLSL is inspected and translated into xSDK's supported
-  GLSL subset where possible. Each compile failure is logged with the shader name and
-  reason. `shadersSupported()` returns true because built-in shaders exist; per-asset
-  success is tracked separately.
-- Uniforms/samplers are bound by name through `xsdk_shader_constant` metadata.
+- GameMaker shaders: **not implemented yet.** The planned approach is to inspect the asset's
+  GLSL and translate it into xSDK's supported subset, logging each failure with the shader
+  name and reason (D-007). Currently `gpuSetShader`/`gpuResetShader` only track the current
+  shader id, `shaderGetUniform`/`shaderGetSamplerIndex` return -1, the uniform setters are
+  no-ops, and `shadersSupported()` returns **false** — so the engine's shader paths are
+  honestly reported as unsupported rather than silently drawn with the default shader.
+- Uniforms/samplers are bound by name through `xsdk_shader_constant` metadata (planned).
 
 This is the highest-risk area and is isolated so the rest of the renderer works with the
 built-in shaders even when a game shader is unsupported.
 
 ## 5. Audio
 
-`src/audio/xbox360/x360_audio_system.c` implements `src/audio_system.h`.
+`src/audio/xbox360/x360_audio_system.c` implements `src/audio_system.h` as a **silent stub**
+(Milestone 4 bootstrap): it satisfies the vtable with safe defaults and produces no sound.
+The design below is the planned real backend (D-008); none of it is implemented yet.
 
 - Sources are decoded with the upstream decoders (OGG/WAV) on a worker/engine thread.
 - A single feeder thread calls `xsdk_audio_next_frame()` and mixes all active voices
@@ -258,13 +269,11 @@ This list must stay small and reviewed. Each entry names the file, the change an
 |---|---|---|---|
 | `CMakeLists.txt` | Add `PLATFORM=xbox360` toolchain validation, audio backend, feature defaults, console link/packaging block, no-op engine bootstrap. | Native xSDK build. | Applied |
 | `src/platformdefs.h` | Add `XBOX360` to `enum GraphicsAPI`. | Select the native renderer. | Applied (no selector yet) |
-| `src/loop.c` | Create `X360Renderer`, `ensureTextureLoaded` hook, create `X360AudioSystem`. | Shared loop must know the backend (D-004). | Pending Milestones 3–4 |
+| `src/loop.c` | Create `X360Renderer` (`ENABLE_XBOX360_RENDERER`), create `X360AudioSystem` (`USE_XBOX360_AUDIO`). | Shared loop must know the backend (D-004). | Applied |
 | `src/loop.c` | Exclude `PLATFORM_XBOX360` from the POSIX crash-signal handler (`sigaction` is not provided by newlib/xSDK). | The console kernel owns fatal-error handling; the code would not link/behave as on desktop. | Applied |
 
 The platform layer itself is new code: `src/xbox360/main.c`, `platform.c`, `log.c`,
-`x360_input.c`, `x360_input.h`, `x360_platform.h`. Nothing else is new:
-`src/loop.c` and the renderer/audio selection are still unmodified, which is why the
-engine bootstrap selects `NOOP`.
+`x360_input.c`, `x360_input.h`, `x360_platform.h`, `x360_renderer.{h,c}`, `shaders/*`.
 
 Everything else is new files under `src/xbox360/`, `src/audio/xbox360/` and `docs/`.
 

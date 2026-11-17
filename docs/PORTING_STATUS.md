@@ -1,8 +1,9 @@
 # Porting Status
 
-**Last updated:** 2026-11-15 (session resumed; toolchain build in progress)
+**Last updated:** 2026-11-17 (the **full Xbox 360 engine now cross-compiles to a valid `.xex`**; the renderer is still unverified on hardware)
 **Branch:** `xbox360`
-**Current milestone:** 2 — Platform layer (implemented, cross build pending)
+**HEAD:** `dbf402b xbox360: platform layer, renderer skeleton prep, docs, and Codespaces setup` (all work below is uncommitted working-tree state)
+**Current milestone:** 3 — native Xenos renderer. Toolchain, `libxsdk.a`, the probe `.xex` and now the **full engine `.xex`** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) all build. Exactly one compile error was found and fixed to get there (section 5.10). The engine has **not** been run on an emulator or console, so no rendering behaviour is verified (sections 6–7).
 
 ---
 
@@ -24,10 +25,37 @@ the repository.
 
 ## 2. Environment
 
-- Host: Android/Termux, aarch64, 8 cores, ~1.9 GB RAM, 84 GB free.
-- Host compiler: clang 21.1.8 (`gcc`/`g++` are clang symlinks).
-- Installed for the build: `cmake 4.3.4`, `ninja`, `bison`, `flex`, `texinfo`,
-  `libmpc`, `libgmp`, `libmpfr`, `patch`, `curl`, `xz-utils`.
+- Host: Ubuntu 24.04.3 LTS (noble), aarch64 (root shell), 8 CPUs, ~72 GB free on `/`.
+  **Not Termux.** Host compilers are `gcc`/`cc` 13 (no clang installed); `make`, `cmake`,
+  `ninja`, `bison`, `flex`, `patch`, `python3`, `git`, `curl` present.
+- Host packages installed for the toolchain build: `ninja-build`, `bison`, `flex`, `texinfo`,
+  `libgmp-dev`, `libmpfr-dev`, `libmpc-dev`, `m4`, `zlib1g-dev`, and a complete `libc6-dev`
+  (multiarch headers at `/usr/include/aarch64-linux-gnu/bits/libc-header-start.h`).
+- **Sandbox filesystem quirk (root cause of the earlier binutils failure).** `/root` is a
+  `qroot-bind` mount where the sandbox returns `EFAULT` ("Bad address") when resolving a
+  **relative** path that contains `..` and whose target does not exist; GCC reports that as
+  a fatal error. Binutils' `-I../bfd` include search therefore failed at
+  `bits/libc-header-start.h`. The plain rootfs (`/tmp`) is free of the quirk. Relative
+  include paths into the workspace mount can also hang host `gcc`; use **absolute** `-I`
+  paths (CMake/Ninja do).
+- xSDK: pinned commit `ade2c81d914634834d77394c5d9f8c4575f395bc` (`$HOME/ref/xsdk`), also
+  copied to `/tmp/opencode/ref/xsdk` where it is built.
+- Toolchain: relocated to `/tmp/opencode` (no quirk) and **built to completion** there:
+  `PREFIX=/tmp/opencode/xsdk-gcc WORK=/tmp/opencode/xsdk-gcc-work JOBS=2 bash /tmp/opencode/ref/xsdk/tools/toolchain/build.sh`.
+  Installed and verified: binutils **2.47** (`GNU ld (GNU Binutils) 2.47.20260726`),
+  GCC **15.3.0** (`powerpc-xsdk-elf-gcc (GCC) 15.3.0`), newlib **4.6.0**
+  (`_NEWLIB_VERSION "4.6.0"`). Live prefix `/tmp/opencode/xsdk-gcc`; the old empty
+  `$HOME/xsdk-gcc` is unused. A C-only `libstdc++.a` placeholder was created so xSDK's
+  hardcoded `-lstdc++` link works for C targets; the full C++ runtime (`gcc-stage2`) is not built.
+- `/root` is a `qroot-bind` mount that is **extremely slow and intermittently fails**
+  (`EAGAIN`/`ECONNREFUSED`/"Resource temporarily unavailable") for directory traversal and
+  multi-file reads. `git status`/`diff` time out; a recursive copy or a full-tree compile
+  routinely stalls. Individual file reads work. This, not the toolchain, is what blocks the
+  engine cross-build here (section 6).
+- `git status/diff/write-tree/rev-parse` have timed out/hung in this environment and
+  `git commit` previously failed (`unable to write new index file`), so repository/index
+  operations and working-tree cleanliness are **not safely verifiable** from here. Do not
+  rely on git plumbing until run in a healthy environment.
 - No physical Xbox 360 and no working Xenia environment here. Anything needing the
   console is **unverified** and is labelled as such.
 
@@ -68,47 +96,76 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
 
 - [x] Repository bootstrapped from upstream `main`, branch `xbox360`, upstream history
       intact; `AGENTS.md` and `docs/` present.
-- [x] Network access and host tooling verified.
-- [x] xSDK cloned and audited (README, GETTING_STARTED, GUIDE, PITFALLS, PARITY,
-      HARDWARE, headers, samples `hello`/`triangle`/`sound`, CMake integration).
+- [x] xSDK audited at the pinned revision (README, GETTING_STARTED, GUIDE, PITFALLS, PARITY,
+      HARDWARE, headers, samples, CMake integration). The pinned xSDK is now checked out **and
+      built** in this environment (see below).
 - [x] Butterscotch audited (CMake structure, platform interface, renderer/audio/file
-      interfaces, `loop.c` selection logic, `switch`/`vita`/`ps2` backends).
-- [x] Mandatory documents created: `PORTING_SPEC.md`, `PORTING_STATUS.md`,
+      interfaces, `loop.c` selection logic, console backends).
+- [x] Mandatory documents created and maintained: `PORTING_SPEC.md`, `PORTING_STATUS.md`,
       `ARCHITECTURE.md`, `DECISIONS.md`, `COMPATIBILITY.md`, `MEMORY.md`.
 - [x] xSDK pin recorded in `deps/xsdk.rev`; update procedure in `ARCHITECTURE.md`.
 - [x] `PLATFORM=xbox360` CMake integration:
       - requires `<xsdk>/cmake/xsdk.cmake` (fails with a clear message otherwise);
       - forces GL renderers off, `VIDEO_BACKEND=none`, `AUDIO_BACKEND=xbox360`;
-      - builds the self-checking probe with `xsdk_add_xex()`;
-      - has a gated full-engine branch (`BUTTERSCOTCH_XBOX360_ENGINE=ON`) that is not
-        yet expected to link.
+      - builds the self-checking probe with `xsdk_add_xex()` unless `BUTTERSCOTCH_XBOX360_ENGINE=ON`;
+      - engine path defaults to the no-op renderer/audio bootstrap; `ENABLE_XBOX360_RENDERER`
+        is now an opt-in option (still incomplete) instead of being forced off.
 - [x] `tools/xbox360_probe/main.c`: GPU open, 720p present, resolve, pixel readback,
       PASS/FAIL checks, 180 frames or Back, clean shutdown.
 - [x] `docs/BUILDING.md` with host, probe and toolchain commands.
-- [x] Milestone 1 committed as `12fab06` (probe, CMake integration, documents).
-- [x] Milestone 2 platform layer:
+- [x] Milestone 1 committed as `12fab06`.
+- [x] Milestone 2 platform layer committed as part of `dbf402b`:
       - `src/xbox360/main.c`: fixed console configuration (`game:/data.win`,
-        `OS_XBOX360`, in-memory DataWin load); currently selects the no-op renderer
-        until the Xenos renderer exists.
+        `OS_XBOX360`, in-memory DataWin load); selects `XBOX360` renderer when
+        `ENABLE_XBOX360_RENDERER` is defined, else `NOOP`.
       - `src/xbox360/platform.c`: GPU/display lifetime, 720p presentation, eDRAM
         resolve and present, frame acquisition for the renderer, terminate handling,
-        millisecond-granularity frame pacing.
+        frame pacing.
       - `src/xbox360/x360_input.c`: four `XamInputGetState` slots mapped to the
         upstream gamepad state, including analog triggers and pressed/released edges.
-      - `src/xbox360/log.c`: plain-text `platformLog` through `xsdk_log_write_bytes`
-        (no ANSI escapes in the console log).
+      - `src/xbox360/log.c`: plain-text `platformLog` through `xsdk_log_write_bytes`.
       - `src/xbox360/x360_platform.h`: internal renderer/platform present contract.
       - `src/platformdefs.h`: `XBOX360` added to `enum GraphicsAPI`.
-- [x] CMake bootstrap path: `PLATFORM=xbox360` engine builds use the no-op renderer
-      until `X360Renderer_create()` exists; the audio backend is declared but not
-      enabled until `src/audio/xbox360` exists, so audio intentionally falls back to
-      the upstream no-op audio system.
-- [x] Milestone 3 preparation (host-only): `src/xbox360/x360_renderer.{h,c}` skeleton
-      with complete vtable stubs and basic frame acquire/eDRAM target setup; guarded
-      `ENABLE_XBOX360_RENDERER` selection hooks added in `src/loop.c` and `src/xbox360/main.c`
-      (bootstrap still forces no-op). Host syntax check: `clang -fsyntax-only ... src/xbox360/x360_renderer.c` → exit 0.
-- [ ] Minimal XEX built with xSDK (blocked on the toolchain build).
-- [ ] Host desktop build linked end to end (host is Android; see section 5).
+- [x] Milestone 3 preparation (committed in `dbf402b`, host-only): `src/xbox360/x360_renderer.{h,c}`
+      skeleton with complete vtable stubs and basic frame acquire/eDRAM target setup; guarded
+      `ENABLE_XBOX360_RENDERER` hooks in `src/loop.c` and `src/xbox360/main.c`.
+- [x] xSDK cloned/checked out at the pinned commit (`ade2c81…`) under `/tmp/opencode/ref/xsdk`
+      and its `powerpc-xsdk-elf` cross toolchain built to completion.
+- [x] `build/libxsdk.a` built (4,343,914 bytes) and the host shader compiler
+      `build/host/libxsc.so` built.
+- [x] **Milestone 1 minimal XEX built with xSDK**: `tools/xbox360_probe/main.c` packaged to
+      `butterscotch_probe.xex` (397,312 bytes, valid `XEX2` header).
+- [ ] Host desktop build linked end to end (host is Android; pre-existing GL link issue noted).
+- [x] Milestone 3 renderer **implementation written** (host-side; **not yet cross-compiled**).
+      `src/xbox360/x360_renderer.c` (≈67 KB, single source with no per-function `#ifdef`s) now
+      implements the full `Renderer` vtable:
+      - **Page upload**: `DataWin_loadTxtrIfNeeded` → optional external file → `ImageDecoder_decodeToRgba`
+        (wuffs/bzip2) → tiled `XSDK_FORMAT_R8G8B8A8` texture (`xsdk_texture_create`/`_upload`),
+        then `xsdk_gpu_invalidate`. POT pages use `XSDK_ADDRESS_WRAP`, non-POT `XSDK_ADDRESS_CLAMP`;
+        point/linear filter from `renderer->texFilter`; one shared 1×1 white texture for
+        untextured draws.
+      - **Geometry**: `X360Vertex { float x,y,z; float r,g,b,a; float u,v; }` (stride 36),
+        `XSDK_PRIMITIVE_TRIANGLE_LIST`, six vertices per quad, non-indexed. Vertex data lives in
+        a 4 MB bump arena (`xsdk_gpu_alloc`); each flush bump-allocates its own region so queued
+        draws stay valid, waiting on a fence (`xsdk_gpu_fence`/`_wait`) before wrapping. CPU
+        writes use volatile 32-bit stores + `xsdk_gpu_invalidate`.
+      - **State**: full blend-mode/factor mapping (mirrors the GL renderer), alpha test in the
+        fragment-shader push constant, colour-write mask, depth test/write/cull; every state
+        setter flushes the pending batch first so quads keep the state they were issued with.
+      - **Draws**: sprite/part/pos/tiled, rectangle/line/triangle, `primitiveBegin`/`End`,
+        `textureGetUVs`, texture handles (`tpagIndex+1`), nine-slice through the shared defaults.
+      - **Frame/view/GUI**: `beginFrame` acquires the front buffer, sets the eDRAM target and
+        reloads the shader pair (a resolve drops it); `beginView` mirrors `GLCommon_beginView`
+        + `VMBuiltins_applyD3DDefaultView`; `beginGUI` mirrors `GLCommon_setGuiProjection`;
+        `clearScreen` is a full-target clip-space quad plus `X360_setResolveClear`.
+      - **Still stubbed and logged**: surfaces / render-target switching, `surface_get_pixels`,
+        `set_pixels`, depth/stencil surfaces, text/fonts and the GameMaker shader system.
+- [x] Milestone 3 shaders and build wiring: `src/xbox360/shaders/x360.{vert,frag}` (GLSL 450,
+      push-constant MVP and alpha test) and `xsdk_add_shaders(butterscotch …)` in the
+      `PLATFORM=xbox360` CMake branch, generated for every xbox360 build because the renderer
+      source is globbed in either way. `src/xbox360/platform.c`/`x360_platform.h` now track a
+      configurable resolve/clear colour (`X360_setResolveClear`) used by `platformSwapBuffers`.
+- [x] Milestone 4 bootstrap (host-side, **silent stub**): added `src/audio/xbox360/x360_audio_system.{h,c}` implementing the `AudioSystem` vtable as a no-op (correct interface, safe defaults), wired `AUDIO_BACKEND=xbox360` to define `USE_XBOX360_AUDIO` in CMake, and selected in `src/loop.c`. No real xSDK audio mixer/output yet.
 
 ---
 
@@ -157,38 +214,67 @@ errors**. The failure is therefore pre-existing on this host, not caused by the 
 A desktop Linux/macOS build with a supported backend remains to be run in CI or on
 another machine.
 
-### 5.4 Toolchain build
+### 5.4 Cross toolchain build (complete)
+
+Earlier attempts under `$HOME` failed at binutils with
+`fatal error: ../bfd/bits/libc-header-start.h: Bad address`. Root cause: the `/root`
+`qroot-bind` mount returns `EFAULT` for relative `..` paths with no target (section 2).
+The build was moved to the plain rootfs and run to completion:
 
 ```sh
-PREFIX=$HOME/xsdk-gcc WORK=$HOME/xsdk-gcc-work JOBS=3 \
-  bash $HOME/ref/xsdk/tools/toolchain/build.sh
+PREFIX=/tmp/opencode/xsdk-gcc WORK=/tmp/opencode/xsdk-gcc-work JOBS=2 \
+  bash /tmp/opencode/ref/xsdk/tools/toolchain/build.sh
 ```
 
-First attempt (15:27–15:51): binutils (~29 MB) and GCC (~101 MB) downloaded and
-checksum-verified; the newlib download from `sourceware.org` failed with
-`curl: (28) Connection timed out after 300002 milliseconds`. The script exited with code
-28 before any compile step.
+Result: **success**, all stages installed at `/tmp/opencode/xsdk-gcc`. Verified:
 
-Recovery (15:54): fetched the pinned archive from `https://mirrors.kernel.org/sourceware/newlib/`,
-verified the script's SHA-256 (`6ff27e3b…` → OK), placed it in `$WORK/src`, and restarted
-the script. Binutils completed (`binutils.done` stamped 16:07).
+```sh
+/tmp/opencode/xsdk-gcc/bin/powerpc-xsdk-elf-ld  --version  # GNU ld (GNU Binutils) 2.47.20260726
+/tmp/opencode/xsdk-gcc/bin/powerpc-xsdk-elf-gcc --version  # powerpc-xsdk-elf-gcc (GCC) 15.3.0
+grep _NEWLIB_VERSION …/powerpc-xsdk-elf/include/_newlib_version.h  # 4.6.0
+```
 
-Build attempts have been cancelled repeatedly by session/server or device restarts
-(device instability during long builds). The script reuses completed stages
-(`binutils.done`) and re-runs `gcc-stage1` (no `.done` stamp yet), but `make` can reuse
-existing objects in `$HOME/xsdk-gcc-work/build/gcc-stage1` (411 `.o` files observed at
-17:28), so progress is partially incremental across restarts. Current run: started 17:33
-with `JOBS=1`, same `PREFIX`/`WORK` (`nohup`, `gcc-stage1` make in progress). For
-stability it was made slower without restart by applying `renice -n 19` and `ionice -c 3`
-to active build processes (future restarts should prefer `nice -n 19 ionice -c 3 ...`).
-**No completed toolchain yet.** Full output is captured in `$HOME/toolchain-build.log`. If
-the device restarts, restart (preferably `nice -n 19 ionice -c 3 JOBS=1 ...`) and update
-this section.
+Logs under `/tmp/opencode/xsdk-gcc-work/logs/`. The full C++ runtime (`gcc-stage2`) was
+**not** built; a C-only `libstdc++.a` placeholder satisfies xSDK's hardcoded `-lstdc++`
+for the C-only probe/engine link.
 
-Separately (host, independent of the cross toolchain), `make -C $HOME/ref/xsdk -j2 build/host/libxsc.so`
-completed successfully on 2026-11-15 and produced `build/host/libxsc.so` (~1.7M).
+### 5.5 xSDK library build
 
-### 5.5 Platform-layer syntax check (host)
+```sh
+make -C /tmp/opencode/ref/xsdk TOOLCHAIN=/tmp/opencode/xsdk-gcc/bin/powerpc-xsdk-elf-
+```
+
+Result: **success**. `build/libxsdk.a` = 4,343,914 bytes; host shader compiler
+`build/host/libxsc.so` also built (needed by `xsdk_add_shaders`).
+
+### 5.6 Milestone 1 probe XEX (PowerPC + XEX packaging)
+
+`tools/xbox360_probe/main.c` was cross-compiled and packaged:
+
+```sh
+# compile with the xsdk toolchain, link libxsdk.a, then:
+python3 /tmp/opencode/ref/xsdk/tools/elf2xex.py probe.elf butterscotch_probe.xex
+```
+
+Result: **`butterscotch_probe.xex`, 397,312 bytes, header magic `XEX2`** (verified with
+`od`). `xenia_scan.py` over the ELF reports only three Xenia-skipped instructions in newlib
+`_dtoa_r`/`plan_values` (expected, not a port defect). This is **cross-compiled**, not
+emulator- or console-tested.
+
+### 5.7 Engine CMake configure (cross)
+
+```sh
+cmake -S <repo> -B /tmp/opencode/engine-build -G Ninja \
+  -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc
+```
+
+Result: **configure succeeds** (103 compile steps generated) and `xsdk_add_shaders` runs the
+host toolchain, producing `/tmp/opencode/engine-build/butterscotch_shaders.h` (4,713 bytes,
+exit 0). The **build** itself has not completed (section 6).
+
+### 5.8 Platform-layer syntax check (host)
 
 ```sh
 clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -D__XSDK__ \
@@ -202,7 +288,7 @@ clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -D__XSDK__ \
 Result: **exit 0**, no warnings under `-Wall -Wextra -Werror`. This validates the xSDK
 API usage and the upstream type contracts, not PowerPC code generation or console behaviour.
 
-### 5.6 Host CMake re-check after the CMake changes
+### 5.9 Host CMake re-check after the CMake changes
 
 ```sh
 cmake -S . -B build-host -G Ninja -DBACKEND=noop -DENABLE_NOOP_RENDERER=ON \
@@ -215,46 +301,118 @@ Configure: **success**. Build: **same pre-existing failure** as section 5.3 — 
 GL symbols from `src/gl_common/gl_common.c` on Android/Termux. The `XBOX360` enum addition
 and the CMake changes did not introduce new diagnostics.
 
+### 5.10 Full engine cross-build — VERIFIED (2026-11-17)
+
+The full engine was cross-compiled from a copy of the working tree on the reliable `/tmp`
+filesystem, because the `/root` workspace mount stalls multi-file reads (section 2).
+
+**Backup (done first, read-only on the source).** The whole working tree, including
+uncommitted changes, was copied to `/tmp/opencode/bs-src` and archived:
+
+```sh
+tar -C /tmp/opencode/bs-src -czf /tmp/opencode/backup/butterscotch-360-worktree-<ts>.tar.gz .
+# 6.2 MB; the original /root tree is untouched. The copy excludes only src/android
+# (upstream-only, not compiled for xbox360), .git and the generated build dirs.
+```
+
+**Configure:**
+
+```sh
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-build2 -G Ninja \
+  -DPLATFORM=xbox360 \
+  -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_BUILD_TYPE=Release
+```
+
+Configure: **success** (6.2 s; GCC 15.3.0 cross-compiler identified). `xsdk_add_shaders`
+generated `butterscotch_shaders.h` (4,713 bytes).
+
+**Build:**
+
+```sh
+cmake --build /tmp/opencode/engine-build2      # == ninja -j4
+```
+
+Result: **build succeeds, exit 0** — 102 objects compiled, executable linked, `.xex`
+packaged. Exactly **one** source error had to be fixed first (below). The only warning is a
+`-Wstringop-truncation` on `src/xbox360/x360_input.c:97` (a bounded `strncpy` of a 63-byte
+GUID into a 64-byte field; benign).
+
+Artifacts in `/tmp/opencode/engine-build2/`:
+
+| Artifact | Size | Check |
+|---|---|---|
+| `butterscotch` (ELF) | 5,052,832 bytes | `readelf`: `PowerPC`, type `EXEC`, entry `0x822cff80` |
+| `butterscotch.xex` | 3,190,784 bytes | header magic `XEX2` |
+
+`xenia_scan.py` (run automatically by `xsdk_add_xex`) reports **694 instructions Xenia skips**
+(in wuffs / box2d / newlib `_dtoa_r` / `plan_values`) — informational only, not a build
+failure. Renderer symbols `X360Renderer_create`, `x360Init` and `x360LoadPage` are present in
+the ELF, confirming the renderer is compiled into the engine image.
+
+**The one fix required to build** (`src/xbox360/x360_renderer.c`, function `x360LoadPage`):
+
+```c
+// was:  if (!dw || !dw->txtr.present || (uint32_t)pageId >= dw->txtr.count) { ... }
+// 'present' is a member of Texture, not of the Txtr container. Replaced with:
+    if (!dw || (uint32_t)pageId >= dw->txtr.count) { ... }
+    Texture *txtr = &dw->txtr.textures[pageId];
+    DataWin_loadTxtrIfNeeded(dw, (uint32_t)pageId);
+    if (!txtr->present) { ... }   // proper per-texture presence check
+```
+
+No other compile or link errors. This is a **cross-compiled** result only: the engine has
+**not** been executed under an emulator or on a console (see sections 6–7).
+
 ## 6. Blockers
 
-1. **Toolchain build not finished / unstable host.** Until `powerpc-xsdk-elf-gcc` and
-   `xsdk/build/libxsdk.a` exist, there is no cross build and no XEX. The first attempt
-   failed on a newlib download timeout (exit 28); recovery completed binutils but
-   `gcc-stage1` has been interrupted repeatedly by session/server/device restarts on this
-   Android/Termux device. Likely contributors (not definitively proven without kernel/OOM
-   logs): memory pressure during GCC compilation, sustained CPU/thermal load, or Android
-   killing the session/process. Mitigations in use: `JOBS=1`, reuse of completed stages and
-   existing gcc-stage1 objects, `nohup`, swap present (~4Gi), and lowered scheduling/IO
-   priority (`nice -n 19`, `ionice -c 3`) on the active build (slower, more stable).
-   Current run: 17:33, `gcc-stage1` make in progress. Continuation is possible but may
-   require multiple restarts; a more capable Linux host (or prebuilt `powerpc-xsdk-elf`
-   toolchain) would be more reliable. Android/Termux as the full bootstrap host remains
-   unproven.
-2. **Renderer absent.** The engine bootstrap uses the no-op renderer, so it can prove
-   DataWin parsing, the VM and platform lifetime, but it draws nothing. Milestone 3 must
-   implement `src/xbox360/x360_renderer.c` before any graphical claim.
-3. **Audio absent.** `AUDIO_BACKEND=xbox360` has no sources yet and deliberately falls
-   through to the upstream no-op audio system.
-4. **Shader tooling partly absent.** `xsdk_add_shaders()` needs glslang (and glslang-xenon
-   for HLSL) and xost's host compiler library. `make -C $HOME/ref/xsdk -j2 build/host/libxsc.so`
-   completed successfully on 2026-11-15 (host `gcc`, `build/host/libxsc.so` ~1.7M).
-   glslang/glslang-xenon are still not obtained. Not needed for the probe (no shaders),
-   but required from Milestone 3.
-5. **No console or emulator.** Everything above is host-only or unbuilt.
+1. **No emulator or console (current blocker).** There is no Xenia (Linux aarch64) and no
+   physical Xbox 360 here, so the engine `.xex` **cannot be run**. Cross-compilation is
+   verified; every runtime behaviour is not. The incremental rendering tests (clear/present,
+   textured quad, filtering, blending, alpha test, depth, culling) are **pending an emulator
+   or console** and must not be reported as passing until they have actually run.
+2. **Renderer compiles but is unverified and partially complete.** It links into the engine
+   `.xex` but has never executed. **Surfaces / render-target switching,
+   `surface_get_pixels`/`set_pixels`, depth/stencil surfaces, text/fonts and the GameMaker
+   shader system remain stubbed** and are logged rather than silently faked (D-012).
+   `ENABLE_XBOX360_RENDERER` stays opt-in.
+3. **Audio is stub-only.** `src/audio/xbox360/` is wired as a silent `AudioSystem`
+   implementation (build/link scaffold), but there is no real xSDK audio init/mixer/submit
+   path and no decoded playback yet.
+4. **Git/repo tooling unreliable on the workspace mount.** `git status`/`diff` time out or
+   hang and a prior `git commit` failed with index errors. A copy of `.git` was made into the
+   `/tmp` tree so commits can be attempted from a reliable filesystem (section 7).
 
 ## 7. Next actions (in order)
 
-1. Wait for the toolchain script; record its real outcome. If binutils/GCC fails, capture
-   the failing phase and log. The sources are already local, so reruns skip downloads.
-2. Build xSDK (`make -C "$HOME/ref/xsdk"`) to produce `build/libxsdk.a`.
-3. Cross-compile the probe and fix the first PowerPC compile issues.
-4. Cross-compile the engine bootstrap with `BUTTERSCOTCH_XBOX360_ENGINE=ON` and fix platform
-   integration issues (no renderer output yet).
-5. Implement Milestone 3: `src/xbox360/x360_renderer.c` (clear, textured quad, texture
-   pages), add the `XBOX360` branch to `loop.c`, switch `main.c` from `NOOP` to `XBOX360`,
-   and add the clear/present compatibility row.
-6. Implement the audio backend, then enable `USE_XBOX360_AUDIO`.
-7. Keep `PORTING_STATUS.md`, `COMPATIBILITY.md` and `MEMORY.md` current after each step.
+1. **Run the engine image (current blocking step).** The engine now cross-compiles
+   (section 5.10); the next step is to actually run `butterscotch.xex` under Xenia (on a
+   supported host) or on a console. Only that moves the renderer from *cross-compiled* to
+   *emulator*/*console* verified. Then test rendering incrementally, in this order, fixing
+   defects as they appear: **clear/present → textured quad → texture filtering → blending →
+   alpha test → depth → culling.** Add a small self-test draw (or extend
+   `tools/xbox360_probe`) that exercises each path so the result is observable rather than
+   inferred.
+2. **Iterate Milestone 3** to close the remaining stubs (now that the engine builds):
+   surfaces / render-target switching and `surface_get_pixels`/`set_pixels`; then text/fonts;
+   then the GameMaker shader system (D-007). Keep changes isolated to `src/xbox360/`.
+3. **Replace the audio stub with a real Milestone 4 backend**: xSDK audio init, a bounded
+   ring of 256-sample 48 kHz float frames, decoding/resampling/mixing off the real-time
+   path, and correct gain/pitch/loop semantics per `COMPATIBILITY.md`.
+4. After each verifiable step, update `PORTING_STATUS.md`, `COMPATIBILITY.md`,
+   `ARCHITECTURE.md`/`DECISIONS.md` as needed, and commit logically scoped changes from a
+   healthy git environment.
+
+**Explicit next action:** with no emulator/console available in this environment, the next
+verifiable step is to run `butterscotch.xex` under Xenia on a supported host (or on a
+console) and exercise the renderer in the order above; until then all rendering behaviour is
+**unverified**. In parallel, commit the preserved worktree from the `/tmp` copy
+(`/tmp/opencode/bs-src`) — a full `.git` copy was made there — so the uncommitted Xbox 360
+work is preserved in git history and can be pushed to `origin/xbox360` from a healthy
+environment.
 
 ---
 
@@ -274,38 +432,58 @@ clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -D__XSDK__ \
 
 # Probe (needs toolchain + libxsdk.a)
 cmake -S . -B build-xbox360 -G Ninja -DPLATFORM=xbox360 \
-  -DCMAKE_TOOLCHAIN_FILE=$HOME/ref/xsdk/cmake/xsdk.cmake \
+  -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-xbox360
 
-# Engine bootstrap (no-op renderer; expects the same toolchain)
+# Engine, native Xenos renderer (same toolchain). XSDK_TOOLCHAIN defaults to $HOME/xsdk-gcc.
 cmake -S . -B build-xbox360-engine -G Ninja -DPLATFORM=xbox360 \
-  -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
-  -DCMAKE_TOOLCHAIN_FILE=$HOME/ref/xsdk/cmake/xsdk.cmake \
+  -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-xbox360-engine
 ```
 
+> **Verified engine build (2026-11-17):** the exact configure/build commands used, with the
+> source tree copied to `/tmp/opencode/bs-src` and built in `/tmp/opencode/engine-build2`,
+> are recorded in section 5.10. That build produced `butterscotch.xex` successfully.
+
 ---
 
-## 9. Changed files so far
+## 9. Changed files (tracked in git history + this session)
 
-- `AGENTS.md` (project instructions, provided)
-- `docs/PORTING_SPEC.md` (provided)
-- `docs/PORTING_STATUS.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`,
-  `docs/COMPATIBILITY.md`, `docs/MEMORY.md`, `docs/BUILDING.md` (new)
-- `deps/xsdk.rev` (new pin)
-- `CMakeLists.txt` (`PLATFORM=xbox360` integration; no-op bootstrap renderer for the
-  engine; desktop paths unchanged)
-- `tools/xbox360_probe/main.c` (new)
-- `src/xbox360/main.c`, `platform.c`, `log.c`, `x360_input.c`, `x360_input.h`,
-  `x360_platform.h` (Milestone 2 platform layer)
-- `src/xbox360/x360_renderer.h`, `x360_renderer.c` (Milestone 3 skeleton: full vtable
-  stubs, frame acquire/target setup via `X360_presentBegin`/`xsdk_gpu_set_target`, resolve
-  delegated to `platformSwapBuffers`; host syntax-checked, **not enabled/wired in build**)
-- `src/platformdefs.h` (`XBOX360` enum value)
-- `src/loop.c` (excludes `PLATFORM_XBOX360` from POSIX crash-signal handler; adds guarded
-  `ENABLE_XBOX360_RENDERER` include/creation hook for Milestone 3, inactive in bootstrap)
-- `src/xbox360/main.c` (selects `XBOX360` renderer when `ENABLE_XBOX360_RENDERER` is
-  defined, else `NOOP` bootstrap)
-- No upstream VM, parser or renderer implementation modified (only guarded selection glue).
+Committed through `dbf402b`: project docs (`docs/*`, `AGENTS.md`), `deps/xsdk.rev`,
+`CMakeLists.txt` Xbox 360 integration/probe path, `tools/xbox360_probe/main.c`,
+`src/platformdefs.h` (`XBOX360`), guarded hooks in `src/loop.c`, Xbox 360 platform layer
+and renderer skeleton in `src/xbox360/*`, and devcontainer/scripts.
+
+This session (working tree, **uncommitted**, 2026-11-17):
+
+- `CMakeLists.txt` — `ENABLE_XBOX360_RENDERER` opt-in for engine builds; `USE_XBOX360_AUDIO`
+  for the xbox360 audio backend; `xsdk_add_shaders(butterscotch src/xbox360/shaders/x360.vert
+  src/xbox360/shaders/x360.frag)` in the `PLATFORM=xbox360` branch (unconditional).
+- `src/loop.c` — create `X360Renderer` when `ENABLE_XBOX360_RENDERER`; select
+  `X360AudioSystem` when `USE_XBOX360_AUDIO`.
+- `src/xbox360/x360_renderer.c` — the full native Xenos renderer (≈67 KB); **cross-compiled
+  and linked** into the engine `.xex` (section 5.10). One fix was needed to compile:
+  `x360LoadPage` now bounds-checks `dw->txtr.count` and tests the loaded `txtr->present`
+  instead of the non-existent `dw->txtr.present`.
+- `src/xbox360/x360_renderer.h` — `X360Renderer_create()`.
+- `src/xbox360/shaders/x360.vert`, `x360.frag` — GLSL 450 renderer shaders (new).
+- `src/xbox360/platform.c`, `x360_platform.h` — resolve-clear colour plumbing
+  (`X360_setResolveClear`), present contract.
+- `src/audio/xbox360/x360_audio_system.{h,c}` — silent `AudioSystem` stub backend (new).
+- `docs/PORTING_STATUS.md`, `docs/DECISIONS.md`, `docs/COMPATIBILITY.md`,
+  `docs/ARCHITECTURE.md`, `docs/BUILDING.md` — this update (status, decisions D-016–D-019,
+  compatibility tables/test record, renderer/audio sections, engine build commands).
+
+No upstream VM, parser or core renderer implementations were modified. The probe build,
+`libxsdk.a` and the cross toolchain live outside the repository under `/tmp/opencode/`.
+
+**Commit/push:** **not performed.** Git inspection/plumbing commands time out or hang on the
+`/root` mount and a prior commit attempt failed with index errors; pushing also requires
+credentials and a healthy environment. A full copy of the tree **and** `.git` was made at
+`/tmp/opencode/bs-src`, so the work can be committed and pushed to `origin/xbox360` from a
+reliable filesystem once the `.git` copy completes and credentials are available.

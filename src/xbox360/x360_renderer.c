@@ -1,12 +1,17 @@
 #include "x360_renderer.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common.h"
 #include "data_win.h"
+#include "file_system.h"
+#include "image_decoder.h"
 #include "log.h"
+#include "math_compat.h"
 #include "matrix_math.h"
+#include "platformdefs.h"
 #include "renderer.h"
 #include "runner.h"
 #include "utils.h"
@@ -15,24 +20,115 @@
 
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
+#include "xsdk/shader.h"
+#include "xsdk/texture.h"
 
-// Minimal native Xenos renderer skeleton (Milestone 3 bootstrap).
+// The shaders and the register numbers their resources landed in, generated from
+// src/xbox360/shaders/x360.vert and x360.frag by xsdk_add_shaders (CMakeLists.txt).
+#include "butterscotch_shaders.h"
+
+// Native Xbox 360 (Xenos) renderer.
 //
-// Current state: acquires a present buffer and establishes an eDRAM colour target each
-// frame, then relies on the platform layer to resolve/present in platformSwapBuffers.
-// Drawing, textures, surfaces and shaders are not implemented yet; most vtable entries
-// are safe stubs derived from the no-op renderer so the engine can run against this
-// backend as features are added incrementally.
+// Draws through the Xenos with a single shader pair: one vertex format carries a position,
+// a colour and a texture coordinate, and every sprite, rectangle, line and primitive goes
+// through the same triangle-list batch. Untextured draws sample a 1x1 white texture, so the
+// fragment shader needs no branch. Alpha testing lives in the fragment shader because the
+// Xenos has no fixed-function alpha test.
+//
+// The frame is drawn into eDRAM; the platform layer resolves it into the acquired front
+// buffer and presents in platformSwapBuffers() after GUI drawing (see x360_platform.h).
+//
+// Known gaps, all logged at the call site:
+//   * Surfaces are tracked but have no GPU storage: a user surface cannot be rendered to or
+//     sampled yet, and surface_get_pixels/set_pixels are unsupported.
+//   * Text and the GML shader system are not implemented.
+//   * Mid-frame depth clears are not possible on the Xenos without clearing colour too, so
+//     clearDepth() only changes what the frame-end resolve clears depth to.
+
+// ===[ Vertex format ]===
+
+// Position, colour then texture coordinate, laid out by location for x360.vert:
+// location 0 POSITION FLOAT3 @ 0, 1 COLOR FLOAT4 @ 12, 2 TEXCOORD FLOAT2 @ 28.
+typedef struct {
+    float x, y, z;
+    float r, g, b, a;
+    float u, v;
+} X360Vertex;
+
+enum {
+    X360_VERTEX_STRIDE = (int)sizeof(X360Vertex),
+    X360_COLOR_OFFSET = 12,
+    X360_UV_OFFSET = 28,
+
+    // Quads held in the CPU staging buffer before a flush; a multiple of 6 so no quad splits.
+    X360_MAX_QUADS = 4096,
+    X360_MAX_VERTICES = X360_MAX_QUADS * 6,
+
+    // A bump arena the flushes copy their vertices into. A flush reuses no region within a
+    // frame, so a queued draw always reads the data it was issued with; the arena only wraps
+    // after a fence, by which point the GPU has finished everything before it.
+    X360_VERTEX_ARENA_BYTES = 4 * 1024 * 1024,
+
+    // Texture handles from spriteGetTexture are tpagIndex + 1 so 0 stays "no texture".
+    X360_TEXTURE_HANDLE_SURFACE_FLAG = 0x80000000u,
+};
+
+// ===[ Texture pages ]===
+
+typedef struct {
+    XsdkTexture texture;
+    bool loaded;
+    bool failed;
+    int32_t width;
+    int32_t height;
+    bool pot; // power of two on both axes, so the sampler may wrap (as GL does)
+} X360Page;
+
+// ===[ Renderer ]===
 
 typedef struct {
     Renderer base; // must be first
 
+    // GPU resources, created in init once platformInit() has opened the GPU.
+    XsdkShader vertShader;
+    XsdkShader fragShader;
+    bool shadersReady;
+    XsdkTexture whiteTexture;
+    XsdkSamplerState whiteSampler;
+    XsdkBlendState blendState;
+    XsdkDepthStencilState depthState;
+    XsdkRasterState rasterState;
+    XsdkSamplerState samplerState;
+    uint32_t samplerFilter;
+    uint32_t samplerWrap;
+
+    X360Page *pages;
+    uint32_t pageCount;
+
+    // Vertex arena (GPU) and the CPU staging buffer feeding it.
+    volatile uint32_t *vertexArena;
+    uint32_t vertexArenaAddress;
+    uint32_t vertexArenaOffset;
+    X360Vertex *batchVerts;
+    uint32_t batchVertexCount;
+    X360Page *batchPage; // NULL means the white texture
+
+    // Primitives accumulate apart from the quad batch so their topology survives.
+    X360Vertex *primVerts;
+    uint32_t primCapacity;
+    uint32_t primCount;
+    int32_t primType;
+    X360Page *primPage;
+    bool primActive;
+
+    // Surfaces: ids and sizes only (no GPU storage yet).
     int32_t *surfaceWidths;
     int32_t *surfaceHeights;
     bool *surfaceExistsFlag;
     uint32_t surfaceCount;
     uint32_t surfaceCapacity;
 
+    // Tracked draw state, applied to the GPU at every flush.
     bool blendEnable;
     int32_t blendMode;
     BlendFactors blendFactors;
@@ -41,11 +137,980 @@ typedef struct {
     bool colorWriteR, colorWriteG, colorWriteB, colorWriteA;
     bool fogEnable;
     uint32_t fogColor;
+    bool depthTest, depthWrite, cull;
 
     int32_t frameW;
     int32_t frameH;
     bool frameActive;
+    bool guiActive;
+    bool savedDepthTest, savedDepthWrite, savedCull;
+    Matrix4f savedGuiWorld;
 } X360Renderer;
+
+// ===[ Forward declarations ]===
+
+static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, const Matrix4f *projectionMatrix);
+
+// ===[ Small helpers ]===
+
+static float x360Clamp01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static uint32_t x360PackArgb(uint32_t bgr, float alpha) {
+    uint32_t a = (uint32_t)(x360Clamp01(alpha) * 255.0f + 0.5f);
+    return (a << 24) | ((uint32_t)BGR_R(bgr) << 16) | ((uint32_t)BGR_G(bgr) << 8) | (uint32_t)BGR_B(bgr);
+}
+
+static void x360SetVert(X360Vertex *v, float x, float y, float z, uint32_t bgr, float alpha, float u, float vv) {
+    v->x = x; v->y = y; v->z = z;
+    v->r = (float)BGR_R(bgr) / 255.0f;
+    v->g = (float)BGR_G(bgr) / 255.0f;
+    v->b = (float)BGR_B(bgr) / 255.0f;
+    v->a = x360Clamp01(alpha);
+    v->u = u; v->v = vv;
+}
+
+// ===[ GPU state translation ]===
+
+static uint32_t x360BlendFactor(int32_t factor) {
+    switch (factor) {
+        case bm_zero: return XSDK_BLEND_ZERO;
+        default:
+        case bm_one: return XSDK_BLEND_ONE;
+        case bm_src_color: return XSDK_BLEND_SRC_COLOR;
+        case bm_inv_src_color: return XSDK_BLEND_ONE_MINUS_SRC_COLOR;
+        case bm_src_alpha: return XSDK_BLEND_SRC_ALPHA;
+        case bm_inv_src_alpha: return XSDK_BLEND_ONE_MINUS_SRC_ALPHA;
+        case bm_dest_alpha: return XSDK_BLEND_DST_ALPHA;
+        case bm_inv_dest_alpha: return XSDK_BLEND_ONE_MINUS_DST_ALPHA;
+        case bm_dest_color: return XSDK_BLEND_DST_COLOR;
+        case bm_inv_dest_color: return XSDK_BLEND_ONE_MINUS_DST_COLOR;
+        case bm_src_alpha_sat: return XSDK_BLEND_SRC_ALPHA_SATURATE;
+    }
+}
+
+// The same source and destination factors GLCommon_blendModeTo{S,D}Factor pick, and the
+// same operation GLCommon_blendModeToEquation picks (bm_max is ADD, as in GL).
+static void x360BlendModeToFactors(int32_t mode, int32_t *src, int32_t *dst, uint32_t *op) {
+    switch (mode) {
+        default:
+        case bm_normal: *src = bm_src_alpha; *dst = bm_inv_src_alpha; *op = XSDK_BLEND_OP_ADD; break;
+        case bm_add: *src = bm_src_alpha; *dst = bm_one; *op = XSDK_BLEND_OP_ADD; break;
+        case bm_subtract: *src = bm_zero; *dst = bm_inv_src_color; *op = XSDK_BLEND_OP_ADD; break;
+        case bm_reverse_subtract: *src = bm_src_alpha; *dst = bm_one; *op = XSDK_BLEND_OP_REVERSE_SUBTRACT; break;
+        case bm_min: *src = bm_one; *dst = bm_one; *op = XSDK_BLEND_OP_MIN; break;
+        case bm_max: *src = bm_src_alpha; *dst = bm_inv_src_color; *op = XSDK_BLEND_OP_ADD; break;
+    }
+}
+
+static void x360ApplyBlend(X360Renderer *r, bool opaque) {
+    XsdkBlend blend;
+    memset(&blend, 0, sizeof(blend));
+
+    if (!opaque && r->blendEnable) {
+        int32_t src, dst, srcA, dstA;
+        uint32_t op, opA;
+        if (r->blendMode == bm_complex) {
+            src = r->blendFactors.src; dst = r->blendFactors.dst;
+            srcA = r->blendFactors.srcAlpha; dstA = r->blendFactors.dstAlpha;
+            op = opA = XSDK_BLEND_OP_ADD;
+        } else {
+            x360BlendModeToFactors(r->blendMode, &src, &dst, &op);
+            srcA = src; dstA = dst; opA = op;
+        }
+        blend.color_source = x360BlendFactor(src);
+        blend.color_dest = x360BlendFactor(dst);
+        blend.color_op = op;
+        blend.alpha_source = x360BlendFactor(srcA);
+        blend.alpha_dest = x360BlendFactor(dstA);
+        blend.alpha_op = opA;
+    } else {
+        blend.color_source = XSDK_BLEND_ONE;
+        blend.color_dest = XSDK_BLEND_ZERO;
+        blend.color_op = XSDK_BLEND_OP_ADD;
+        blend.alpha_source = XSDK_BLEND_ONE;
+        blend.alpha_dest = XSDK_BLEND_ZERO;
+        blend.alpha_op = XSDK_BLEND_OP_ADD;
+    }
+
+    blend.write_mask = (r->colorWriteR ? XSDK_WRITE_RED : 0) |
+                       (r->colorWriteG ? XSDK_WRITE_GREEN : 0) |
+                       (r->colorWriteB ? XSDK_WRITE_BLUE : 0) |
+                       (r->colorWriteA ? XSDK_WRITE_ALPHA : 0);
+
+    xsdk_gpu_blend_state(&r->blendState, &blend);
+    xsdk_gpu_set_blend(&r->blendState);
+}
+
+static void x360ApplyDepth(X360Renderer *r, bool forceOff) {
+    XsdkDepthStencil depth;
+    memset(&depth, 0, sizeof(depth));
+    depth.depth_test = forceOff ? false : r->depthTest;
+    depth.depth_write = forceOff ? false : r->depthWrite;
+    depth.depth_compare = XSDK_COMPARE_LESS_EQUAL;
+    xsdk_gpu_depth_stencil_state(&r->depthState, &depth);
+    xsdk_gpu_set_depth_stencil(&r->depthState);
+}
+
+static void x360ApplyRaster(X360Renderer *r) {
+    XsdkRaster raster;
+    memset(&raster, 0, sizeof(raster));
+    // GameMaker and D3D titles wind front faces clockwise; GL's default CCW becomes CW here
+    // because the Xenos uses the same Y-down clip space the engine's matrices already are.
+    raster.cull = r->cull ? XSDK_CULL_BACK : XSDK_CULL_NONE;
+    raster.front_clockwise = true;
+    raster.fill = XSDK_FILL_SOLID;
+    xsdk_gpu_raster_state(&r->rasterState, &raster);
+    xsdk_gpu_set_raster(&r->rasterState);
+}
+
+static void x360ApplySampler(X360Renderer *r, bool pot) {
+    uint32_t filter = r->base.texFilter ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
+    uint32_t wrap = pot ? XSDK_ADDRESS_WRAP : XSDK_ADDRESS_CLAMP;
+    if (filter != r->samplerFilter || wrap != r->samplerWrap) {
+        XsdkSampler sampler;
+        memset(&sampler, 0, sizeof(sampler));
+        sampler.mag_filter = filter;
+        sampler.min_filter = filter;
+        sampler.mip_filter = XSDK_FILTER_POINT;
+        sampler.address_u = wrap;
+        sampler.address_v = wrap;
+        sampler.address_w = wrap;
+        sampler.max_anisotropy = 0;
+        sampler.min_level = 0;
+        sampler.level_count = 1;
+        sampler.border = XSDK_BORDER_BLACK;
+        xsdk_texture_sampler_state(&r->samplerState, &sampler);
+        r->samplerFilter = filter;
+        r->samplerWrap = wrap;
+    }
+}
+
+static void x360ApplyAlphaTest(X360Renderer *r) {
+    float values[4];
+    values[0] = r->alphaTestEnable ? (float)r->alphaTestRef / 255.0f : 0.0f;
+    values[1] = r->alphaTestEnable ? 1.0f : 0.0f;
+    values[2] = 0.0f;
+    values[3] = 0.0f;
+    xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, values, X360_FRAG_PUSH_REGISTERS);
+}
+
+static void x360LoadShaders(X360Renderer *r) {
+    xsdk_gpu_set_shaders(&r->vertShader, &r->fragShader);
+    xsdk_built_shader_set_literals(&x360_vert);
+    xsdk_built_shader_set_literals(&x360_frag);
+}
+
+// The MVP is the only per-draw constant; the shaders themselves load once per frame.
+static void x360SetMvp(X360Renderer *r) {
+    xsdk_gpu_set_vertex_constants(X360_VERT_PUSH,
+        r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION].m, X360_VERT_PUSH_REGISTERS);
+}
+
+// ===[ Vertex arena ]===
+
+// Returns a GPU address for bytes of vertex data, bump-allocating from the arena. A full
+// arena waits for a fence so the GPU has finished the frame's earlier draws, then wraps.
+static uint32_t x360ArenaAlloc(X360Renderer *r, uint32_t bytes) {
+    bytes = (bytes + 3u) & ~3u;
+    if (r->vertexArenaOffset + bytes > X360_VERTEX_ARENA_BYTES) {
+        if (r->vertexArenaOffset != 0) {
+            const uint32_t fence = xsdk_gpu_fence();
+            xsdk_gpu_wait(fence, 1000);
+        }
+        r->vertexArenaOffset = 0;
+    }
+    const uint32_t address = r->vertexArenaAddress + r->vertexArenaOffset;
+    r->vertexArenaOffset += bytes;
+    return address;
+}
+
+// Copies vertices into GPU memory with volatile 32-bit stores (write-combined memory) and
+// drops the GPU's cached copy.
+static void x360UploadVertices(X360Renderer *r, uint32_t address, const X360Vertex *verts, uint32_t count) {
+    const uint32_t bytes = count * (uint32_t)sizeof(X360Vertex);
+    volatile uint32_t *dst = r->vertexArena + (address - r->vertexArenaAddress) / 4;
+    const uint32_t *src = (const uint32_t *)verts;
+    for (uint32_t i = 0; i < bytes / 4; i++)
+        dst[i] = src[i];
+    xsdk_gpu_invalidate(address, bytes);
+}
+
+// ===[ Batch ]===
+
+static void x360FlushBatch(X360Renderer *r) {
+    if (r->batchVertexCount == 0) return;
+    if (!r->frameActive || !r->shadersReady) {
+        r->batchVertexCount = 0;
+        return;
+    }
+
+    const uint32_t address = x360ArenaAlloc(r, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
+    x360UploadVertices(r, address, r->batchVerts, r->batchVertexCount);
+
+    X360Page *page = r->batchPage;
+    const XsdkTexture *texture = page ? &page->texture : &r->whiteTexture;
+
+    x360SetMvp(r);
+    x360ApplyAlphaTest(r);
+    x360ApplySampler(r, page ? page->pot : true);
+    x360ApplyBlend(r, false);
+    x360ApplyRaster(r);
+    x360ApplyDepth(r, false);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, texture, &r->samplerState);
+
+    xsdk_gpu_set_vertices(0, address, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, r->batchVertexCount);
+    r->batchVertexCount = 0;
+    // batchPage is deliberately left set: a flush between two quads of the same texture keeps it.
+}
+
+// Adds one quad (two triangles) to the batch, flushing first if the texture changed or the
+// batch is full. Corners are top-left, top-right, bottom-right, bottom-left.
+static void x360EmitQuad(X360Renderer *r, X360Page *page,
+    float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+    float u0, float v0, float u1, float v1,
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, float alpha)
+{
+    if (!r->frameActive || !r->shadersReady) return;
+    if (r->batchPage != page || r->batchVertexCount + 6 > X360_MAX_VERTICES)
+        x360FlushBatch(r);
+    r->batchPage = page;
+
+    const float z = r->base.drawDepth;
+    const float ca = x360Clamp01(alpha);
+    X360Vertex *v = &r->batchVerts[r->batchVertexCount];
+    x360SetVert(&v[0], x0, y0, z, c0, ca, u0, v0);
+    x360SetVert(&v[1], x1, y1, z, c1, ca, u1, v0);
+    x360SetVert(&v[2], x2, y2, z, c2, ca, u1, v1);
+    x360SetVert(&v[3], x3, y3, z, c3, ca, u0, v1);
+    v[4] = v[0];
+    v[5] = v[2];
+    r->batchVertexCount += 6;
+}
+
+// ===[ Texture pages ]===
+
+static bool x360EnsurePageCapacity(X360Renderer *r, uint32_t needed) {
+    if (needed <= r->pageCount) return true;
+    uint32_t newCount = r->pageCount ? r->pageCount : 16;
+    while (newCount < needed) newCount *= 2;
+    X360Page *pages = (X360Page *)safeRealloc(r->pages, newCount * sizeof(X360Page));
+    if (!pages) return false;
+    for (uint32_t i = r->pageCount; i < newCount; i++)
+        memset(&pages[i], 0, sizeof(X360Page));
+    r->pages = pages;
+    r->pageCount = newCount;
+    return true;
+}
+
+static X360Page *x360LoadPage(X360Renderer *r, int32_t pageId) {
+    if (pageId < 0) return NULL;
+    if (!x360EnsurePageCapacity(r, (uint32_t)pageId + 1)) return NULL;
+
+    X360Page *page = &r->pages[pageId];
+    if (page->loaded) return page->failed ? NULL : page;
+
+    page->loaded = true;
+
+    DataWin *dw = r->base.dataWin;
+    if (!dw || (uint32_t)pageId >= dw->txtr.count) {
+        page->failed = true;
+        logWarn("X360: TXTR page %d is out of range\n", pageId);
+        return NULL;
+    }
+
+    Texture *txtr = &dw->txtr.textures[pageId];
+    DataWin_loadTxtrIfNeeded(dw, (uint32_t)pageId);
+    if (!txtr->present) {
+        page->failed = true;
+        logWarn("X360: TXTR page %d is not present\n", pageId);
+        return NULL;
+    }
+
+    uint8_t *externalData = NULL;
+    int32_t externalSize = 0;
+    if (txtr->externalPath != NULL && r->base.runner != NULL && r->base.runner->fileSystem != NULL)
+        r->base.runner->fileSystem->vtable->readFileBinary(
+            r->base.runner->fileSystem, txtr->externalPath, &externalData, &externalSize);
+
+    const bool gm2022_5 = DataWin_isVersionAtLeast(dw, 2022, 5, 0, 0);
+    int32_t w = 0, h = 0;
+    uint8_t *pixels = ImageDecoder_decodeToRgba(
+        externalData ? externalData : txtr->blobData,
+        externalData ? (size_t)externalSize : (size_t)txtr->blobSize,
+        gm2022_5, &w, &h);
+    free(externalData);
+
+    if (pixels == NULL || w <= 0 || h <= 0) {
+        free(pixels);
+        page->failed = true;
+        logWarn("X360: failed to decode TXTR page %d\n", pageId);
+        return NULL;
+    }
+
+    const NTSTATUS status = xsdk_texture_create(
+        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, true);
+    if (!NT_SUCCESS(status)) {
+        free(pixels);
+        page->failed = true;
+        logWarn("X360: TXTR page %d upload failed: 0x%08X\n", pageId, (unsigned)status);
+        return NULL;
+    }
+
+    xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
+    xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
+    free(pixels);
+
+    page->width = w;
+    page->height = h;
+    page->pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
+    logInfo("X360: loaded TXTR page %d (%dx%d)\n", pageId, w, h);
+    return page;
+}
+
+static bool x360ResolveSprite(X360Renderer *r, int32_t tpagIndex, TexturePageItem **outTpag, X360Page **outPage) {
+    DataWin *dw = r->base.dataWin;
+    if (!dw || tpagIndex < 0 || (uint32_t)tpagIndex >= dw->tpag.count) return false;
+    TexturePageItem *tpag = &dw->tpag.items[tpagIndex];
+    X360Page *page = x360LoadPage(r, tpag->texturePageId);
+    if (!page) return false;
+    *outTpag = tpag;
+    *outPage = page;
+    return true;
+}
+
+// ===[ Sprite and shape drawing ]===
+
+static void x360DrawSprite(Renderer *renderer, int32_t tpagIndex, float x, float y,
+    float originX, float originY, float xscale, float yscale, float angleDeg, uint32_t color, float alpha)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveSprite(r, tpagIndex, &tpag, &page)) return;
+
+    const float tw = (float)page->width;
+    const float th = (float)page->height;
+    const float u0 = (float)tpag->sourceX / tw;
+    const float v0 = (float)tpag->sourceY / th;
+    const float u1 = (float)(tpag->sourceX + tpag->sourceWidth) / tw;
+    const float v1 = (float)(tpag->sourceY + tpag->sourceHeight) / th;
+
+    const float lx0 = (float)tpag->targetX - originX;
+    const float ly0 = (float)tpag->targetY - originY;
+    const float lx1 = lx0 + (float)tpag->targetWidth;
+    const float ly1 = ly0 + (float)tpag->targetHeight;
+
+    Matrix4f transform;
+    Matrix4f_setTransform2D(&transform, x, y, xscale, yscale, -angleDeg * ((float)M_PI / 180.0f));
+    float x0, y0, x1, y1, x2, y2, x3, y3;
+    Matrix4f_transformPoint(&transform, lx0, ly0, &x0, &y0);
+    Matrix4f_transformPoint(&transform, lx1, ly0, &x1, &y1);
+    Matrix4f_transformPoint(&transform, lx1, ly1, &x2, &y2);
+    Matrix4f_transformPoint(&transform, lx0, ly1, &x3, &y3);
+
+    x360EmitQuad(r, page, x0, y0, x1, y1, x2, y2, x3, y3, u0, v0, u1, v1,
+        color, color, color, color, alpha);
+}
+
+static void x360DrawSpritePartColor(Renderer *renderer, int32_t tpagIndex,
+    float srcOffX, float srcOffY, float srcW, float srcH, float x, float y,
+    float xscale, float yscale, float angleDeg, float pivotX, float pivotY,
+    uint32_t color1, uint32_t color2, uint32_t color3, uint32_t color4, float alpha)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveSprite(r, tpagIndex, &tpag, &page)) return;
+
+    const float tw = (float)page->width;
+    const float th = (float)page->height;
+    const float u0 = (float)(tpag->sourceX + srcOffX) / tw;
+    const float v0 = (float)(tpag->sourceY + srcOffY) / th;
+    const float u1 = (float)(tpag->sourceX + srcOffX + srcW) / tw;
+    const float v1 = (float)(tpag->sourceY + srcOffY + srcH) / th;
+
+    float x0, y0, x1, y1, x2, y2, x3, y3;
+    if (angleDeg == 0.0f) {
+        x0 = x; y0 = y;
+        x1 = x + srcW * xscale; y1 = y;
+        x2 = x + srcW * xscale; y2 = y + srcH * yscale;
+        x3 = x; y3 = y + srcH * yscale;
+    } else {
+        const float angleRad = -angleDeg * ((float)M_PI / 180.0f);
+        const float cosA = cosf(angleRad);
+        const float sinA = sinf(angleRad);
+        const float qx[4] = { x, x + srcW * xscale, x + srcW * xscale, x };
+        const float qy[4] = { y, y, y + srcH * yscale, y + srcH * yscale };
+        float cx[4], cy[4];
+        for (int i = 0; i < 4; i++) {
+            const float dx = qx[i] - pivotX;
+            const float dy = qy[i] - pivotY;
+            cx[i] = cosA * dx - sinA * dy + pivotX;
+            cy[i] = sinA * dx + cosA * dy + pivotY;
+        }
+        x0 = cx[0]; y0 = cy[0]; x1 = cx[1]; y1 = cy[1];
+        x2 = cx[2]; y2 = cy[2]; x3 = cx[3]; y3 = cy[3];
+    }
+
+    x360EmitQuad(r, page, x0, y0, x1, y1, x2, y2, x3, y3, u0, v0, u1, v1,
+        color1, color2, color3, color4, alpha);
+}
+
+static void x360DrawSpritePart(Renderer *renderer, int32_t tpagIndex,
+    float srcOffX, float srcOffY, float srcW, float srcH, float x, float y,
+    float xscale, float yscale, float angleDeg, float pivotX, float pivotY, uint32_t color, float alpha)
+{
+    x360DrawSpritePartColor(renderer, tpagIndex, srcOffX, srcOffY, srcW, srcH, x, y,
+        xscale, yscale, angleDeg, pivotX, pivotY, color, color, color, color, alpha);
+}
+
+static void x360DrawSpritePos(Renderer *renderer, int32_t tpagIndex,
+    float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, float alpha)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveSprite(r, tpagIndex, &tpag, &page)) return;
+
+    const float tw = (float)page->width;
+    const float th = (float)page->height;
+    const float u0 = (float)tpag->sourceX / tw;
+    const float v0 = (float)tpag->sourceY / th;
+    const float u1 = (float)(tpag->sourceX + tpag->sourceWidth) / tw;
+    const float v1 = (float)(tpag->sourceY + tpag->sourceHeight) / th;
+
+    x360EmitQuad(r, page, x1, y1, x2, y2, x3, y3, x4, y4, u0, v0, u1, v1,
+        0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, alpha);
+}
+
+// The white-texture quad used by every untextured shape.
+static void x360EmitColoredQuad(X360Renderer *r,
+    float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3,
+    uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, float alpha)
+{
+    x360EmitQuad(r, NULL, x0, y0, x1, y1, x2, y2, x3, y3, 0.5f, 0.5f, 0.5f, 0.5f,
+        c0, c1, c2, c3, alpha);
+}
+
+static void x360DrawRectangle(Renderer *renderer, float x1, float y1, float x2, float y2,
+    uint32_t color, float alpha, bool outline)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (outline) {
+        x360EmitColoredQuad(r, x1, y1, x2 + 1, y1, x2 + 1, y1 + 1, x1, y1 + 1, color, color, color, color, alpha);
+        x360EmitColoredQuad(r, x1, y2, x2 + 1, y2, x2 + 1, y2 + 1, x1, y2 + 1, color, color, color, color, alpha);
+        x360EmitColoredQuad(r, x1, y1 + 1, x1 + 1, y1 + 1, x1 + 1, y2, x1, y2, color, color, color, color, alpha);
+        x360EmitColoredQuad(r, x2, y1 + 1, x2 + 1, y1 + 1, x2 + 1, y2, x2, y2, color, color, color, color, alpha);
+    } else {
+        x360EmitColoredQuad(r, x1, y1, x2 + 1, y1, x2 + 1, y2 + 1, x1, y2 + 1, color, color, color, color, alpha);
+    }
+}
+
+static void x360DrawRectangleColor(Renderer *renderer, float x1, float y1, float x2, float y2,
+    uint32_t color1, uint32_t color2, uint32_t color3, uint32_t color4, float alpha, bool outline)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (outline) {
+        // Edges carry the colours of the corners they run between.
+        const float mx = (x1 + x2) * 0.5f;
+        const float my = (y1 + y2) * 0.5f;
+        x360EmitColoredQuad(r, x1, y1, x2 + 1, y1, x2 + 1, y1 + 1, x1, y1 + 1, color1, color2, color2, color1, alpha);
+        x360EmitColoredQuad(r, x1, y2, x2 + 1, y2, x2 + 1, y2 + 1, x1, y2 + 1, color4, color3, color3, color4, alpha);
+        x360EmitColoredQuad(r, x1, y1 + 1, x1 + 1, y1 + 1, x1 + 1, y2, x1, y2, color1, color1, color4, color4, alpha);
+        x360EmitColoredQuad(r, x2, y1 + 1, x2 + 1, y1 + 1, x2 + 1, y2, x2, y2, color2, color2, color3, color3, alpha);
+        (void)mx; (void)my;
+    } else {
+        x360EmitColoredQuad(r, x1, y1, x2 + 1, y1, x2 + 1, y2 + 1, x1, y2 + 1, color1, color2, color3, color4, alpha);
+    }
+}
+
+static void x360DrawLine(Renderer *renderer, float x1, float y1, float x2, float y2,
+    float width, uint32_t color, float alpha)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    const float dx = x2 - x1;
+    const float dy = y2 - y1;
+    const float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.0001f) return;
+    const float halfW = width * 0.5f;
+    const float px = (-dy / len) * halfW;
+    const float py = (dx / len) * halfW;
+    x360EmitColoredQuad(r, x1 + px, y1 + py, x1 - px, y1 - py, x2 - px, y2 - py, x2 + px, y2 + py,
+        color, color, color, color, alpha);
+}
+
+static void x360DrawLineColor(Renderer *renderer, float x1, float y1, float x2, float y2,
+    float width, uint32_t color1, uint32_t color2, float alpha)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    const float dx = x2 - x1;
+    const float dy = y2 - y1;
+    const float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.0001f) return;
+    const float halfW = width * 0.5f;
+    const float px = (-dy / len) * halfW;
+    const float py = (dx / len) * halfW;
+    x360EmitColoredQuad(r, x1 + px, y1 + py, x1 - px, y1 - py, x2 - px, y2 - py, x2 + px, y2 + py,
+        color1, color1, color2, color2, alpha);
+}
+
+static void x360DrawTriangle(Renderer *renderer, float x1, float y1, float x2, float y2, float x3, float y3,
+    uint32_t color1, uint32_t color2, uint32_t color3, float alpha, bool outline)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (outline) {
+        x360DrawLineColor(renderer, x1, y1, x2, y2, 1.0f, color1, color2, alpha);
+        x360DrawLineColor(renderer, x2, y2, x3, y3, 1.0f, color2, color3, alpha);
+        x360DrawLineColor(renderer, x3, y3, x1, y1, 1.0f, color3, color1, alpha);
+        return;
+    }
+
+    // A triangle is not a quad, so it goes in as a triangle-list primitive.
+    if (!r->frameActive || !r->shadersReady) return;
+    x360FlushBatch(r);
+
+    X360Vertex verts[3];
+    const float z = r->base.drawDepth;
+    x360SetVert(&verts[0], x1, y1, z, color1, alpha, 0.0f, 0.0f);
+    x360SetVert(&verts[1], x2, y2, z, color2, alpha, 0.0f, 0.0f);
+    x360SetVert(&verts[2], x3, y3, z, color3, alpha, 0.0f, 0.0f);
+    const uint32_t address = x360ArenaAlloc(r, sizeof(verts));
+    x360UploadVertices(r, address, verts, 3);
+
+    x360SetMvp(r);
+    x360ApplyAlphaTest(r);
+    x360ApplySampler(r, true);
+    x360ApplyBlend(r, false);
+    x360ApplyRaster(r);
+    x360ApplyDepth(r, false);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &r->whiteTexture, &r->samplerState);
+    xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 3);
+}
+
+// Tiles the sprite across the room, clipped to the visible world AABB when the projection is
+// 2D affine (mirrors GLRenderer's drawTiled).
+static void x360DrawTiled(X360Renderer *r, X360Page *page,
+    float gridX, float gridY, float tileW, float tileH, bool tileX, bool tileY,
+    float roomW, float roomH, float quadOffX0, float quadW, float quadOffY0, float quadH,
+    float u0, float v0, float u1, float v1, uint32_t color, float alpha)
+{
+    if (tileW <= 0.0f || tileH <= 0.0f) return;
+
+    float startX, endX, startY, endY;
+    if (tileX) {
+        startX = fmodf(gridX, tileW);
+        if (startX > 0.0f) startX -= tileW;
+        endX = roomW;
+    } else {
+        startX = gridX;
+        endX = startX + tileW;
+    }
+    if (tileY) {
+        startY = fmodf(gridY, tileH);
+        if (startY > 0.0f) startY -= tileH;
+        endY = roomH;
+    } else {
+        startY = gridY;
+        endY = startY + tileH;
+    }
+
+    const Matrix4f *projection = &r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION];
+    Matrix4f invProjection;
+    if (Matrix4f_isAffine2D(projection) && Matrix4f_inverse(&invProjection, projection)) {
+        static const float ndcCorners[4][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { -1.0f, 1.0f }, { 1.0f, 1.0f } };
+        float visMinX = 0.0f, visMinY = 0.0f, visMaxX = 0.0f, visMaxY = 0.0f;
+        for (int i = 0; i < 4; i++) {
+            float wx, wy;
+            Matrix4f_transformPoint(&invProjection, ndcCorners[i][0], ndcCorners[i][1], &wx, &wy);
+            if (i == 0 || wx < visMinX) visMinX = wx;
+            if (i == 0 || wx > visMaxX) visMaxX = wx;
+            if (i == 0 || wy < visMinY) visMinY = wy;
+            if (i == 0 || wy > visMaxY) visMaxY = wy;
+        }
+        if (tileX) {
+            if (visMinX > startX) startX += floorf((visMinX - startX) / tileW) * tileW;
+            if (visMaxX < endX) endX = visMaxX;
+        }
+        if (tileY) {
+            if (visMinY > startY) startY += floorf((visMinY - startY) / tileH) * tileH;
+            if (visMaxY < endY) endY = visMaxY;
+        }
+    }
+    if (startX >= endX || startY >= endY) return;
+
+    const int32_t tilesX = (int32_t)((endX - startX) / tileW) + 1;
+    const int32_t tilesY = (int32_t)((endY - startY) / tileH) + 1;
+    if (tilesX <= 0 || tilesY <= 0) return;
+
+    for (int32_t iy = 0; iy < tilesY; iy++) {
+        const float dy = startY + (float)iy * tileH;
+        if (dy >= endY) break;
+        const float y0 = dy + quadOffY0;
+        const float y1 = y0 + quadH;
+        for (int32_t ix = 0; ix < tilesX; ix++) {
+            const float dx = startX + (float)ix * tileW;
+            if (dx >= endX) break;
+            const float x0 = dx + quadOffX0;
+            const float x1 = x0 + quadW;
+            x360EmitQuad(r, page, x0, y0, x1, y0, x1, y1, x0, y1, u0, v0, u1, v1,
+                color, color, color, color, alpha);
+        }
+    }
+}
+
+static void x360DrawSpriteTiled(Renderer *renderer, int32_t tpagIndex,
+    float originX, float originY, float x, float y, float xscale, float yscale,
+    bool tileX, bool tileY, float roomW, float roomH, uint32_t color, float alpha)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveSprite(r, tpagIndex, &tpag, &page)) return;
+
+    const float axScale = fabsf(xscale);
+    const float ayScale = fabsf(yscale);
+    const float tileW = (float)tpag->boundingWidth * axScale;
+    const float tileH = (float)tpag->boundingHeight * ayScale;
+
+    const float tw = (float)page->width;
+    const float th = (float)page->height;
+    const float u0 = (float)tpag->sourceX / tw;
+    const float v0 = (float)tpag->sourceY / th;
+    const float u1 = (float)(tpag->sourceX + tpag->sourceWidth) / tw;
+    const float v1 = (float)(tpag->sourceY + tpag->sourceHeight) / th;
+
+    const float localX0 = (float)tpag->targetX - originX;
+    const float localY0 = (float)tpag->targetY - originY;
+    const float quadOffX0 = originX * axScale + xscale * localX0;
+    const float quadOffY0 = originY * ayScale + yscale * localY0;
+    const float quadW = xscale * (float)tpag->targetWidth;
+    const float quadH = yscale * (float)tpag->targetHeight;
+
+    x360DrawTiled(r, page, x - originX * axScale, y - originY * ayScale, tileW, tileH,
+        tileX, tileY, roomW, roomH, quadOffX0, quadW, quadOffY0, quadH,
+        u0, v0, u1, v1, color, alpha);
+}
+
+// ===[ Frame, views and GUI ]===
+
+static void x360Init(Renderer *renderer, DataWin *dataWin) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    renderer->dataWin = dataWin;
+
+    Matrix4f world;
+    Matrix4f_identity(&world);
+    renderer->gmlMatrices[MATRIX_WORLD] = world;
+    renderer->gmlMatrices[MATRIX_VIEW] = world;
+    renderer->gmlMatrices[MATRIX_PROJECTION] = world;
+    renderer->gmlMatrices[MATRIX_WORLD_VIEW] = world;
+    renderer->gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION] = world;
+
+    r->batchVerts = (X360Vertex *)safeMalloc(X360_MAX_VERTICES * sizeof(X360Vertex));
+    r->vertexArena = xsdk_gpu_alloc(X360_VERTEX_ARENA_BYTES);
+    if (r->vertexArena == NULL) {
+        logError("X360: failed to allocate the %u-byte vertex arena\n", (unsigned)X360_VERTEX_ARENA_BYTES);
+        return;
+    }
+    r->vertexArenaAddress = xsdk_gpu_address(r->vertexArena);
+
+    // The shaders: one pair for every draw, with the vertex layout x360.vert declares.
+    NTSTATUS status = xsdk_shader_load(&r->vertShader, x360_vert.container, x360_vert.container_bytes);
+    if (NT_SUCCESS(status))
+        status = xsdk_shader_load(&r->fragShader, x360_frag.container, x360_frag.container_bytes);
+    if (NT_SUCCESS(status)) {
+        static const XsdkVertexElement layout[] = {
+            { .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT3, .offset_bytes = 0 },
+            { .usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = X360_COLOR_OFFSET },
+            { .usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = X360_UV_OFFSET },
+        };
+        status = xsdk_shader_set_vertex_layout(&r->vertShader, layout, 3,
+            (const uint32_t[]){ (uint32_t)X360_VERTEX_STRIDE });
+    }
+    if (!NT_SUCCESS(status)) {
+        logError("X360: shader setup failed: 0x%08X\n", (unsigned)status);
+        return;
+    }
+
+    // A 1x1 white texture for untextured draws.
+    status = xsdk_texture_create(&r->whiteTexture, XSDK_FORMAT_R8G8B8A8, 1, 1, 1, true);
+    if (!NT_SUCCESS(status)) {
+        logError("X360: white texture creation failed: 0x%08X\n", (unsigned)status);
+        return;
+    }
+    static const uint32_t white = 0xFFFFFFFFu;
+    xsdk_texture_upload(&r->whiteTexture, 0, &white, 4);
+    xsdk_gpu_invalidate(r->whiteTexture.address, r->whiteTexture.size_bytes);
+
+    r->samplerFilter = 0xFFFFFFFFu; // force the first applySampler to build the state
+    r->samplerWrap = 0xFFFFFFFFu;
+    x360ApplySampler(r, true);
+
+    r->shadersReady = true;
+    logInfo("X360: native Xenos renderer initialized\n");
+}
+
+static void x360Destroy(Renderer *renderer) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    VMBuiltins_resetD3D(renderer);
+
+    if (r->shadersReady) {
+        xsdk_texture_free(&r->whiteTexture);
+        xsdk_shader_free(&r->fragShader);
+        xsdk_shader_free(&r->vertShader);
+    }
+    if (r->pages) {
+        for (uint32_t i = 0; i < r->pageCount; i++)
+            if (r->pages[i].loaded && !r->pages[i].failed)
+                xsdk_texture_free(&r->pages[i].texture);
+        free(r->pages);
+    }
+    if (r->vertexArena)
+        xsdk_gpu_free(r->vertexArena);
+
+    free(r->batchVerts);
+    free(r->primVerts);
+    free(r->surfaceWidths);
+    free(r->surfaceHeights);
+    free(r->surfaceExistsFlag);
+    free(r);
+}
+
+static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH) {
+    (void)gameW; (void)gameH;
+    X360Renderer *r = (X360Renderer *)renderer;
+
+    r->frameActive = false;
+    r->batchVertexCount = 0;
+    r->batchPage = NULL;
+    r->vertexArenaOffset = 0;
+    r->guiActive = false;
+
+    int32_t width = windowW;
+    int32_t height = windowH;
+    if (width <= 0 || height <= 0) {
+        width = 1280;
+        height = 720;
+        platformGetWindowSize(&width, &height);
+    }
+
+    X360_setResolveClear(X360_EDRAM_CLEAR_ARGB);
+    if (!X360_presentBegin())
+        return;
+
+    // Resolve width must be a multiple of 32; the 720p present path uses 1280x720.
+    xsdk_gpu_set_target((uint32_t)width, (uint32_t)height);
+    xsdk_gpu_set_resolve_clears(true, true);
+    xsdk_gpu_set_depth_clear(1.0f, 0);
+    xsdk_gpu_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor(0, 0, (uint32_t)width, (uint32_t)height);
+
+    // The previous frame's resolve dropped the shaders and texture slot 0; load the pair for
+    // this frame (every draw after shares it, and a flush only updates constants).
+    if (r->shadersReady)
+        x360LoadShaders(r);
+    renderer->CPortX = 0;
+    renderer->CPortY = 0;
+    renderer->CPortW = width;
+    renderer->CPortH = height;
+
+    r->frameW = width;
+    r->frameH = height;
+    r->frameActive = true;
+}
+
+static void x360EndFrameInit(MAYBE_UNUSED Renderer *renderer) {}
+
+static void x360EndFrameEnd(MAYBE_UNUSED Renderer *renderer) {
+    // Resolve/present happens in platformSwapBuffers() after GUI drawing.
+}
+
+static void x360BeginView(Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_UNUSED int32_t viewY,
+    MAYBE_UNUSED int32_t viewW, MAYBE_UNUSED int32_t viewH,
+    int32_t portX, int32_t portY, int32_t portW, int32_t portH, MAYBE_UNUSED float viewAngle)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    x360FlushBatch(r);
+
+    // The Xenos viewport is top-down, as D3D's is, and GLCommon_beginView only converts for
+    // GL, so the port rectangle is used as given.
+    xsdk_gpu_set_viewport((float)portX, (float)portY, (float)portW, (float)portH, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor((uint32_t)portX, (uint32_t)portY, (uint32_t)portW, (uint32_t)portH);
+    renderer->CPortX = portX;
+    renderer->CPortY = portY;
+    renderer->CPortW = portW;
+    renderer->CPortH = portH;
+
+    int32_t viewCurrent = 0;
+    if (renderer->runner != NULL && renderer->runner->viewsEnabled)
+        viewCurrent = renderer->runner->viewCurrent;
+    RuntimeView *view = &renderer->runner->views[viewCurrent];
+    renderer->cameraCurrent = view->cameraId;
+    GMLCamera *camera = Runner_getCameraById(renderer->runner, renderer->cameraCurrent);
+    x360ApplyProjection(renderer, &camera->viewMatrix, &camera->projectionMatrix);
+    VMBuiltins_applyD3DDefaultView(renderer, (float)viewX, (float)viewY, (float)viewW, (float)viewH, viewAngle);
+}
+
+static void x360EndView(Renderer *renderer) {
+    x360FlushBatch((X360Renderer *)renderer);
+}
+
+static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, const Matrix4f *projectionMatrix) {
+    // Flush first so pending quads draw under the projection they were issued with.
+    x360FlushBatch((X360Renderer *)renderer);
+    Renderer_applyProjection(renderer, viewMatrix, projectionMatrix);
+}
+
+static void x360BeginGUI(Renderer *renderer, int32_t guiW, int32_t guiH,
+    int32_t portX, int32_t portY, int32_t portW, int32_t portH, MAYBE_UNUSED int32_t targetSurfaceId)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+
+    if (!r->guiActive) {
+        r->savedDepthTest = r->depthTest;
+        r->savedDepthWrite = r->depthWrite;
+        r->savedCull = r->cull;
+        r->savedGuiWorld = renderer->gmlMatrices[MATRIX_WORLD];
+        r->guiActive = true;
+    }
+
+    r->depthTest = false;
+    r->depthWrite = false;
+    r->cull = false;
+    x360FlushBatch(r);
+
+    Matrix4f identity;
+    Matrix4f_identity(&identity);
+    renderer->gmlMatrices[MATRIX_WORLD] = identity;
+
+    xsdk_gpu_set_viewport((float)portX, (float)portY, (float)portW, (float)portH, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor((uint32_t)portX, (uint32_t)portY, (uint32_t)portW, (uint32_t)portH);
+    renderer->CPortX = portX;
+    renderer->CPortY = portY;
+    renderer->CPortW = portW;
+    renderer->CPortH = portH;
+
+    // The GUI camera is an orthographic projection over the game's GUI size, centred on the
+    // origin and looking down +z (mirrors GLCommon_setGuiProjection, without the GL-only
+    // clip-Y flip the Xenos does not need).
+    renderer->cameraCurrent = GUI_CAMERA;
+    GMLCamera *camera = &renderer->runner->guiCamera;
+    camera->allocated = true;
+    camera->viewX = 0.0; camera->viewY = 0.0;
+    camera->viewWidth = guiW; camera->viewHeight = guiH;
+    camera->borderX = 0; camera->borderY = 0;
+    camera->speedX = 0; camera->speedY = 0;
+    camera->objectId = -1;
+    camera->viewAngle = 0;
+
+    Matrix4f_Orthographic(&camera->projectionMatrix, (float)guiW, (float)guiH, 32000.0f, 0.0f);
+    const float cx = (float)guiW * 0.5f;
+    const float cy = (float)guiH * 0.5f;
+    Matrix4f_identity(&camera->viewMatrix);
+    Matrix4f_LookAt(&camera->viewMatrix, cx, cy, -16000.0f, cx, cy, 16000.0f, 0.0f, 1.0f, 0.0f);
+
+    x360ApplyProjection(renderer, &camera->viewMatrix, &camera->projectionMatrix);
+}
+
+static void x360SetGuiProjection(Renderer *renderer, int32_t guiW, int32_t guiH,
+    MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED bool renderingToUserSurface)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    x360FlushBatch(r);
+
+    GMLCamera *camera = &renderer->runner->guiCamera;
+    Matrix4f_Orthographic(&camera->projectionMatrix, (float)guiW, (float)guiH, 32000.0f, 0.0f);
+    x360ApplyProjection(renderer, &camera->viewMatrix, &camera->projectionMatrix);
+}
+
+static void x360EndGUI(Renderer *renderer) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    x360FlushBatch(r);
+    renderer->gmlMatrices[MATRIX_WORLD] = r->savedGuiWorld;
+    r->depthTest = r->savedDepthTest;
+    r->depthWrite = r->savedDepthWrite;
+    r->cull = r->savedCull;
+    r->guiActive = false;
+}
+
+// ===[ Text (not implemented) ]===
+
+static void x360DrawText(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text,
+    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
+    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float lineSeparation)
+{
+    static bool warned = false;
+    if (!warned) { logWarn("X360: drawText is not implemented yet\n"); warned = true; }
+}
+
+static void x360DrawTextColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text,
+    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
+    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2,
+    MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation)
+{
+    static bool warned = false;
+    if (!warned) { logWarn("X360: drawTextColor is not implemented yet\n"); warned = true; }
+}
+
+static void x360DrawTextUI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text,
+    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
+    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2,
+    MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation)
+{
+    static bool warned = false;
+    if (!warned) { logWarn("X360: drawTextUI is not implemented yet\n"); warned = true; }
+}
+
+// ===[ Clear and flush ]===
+
+static void x360Flush(Renderer *renderer) {
+    x360FlushBatch((X360Renderer *)renderer);
+}
+
+static void x360ClearScreen(Renderer *renderer, uint32_t color, float alpha) {
+    X360Renderer *r = (X360Renderer *)renderer;
+
+    // The frame-end resolve clears eDRAM to this colour, preparing the next frame.
+    X360_setResolveClear(x360PackArgb(color, alpha));
+    if (!r->frameActive || !r->shadersReady) return;
+
+    x360FlushBatch(r);
+
+    // A full-target clip-space quad, drawn with an identity transform so it covers the target
+    // whatever the current view projection is. Blending and depth testing are forced off.
+    const float ca = x360Clamp01(alpha);
+    X360Vertex verts[6];
+    x360SetVert(&verts[0], -1.0f, -1.0f, 0.0f, color, ca, 0.0f, 0.0f);
+    x360SetVert(&verts[1], 1.0f, -1.0f, 0.0f, color, ca, 1.0f, 0.0f);
+    x360SetVert(&verts[2], 1.0f, 1.0f, 0.0f, color, ca, 1.0f, 1.0f);
+    x360SetVert(&verts[3], -1.0f, 1.0f, 0.0f, color, ca, 0.0f, 1.0f);
+    verts[4] = verts[0];
+    verts[5] = verts[2];
+
+    const uint32_t address = x360ArenaAlloc(r, sizeof(verts));
+    x360UploadVertices(r, address, verts, 6);
+
+    Matrix4f identity;
+    Matrix4f_identity(&identity);
+
+    xsdk_gpu_set_vertex_constants(X360_VERT_PUSH, identity.m, X360_VERT_PUSH_REGISTERS);
+    const float noAlphaTest[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, noAlphaTest, X360_FRAG_PUSH_REGISTERS);
+    x360ApplySampler(r, true);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &r->whiteTexture, &r->samplerState);
+    x360ApplyBlend(r, true);
+    x360ApplyRaster(r);
+    x360ApplyDepth(r, true);
+    xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
+}
+
+// ===[ Surfaces (tracked, no GPU storage yet) ]===
 
 static void x360EnsureSurfaceCapacity(X360Renderer *r, uint32_t needed) {
     if (needed <= r->surfaceCapacity) return;
@@ -63,145 +1128,268 @@ static void x360EnsureSurfaceCapacity(X360Renderer *r, uint32_t needed) {
     if (needed > r->surfaceCount) r->surfaceCount = needed;
 }
 
-static uint32_t x360_pack_bgr_alpha(uint32_t bgr, float alpha) {
-    uint32_t r = BGR_R(bgr);
-    uint32_t g = BGR_G(bgr);
-    uint32_t b = BGR_B(bgr);
-    float a = alpha;
-    if (a < 0.0f) a = 0.0f;
-    if (a > 1.0f) a = 1.0f;
-    uint32_t ai = (uint32_t)(a * 255.0f + 0.5f);
-    return (ai << 24) | (r << 16) | (g << 8) | b;
+static int32_t x360CreateSpriteFromSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
+    MAYBE_UNUSED int32_t x, MAYBE_UNUSED int32_t y, MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h,
+    MAYBE_UNUSED bool removeback, MAYBE_UNUSED bool smooth, MAYBE_UNUSED int32_t xorig, MAYBE_UNUSED int32_t yorig)
+{
+    static bool warned = false;
+    if (!warned) { logWarn("X360: sprite_create_from_surface is not implemented yet\n"); warned = true; }
+    return -1;
 }
 
-static void x360Init(Renderer *renderer, DataWin *dataWin) {
-    renderer->dataWin = dataWin;
-    Matrix4f world;
-    Matrix4f_identity(&world);
-    renderer->gmlMatrices[MATRIX_WORLD] = world;
-    logInfo("X360: native renderer initialized (skeleton)\n");
-}
-
-static void x360Destroy(Renderer *renderer) {
-    VMBuiltins_resetD3D(renderer);
-    X360Renderer *r = (X360Renderer *)renderer;
-    free(r->surfaceWidths);
-    free(r->surfaceHeights);
-    free(r->surfaceExistsFlag);
-    free(r);
-}
-
-static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH) {
-    (void)gameW; (void)gameH; (void)windowW; (void)windowH;
-    X360Renderer *r = (X360Renderer *)renderer;
-    r->frameActive = false;
-    if (!X360_presentBegin())
-        return;
-
-    // Platform reports the drawable/present size; resolve width must be a multiple of 32 (1280 is).
-    r->frameW = 1280;
-    r->frameH = 720;
-    xsdk_gpu_set_target((uint32_t)r->frameW, (uint32_t)r->frameH);
-    r->frameActive = true;
-}
-
-static void x360EndFrameInit(MAYBE_UNUSED Renderer *renderer) {}
-static void x360EndFrameEnd(MAYBE_UNUSED Renderer *renderer) {
-    // Resolve/present is performed by platformSwapBuffers() after GUI drawing (D-013).
-}
-static void x360BeginView(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_UNUSED int32_t viewY, MAYBE_UNUSED int32_t viewW, MAYBE_UNUSED int32_t viewH, MAYBE_UNUSED int32_t portX, MAYBE_UNUSED int32_t portY, MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED float viewAngle) {}
-static void x360EndView(MAYBE_UNUSED Renderer *renderer) {}
-static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, const Matrix4f *projectionMatrix) {
-    Renderer_applyProjection(renderer, viewMatrix, projectionMatrix);
-}
-static void x360BeginGUI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t guiW, MAYBE_UNUSED int32_t guiH, MAYBE_UNUSED int32_t portX, MAYBE_UNUSED int32_t portY, MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED int32_t targetSurfaceId) {}
-static void x360SetGuiProjection(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t guiW, MAYBE_UNUSED int32_t guiH, MAYBE_UNUSED int32_t portW, MAYBE_UNUSED int32_t portH, MAYBE_UNUSED bool renderingToUserSurface) {}
-static void x360EndGUI(MAYBE_UNUSED Renderer *renderer) {}
-
-static void x360DrawSprite(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float originX, MAYBE_UNUSED float originY, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void x360DrawSpritePart(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float srcOffX, MAYBE_UNUSED float srcOffY, MAYBE_UNUSED float srcW, MAYBE_UNUSED float srcH, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float pivotX, MAYBE_UNUSED float pivotY, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void x360DrawSpritePartColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float srcOffX, MAYBE_UNUSED float srcOffY, MAYBE_UNUSED float srcW, MAYBE_UNUSED float srcH, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float pivotX, MAYBE_UNUSED float pivotY, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha) {}
-static void x360DrawSpritePos(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float x3, MAYBE_UNUSED float y3, MAYBE_UNUSED float x4, MAYBE_UNUSED float y4, MAYBE_UNUSED float alpha) {}
-static void x360DrawRectangle(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha, MAYBE_UNUSED bool outline) {}
-static void x360DrawRectangleColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha, MAYBE_UNUSED bool outline) {}
-static void x360DrawLine(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float width, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void x360DrawLineColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float width, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED float alpha) {}
-static void x360DrawTriangle(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x1, MAYBE_UNUSED float y1, MAYBE_UNUSED float x2, MAYBE_UNUSED float y2, MAYBE_UNUSED float x3, MAYBE_UNUSED float y3, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED float alpha, MAYBE_UNUSED bool outline) {}
-static void x360DrawText(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float lineSeparation) {}
-static void x360DrawTextColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2, MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation) {}
-static void x360DrawTextUI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2, MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation) {}
-static void x360Flush(MAYBE_UNUSED Renderer *renderer) {}
-static void x360ClearScreen(MAYBE_UNUSED Renderer *renderer, uint32_t color, float alpha) {
-    (void)x360_pack_bgr_alpha(color, alpha);
-    // TODO(M3): clear eDRAM colour target (and depth when enabled). A resolve will clear
-    // to X360_EDRAM_CLEAR_ARGB by default; explicit mid-frame clears need a draw or a
-    // resolve/rebind strategy that preserves eDRAM state correctly.
-}
-
-static int32_t x360CreateSpriteFromSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t x, MAYBE_UNUSED int32_t y, MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h, MAYBE_UNUSED bool removeback, MAYBE_UNUSED bool smooth, MAYBE_UNUSED int32_t xorig, MAYBE_UNUSED int32_t yorig) { return -1; }
 static void x360DeleteSprite(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t spriteIndex) {}
+
+static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t height) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    const uint32_t id = r->surfaceCount;
+    x360EnsureSurfaceCapacity(r, id + 1);
+    r->surfaceWidths[id] = width;
+    r->surfaceHeights[id] = height;
+    r->surfaceExistsFlag[id] = true;
+    static bool warned = false;
+    if (!warned) { logWarn("X360: surfaces are tracked but have no GPU storage yet\n"); warned = true; }
+    return (int32_t)id;
+}
+
+static bool x360SurfaceExists(Renderer *renderer, int32_t surfaceID) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount) return false;
+    return r->surfaceExistsFlag[surfaceID];
+}
+
+static bool x360SetRenderTarget(MAYBE_UNUSED Renderer *renderer, int32_t surfaceID, MAYBE_UNUSED bool implicitApplicationSurface) {
+    // The main pass draws straight into eDRAM; only the application surface and the host
+    // framebuffer are accepted, and both mean "the eDRAM target".
+    if (surfaceID == APPLICATION_SURFACE_ID || surfaceID == RENDER_TARGET_HOST_FRAMEBUFFER) return true;
+    return x360SurfaceExists(renderer, surfaceID);
+}
+
+static int32_t x360EnsureApplicationSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) {
+    return APPLICATION_SURFACE_ID;
+}
+
+static float x360GetSurfaceWidth(Renderer *renderer, int32_t surfaceID) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return 0.0f;
+    return (float)r->surfaceWidths[surfaceID];
+}
+
+static float x360GetSurfaceHeight(Renderer *renderer, int32_t surfaceID) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return 0.0f;
+    return (float)r->surfaceHeights[surfaceID];
+}
+
+static void x360DrawSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
+    MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight,
+    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
+    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
+
+static void x360DrawSurfaceColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
+    MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight,
+    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
+    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2,
+    MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha) {}
+
+static void x360DrawSurfaceTiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
+    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
+    MAYBE_UNUSED float roomW, MAYBE_UNUSED float roomH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
+
+static void x360SurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return;
+    r->surfaceWidths[surfaceID] = width;
+    r->surfaceHeights[surfaceID] = height;
+}
+
+static void x360SurfaceFree(Renderer *renderer, int32_t surfaceID) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount) return;
+    r->surfaceExistsFlag[surfaceID] = false;
+    r->surfaceWidths[surfaceID] = 0;
+    r->surfaceHeights[surfaceID] = 0;
+}
+
+static void x360SurfaceCopy(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t destSurfaceID,
+    MAYBE_UNUSED int32_t destX, MAYBE_UNUSED int32_t destY, MAYBE_UNUSED int32_t srcSurfaceID,
+    MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW,
+    MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED bool part) {}
+
+static bool x360SurfaceGetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED uint8_t *outRGBA) {
+    return false;
+}
+
+static bool x360SurfaceSetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED const uint8_t *rgba) {
+    return false;
+}
+
+static void x360SurfaceUploadPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
+    MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h, MAYBE_UNUSED const uint8_t *rgba) {}
+
+// ===[ Blend, filter and fog state ]===
 
 static BlendFactors x360GpuGetBlendFactors(Renderer *renderer) { return ((X360Renderer *)renderer)->blendFactors; }
 static int32_t x360GpuGetBlendMode(Renderer *renderer) { return ((X360Renderer *)renderer)->blendMode; }
-static void x360GpuSetBlendMode(Renderer *renderer, int32_t mode) { ((X360Renderer *)renderer)->blendMode = mode; }
+
+static void x360GpuSetBlendMode(Renderer *renderer, int32_t mode) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (mode == r->blendMode) return;
+    x360FlushBatch(r);
+    r->blendMode = mode;
+    int32_t src, dst;
+    uint32_t op;
+    x360BlendModeToFactors(mode, &src, &dst, &op);
+    r->blendFactors.src = src;
+    r->blendFactors.dst = dst;
+    r->blendFactors.srcAlpha = src;
+    r->blendFactors.dstAlpha = dst;
+}
+
 static void x360GpuSetBlendModeExt(Renderer *renderer, int32_t sfactor, int32_t dfactor, int32_t sfactor_alpha, int32_t dfactor_alpha) {
     X360Renderer *r = (X360Renderer *)renderer;
-    r->blendFactors.src = sfactor; r->blendFactors.dst = dfactor;
-    r->blendFactors.srcAlpha = sfactor_alpha; r->blendFactors.dstAlpha = dfactor_alpha;
+    if (sfactor == r->blendFactors.src && dfactor == r->blendFactors.dst &&
+        sfactor_alpha == r->blendFactors.srcAlpha && dfactor_alpha == r->blendFactors.dstAlpha &&
+        r->blendMode == bm_complex)
+        return;
+    x360FlushBatch(r);
+    r->blendMode = bm_complex;
+    r->blendFactors.src = sfactor;
+    r->blendFactors.dst = dfactor;
+    r->blendFactors.srcAlpha = sfactor_alpha;
+    r->blendFactors.dstAlpha = dfactor_alpha;
 }
-static void x360GpuSetBlendEnable(Renderer *renderer, bool enable) { ((X360Renderer *)renderer)->blendEnable = enable; }
-static void x360GpuSetAlphaTestEnable(Renderer *renderer, bool enable) { ((X360Renderer *)renderer)->alphaTestEnable = enable; }
+
+static void x360GpuSetBlendEnable(Renderer *renderer, bool enable) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (r->blendEnable == enable) return;
+    x360FlushBatch(r);
+    r->blendEnable = enable;
+}
+
+static bool x360GpuGetBlendEnable(Renderer *renderer) { return ((X360Renderer *)renderer)->blendEnable; }
+
+static void x360GpuSetTexFilter(Renderer *renderer, bool enable) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (r->base.texFilter == enable) return;
+    x360FlushBatch(r);
+    r->base.texFilter = enable;
+}
+
+static void x360GpuSetAlphaTestEnable(Renderer *renderer, bool enable) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (r->alphaTestEnable == enable) return;
+    x360FlushBatch(r);
+    r->alphaTestEnable = enable;
+}
+
 static bool x360GpuGetAlphaTestEnable(Renderer *renderer) { return ((X360Renderer *)renderer)->alphaTestEnable; }
-static void x360GpuSetAlphaTestRef(Renderer *renderer, uint8_t ref) { ((X360Renderer *)renderer)->alphaTestRef = ref; }
-static void x360GpuSetColorWriteEnable(Renderer *renderer, bool red, bool green, bool blue, bool alpha) {
-    X360Renderer *r = (X360Renderer *)renderer; r->colorWriteR = red; r->colorWriteG = green; r->colorWriteB = blue; r->colorWriteA = alpha;
+
+static void x360GpuSetAlphaTestRef(Renderer *renderer, uint8_t ref) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (r->alphaTestRef == ref) return;
+    x360FlushBatch(r);
+    r->alphaTestRef = ref;
 }
+
+static void x360GpuSetColorWriteEnable(Renderer *renderer, bool red, bool green, bool blue, bool alpha) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (r->colorWriteR == red && r->colorWriteG == green && r->colorWriteB == blue && r->colorWriteA == alpha) return;
+    x360FlushBatch(r);
+    r->colorWriteR = red;
+    r->colorWriteG = green;
+    r->colorWriteB = blue;
+    r->colorWriteA = alpha;
+}
+
 static void x360GpuGetColorWriteEnable(Renderer *renderer, bool *red, bool *green, bool *blue, bool *alpha) {
     X360Renderer *r = (X360Renderer *)renderer;
-    if (red) *red = r->colorWriteR; if (green) *green = r->colorWriteG; if (blue) *blue = r->colorWriteB; if (alpha) *alpha = r->colorWriteA;
+    if (red) *red = r->colorWriteR;
+    if (green) *green = r->colorWriteG;
+    if (blue) *blue = r->colorWriteB;
+    if (alpha) *alpha = r->colorWriteA;
 }
-static bool x360GpuGetBlendEnable(Renderer *renderer) { return ((X360Renderer *)renderer)->blendEnable; }
-static void x360GpuSetTexFilter(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED bool enable) {}
-static void x360GpuSetFog(Renderer *renderer, bool enable, uint32_t color, float start, float end) { (void)start; (void)end; X360Renderer *r = (X360Renderer *)renderer; r->fogEnable = enable; r->fogColor = color; }
-static void x360DrawTile(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED RoomTile *tile, MAYBE_UNUSED float offsetX, MAYBE_UNUSED float offsetY) {}
-static void x360DrawSpriteTiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED float originX, MAYBE_UNUSED float originY, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED bool tileX, MAYBE_UNUSED bool tileY, MAYBE_UNUSED float roomW, MAYBE_UNUSED float roomH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void x360PrimitiveBegin(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t kind) {}
-static void x360PrimitiveBeginTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t kind, MAYBE_UNUSED int32_t texture) {}
-static void x360PrimitiveEnd(MAYBE_UNUSED Renderer *renderer) {}
-static void x360DrawVertex(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float z, MAYBE_UNUSED uint32_t colour, MAYBE_UNUSED float alpha, MAYBE_UNUSED float u, MAYBE_UNUSED float v) {}
-static void x360DrawVertexBuffer(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED VertexBuffer *buffer, MAYBE_UNUSED int32_t primitive, MAYBE_UNUSED int32_t texture, MAYBE_UNUSED int32_t offset, MAYBE_UNUSED int32_t count) {}
 
-static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t height) {
-    X360Renderer *r = (X360Renderer *)renderer; uint32_t id = r->surfaceCount; x360EnsureSurfaceCapacity(r, id + 1);
-    r->surfaceWidths[id] = width; r->surfaceHeights[id] = height; r->surfaceExistsFlag[id] = true; return (int32_t)id;
+static void x360GpuSetFog(Renderer *renderer, bool enable, uint32_t color, float start, float end) {
+    // Fog needs a shader stage the Xenos renderer does not have yet; tracked so the state can
+    // be applied once it does.
+    (void)start; (void)end;
+    X360Renderer *r = (X360Renderer *)renderer;
+    r->fogEnable = enable;
+    r->fogColor = color;
 }
-static bool x360SurfaceExists(Renderer *renderer, int32_t surfaceID) {
-    X360Renderer *r = (X360Renderer *)renderer; if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount) return false; return r->surfaceExistsFlag[surfaceID];
+
+// ===[ Primitives ]===
+
+static uint32_t x360PrimitiveType(int32_t type) {
+    switch (type) {
+        case PRIMITIVE_POINTS: return XSDK_PRIMITIVE_POINT_LIST;
+        case PRIMITIVE_LINES: return XSDK_PRIMITIVE_LINE_LIST;
+        case PRIMITIVE_LINE_STRIP: return XSDK_PRIMITIVE_LINE_STRIP;
+        case PRIMITIVE_TRIANGLES: return XSDK_PRIMITIVE_TRIANGLE_LIST;
+        case PRIMITIVE_TRIANGLE_STRIP: return XSDK_PRIMITIVE_TRIANGLE_STRIP;
+        case PRIMITIVE_TRIANGLE_FAN: return XSDK_PRIMITIVE_TRIANGLE_FAN;
+        default: return XSDK_PRIMITIVE_TRIANGLE_LIST;
+    }
 }
-static bool x360SetRenderTarget(MAYBE_UNUSED Renderer *renderer, int32_t surfaceID, MAYBE_UNUSED bool implicitApplicationSurface) {
-    if (surfaceID == APPLICATION_SURFACE_ID || surfaceID == RENDER_TARGET_HOST_FRAMEBUFFER) return true; return x360SurfaceExists(renderer, surfaceID);
+
+static void x360PrimitiveBegin(Renderer *renderer, int32_t kind) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    r->primType = kind;
+    r->primPage = NULL;
+    r->primCount = 0;
+    r->primActive = true;
 }
-static int32_t x360EnsureApplicationSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) { return APPLICATION_SURFACE_ID; }
-static float x360GetSurfaceWidth(Renderer *renderer, int32_t surfaceID) {
-    X360Renderer *r = (X360Renderer *)renderer; if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return 0.0f; return (float)r->surfaceWidths[surfaceID];
+
+static void x360PrimitiveBeginTexture(Renderer *renderer, int32_t kind, int32_t texture) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    r->primType = kind;
+    r->primPage = (texture > 0) ? x360LoadPage(r, texture - 1) : NULL;
+    r->primCount = 0;
+    r->primActive = true;
 }
-static float x360GetSurfaceHeight(Renderer *renderer, int32_t surfaceID) {
-    X360Renderer *r = (X360Renderer *)renderer; if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return 0.0f; return (float)r->surfaceHeights[surfaceID];
+
+static void x360DrawVertex(Renderer *renderer, float x, float y, float z, uint32_t colour, float alpha, float u, float v) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (!r->primActive) return;
+    if (r->primCount >= r->primCapacity) {
+        r->primCapacity = r->primCapacity ? r->primCapacity * 2 : 256;
+        r->primVerts = (X360Vertex *)safeRealloc(r->primVerts, r->primCapacity * sizeof(X360Vertex));
+    }
+    x360SetVert(&r->primVerts[r->primCount++], x, y, z, colour, alpha, u, v);
 }
-static void x360DrawSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void x360DrawSurfaceColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2, MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha) {}
-static void x360DrawSurfaceTiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale, MAYBE_UNUSED float roomW, MAYBE_UNUSED float roomH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
-static void x360SurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height) {
-    X360Renderer *r = (X360Renderer *)renderer; if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return; r->surfaceWidths[surfaceID] = width; r->surfaceHeights[surfaceID] = height;
+
+static void x360PrimitiveEnd(Renderer *renderer) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (!r->primActive) return;
+    r->primActive = false;
+    if (r->primCount == 0 || !r->frameActive || !r->shadersReady) { r->primCount = 0; return; }
+
+    x360FlushBatch(r);
+
+    X360Page *page = r->primPage;
+    const uint32_t address = x360ArenaAlloc(r, r->primCount * (uint32_t)sizeof(X360Vertex));
+    x360UploadVertices(r, address, r->primVerts, r->primCount);
+
+    x360SetMvp(r);
+    x360ApplyAlphaTest(r);
+    x360ApplySampler(r, page ? page->pot : true);
+    x360ApplyBlend(r, false);
+    x360ApplyRaster(r);
+    x360ApplyDepth(r, false);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, page ? &page->texture : &r->whiteTexture, &r->samplerState);
+    xsdk_gpu_set_vertices(0, address, r->primCount * (uint32_t)sizeof(X360Vertex));
+    xsdk_gpu_draw(x360PrimitiveType(r->primType), r->primCount);
+    r->primCount = 0;
 }
-static void x360SurfaceFree(Renderer *renderer, int32_t surfaceID) {
-    X360Renderer *r = (X360Renderer *)renderer; if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount) return; r->surfaceExistsFlag[surfaceID] = false; r->surfaceWidths[surfaceID] = 0; r->surfaceHeights[surfaceID] = 0;
+
+static void x360DrawVertexBuffer(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED VertexBuffer *buffer,
+    MAYBE_UNUSED int32_t primitive, MAYBE_UNUSED int32_t texture, MAYBE_UNUSED int32_t offset, MAYBE_UNUSED int32_t count)
+{
+    static bool warned = false;
+    if (!warned) { logWarn("X360: draw_vertex_buffer is not implemented yet\n"); warned = true; }
 }
-static void x360SurfaceCopy(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t destSurfaceID, MAYBE_UNUSED int32_t destX, MAYBE_UNUSED int32_t destY, MAYBE_UNUSED int32_t srcSurfaceID, MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW, MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED bool part) {}
-static bool x360SurfaceGetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED uint8_t *outRGBA) { return false; }
-static bool x360SurfaceSetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED const uint8_t *rgba) { return false; }
-static void x360SurfaceUploadPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h, MAYBE_UNUSED const uint8_t *rgba) {}
-static void x360DrawTiledPart(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex, MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW, MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED float dstX, MAYBE_UNUSED float dstY, MAYBE_UNUSED float dstW, MAYBE_UNUSED float dstH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha) {}
+
+// ===[ GML shaders (not implemented) ]===
 
 static void x360GpuSetShader(Renderer *renderer, int32_t shaderIndex) { renderer->currentShader = shaderIndex; }
 static void x360GpuResetShader(Renderer *renderer) { renderer->currentShader = -1; }
@@ -210,17 +1398,106 @@ static int32_t x360ShaderGetSamplerIndex(MAYBE_UNUSED Renderer *renderer, MAYBE_
 static void x360ShaderSetUniformF(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED int32_t count, MAYBE_UNUSED float v1, MAYBE_UNUSED float v2, MAYBE_UNUSED float v3, MAYBE_UNUSED float v4) {}
 static void x360ShaderSetUniformFArray(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED float *values, MAYBE_UNUSED uint32_t count) {}
 static void x360ShaderSetUniformI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED int32_t count, MAYBE_UNUSED int32_t v1, MAYBE_UNUSED int32_t v2, MAYBE_UNUSED int32_t v3, MAYBE_UNUSED int32_t v4) {}
-static uint32_t x360SpriteGetTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t tpagIndex) { return 0; }
-static uint32_t x360SurfaceGetTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID) { return 0; }
-static float x360TextureGetTexelWidth(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED uint32_t texID) { (void)renderer; (void)texID; return 1.0f; }
-static float x360TextureGetTexelHeight(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED uint32_t texID) { (void)renderer; (void)texID; return 1.0f; }
-static bool x360TextureGetUVs(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED uint32_t texID, MAYBE_UNUSED float *outUVs) { (void)renderer; (void)texID; (void)outUVs; return false; }
-static void x360TextureSetStage(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t slot, MAYBE_UNUSED uint32_t texID) {}
-static bool x360ShaderIsCompiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shader) { (void)renderer; (void)shader; return false; }
+static bool x360ShaderIsCompiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shader) { return false; }
 static bool x360ShadersSupported(void) { return false; }
-static void x360SetMatrix(Renderer *renderer, int32_t matrixType, Matrix4f matrix) { if (matrixType >= 0 && matrixType < MATRICES_MAX) renderer->gmlMatrices[matrixType] = matrix; }
-static void x360SetDepthState(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED bool test, MAYBE_UNUSED bool write, MAYBE_UNUSED bool cull) {}
-static void x360ClearDepth(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED float depth) {}
+
+// ===[ Texture handles ]===
+
+static bool x360ResolveTextureHandle(X360Renderer *r, uint32_t handle, TexturePageItem **outTpag, X360Page **outPage) {
+    if (handle == 0) return false;
+    if (handle & X360_TEXTURE_HANDLE_SURFACE_FLAG) return false; // surfaces have no texture yet
+    return x360ResolveSprite(r, (int32_t)handle - 1, outTpag, outPage);
+}
+
+static uint32_t x360SpriteGetTexture(Renderer *renderer, int32_t tpagIndex) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveSprite(r, tpagIndex, &tpag, &page)) return 0;
+    return (uint32_t)(tpagIndex + 1);
+}
+
+static uint32_t x360SurfaceGetTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID) { return 0; }
+
+static float x360TextureGetTexelWidth(Renderer *renderer, uint32_t texID) {
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveTextureHandle((X360Renderer *)renderer, texID, &tpag, &page) || page->width <= 0) return 1.0f;
+    return 1.0f / (float)page->width;
+}
+
+static float x360TextureGetTexelHeight(Renderer *renderer, uint32_t texID) {
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveTextureHandle((X360Renderer *)renderer, texID, &tpag, &page) || page->height <= 0) return 1.0f;
+    return 1.0f / (float)page->height;
+}
+
+static bool x360TextureGetUVs(Renderer *renderer, uint32_t texID, float *outUVs) {
+    TexturePageItem *tpag;
+    X360Page *page;
+    if (!x360ResolveTextureHandle((X360Renderer *)renderer, texID, &tpag, &page)) return false;
+    if (page->width <= 0 || page->height <= 0) return false;
+    const float divW = 1.0f / (float)page->width;
+    const float divH = 1.0f / (float)page->height;
+    outUVs[0] = (float)tpag->sourceX * divW;                              // left
+    outUVs[1] = (float)tpag->sourceY * divH;                              // top
+    outUVs[2] = outUVs[0] + (float)tpag->sourceWidth * divW;             // right
+    outUVs[3] = outUVs[1] + (float)tpag->sourceHeight * divH;            // bottom
+    return true;
+}
+
+static void x360TextureSetStage(Renderer *renderer, int32_t slot, uint32_t texID) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (slot < 0) {
+        logWarn("X360: invalid texture stage %d\n", slot);
+        return;
+    }
+    if (slot == 0) {
+        // The batched shader samples one texture; stage 0 picks it for the next flush.
+        TexturePageItem *tpag;
+        X360Page *page;
+        r->batchPage = x360ResolveTextureHandle(r, texID, &tpag, &page) ? page : NULL;
+    }
+}
+
+// ===[ Matrices, depth state, clear depth ]===
+
+static void x360SetMatrix(Renderer *renderer, int32_t matrixType, Matrix4f matrix) {
+    if (matrixType < 0 || matrixType >= MATRICES_MAX) return;
+    if (memcmp(&renderer->gmlMatrices[matrixType], &matrix, sizeof(Matrix4f)) == 0) return;
+    x360FlushBatch((X360Renderer *)renderer);
+
+    renderer->gmlMatrices[matrixType] = matrix;
+
+    // Recompute the derived matrices whenever one changes (as GLRenderer does).
+    const Matrix4f *world = &renderer->gmlMatrices[MATRIX_WORLD];
+    const Matrix4f *view = &renderer->gmlMatrices[MATRIX_VIEW];
+    const Matrix4f *projection = &renderer->gmlMatrices[MATRIX_PROJECTION];
+    Matrix4f worldView, worldViewProjection;
+    Matrix4f_multiply(&worldView, view, world);
+    Matrix4f_multiply(&worldViewProjection, projection, &worldView);
+    renderer->gmlMatrices[MATRIX_WORLD_VIEW] = worldView;
+    renderer->gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION] = worldViewProjection;
+}
+
+static void x360SetDepthState(Renderer *renderer, bool test, bool write, bool cull) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (r->depthTest == test && r->depthWrite == write && r->cull == cull) return;
+    x360FlushBatch(r);
+    r->depthTest = test;
+    r->depthWrite = write;
+    r->cull = cull;
+}
+
+static void x360ClearDepth(Renderer *renderer, float depth) {
+    // A Xenos depth clear can only ride along with a colour resolve, so this sets what the
+    // frame-end resolve clears depth to; the current frame's depth is left as it is.
+    x360FlushBatch((X360Renderer *)renderer);
+    xsdk_gpu_set_depth_clear(depth, 0);
+}
+
+// ===[ Vtable ]===
 
 static RendererVtable x360Vtable;
 
@@ -273,7 +1550,7 @@ Renderer* X360Renderer_create(void) {
     x360Vtable.gpuGetColorWriteEnable = x360GpuGetColorWriteEnable;
     x360Vtable.gpuGetBlendEnable = x360GpuGetBlendEnable;
     x360Vtable.gpuSetFog = x360GpuSetFog;
-    x360Vtable.drawTile = x360DrawTile;
+    // drawTile and drawTiledPart are left NULL: the shared defaults derive both from drawSpritePart.
     x360Vtable.drawSpriteTiled = x360DrawSpriteTiled;
     x360Vtable.createSurface = x360CreateSurface;
     x360Vtable.surfaceExists = x360SurfaceExists;
@@ -290,7 +1567,6 @@ Renderer* X360Renderer_create(void) {
     x360Vtable.surfaceGetPixels = x360SurfaceGetPixels;
     x360Vtable.surfaceSetPixels = x360SurfaceSetPixels;
     x360Vtable.surfaceUploadPixels = x360SurfaceUploadPixels;
-    x360Vtable.drawTiledPart = x360DrawTiledPart;
     x360Vtable.gpuSetShader = x360GpuSetShader;
     x360Vtable.gpuResetShader = x360GpuResetShader;
     x360Vtable.shaderGetUniform = x360ShaderGetUniform;
@@ -317,6 +1593,7 @@ Renderer* X360Renderer_create(void) {
     r->base.drawValign = 0;
     r->base.circlePrecision = 24;
     r->base.currentShader = -1;
+    r->base.texFilter = true;
     Matrix4f_identity(&r->base.gmlMatrices[MATRIX_WORLD]);
 
     r->blendEnable = true;
@@ -330,6 +1607,9 @@ Renderer* X360Renderer_create(void) {
     r->colorWriteR = r->colorWriteG = r->colorWriteB = r->colorWriteA = true;
     r->fogEnable = false;
     r->fogColor = 0;
+    r->depthTest = false;
+    r->depthWrite = false;
+    r->cull = false;
     r->frameW = 1280;
     r->frameH = 720;
     r->frameActive = false;

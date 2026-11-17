@@ -36,4 +36,8 @@ bool X360_presentBegin(void);
 // Address of the front buffer acquired by X360_presentBegin(), or 0 before the first success.
 uint32_t X360_presentAddress(void);
 
+// Sets the ARGB colour used when the platform resolves/clears eDRAM for the current frame.
+// Defaults to X360_EDRAM_CLEAR_ARGB.
+void X360_setResolveClear(uint32_t argb);
+
 #endif /* _BS_X360_PLATFORM_H_ */

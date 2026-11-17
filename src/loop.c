@@ -60,6 +60,8 @@
 #include "al_audio_system.h"
 #elif defined(USE_MINIAUDIO)
 #include "ma_audio_system.h"
+#elif defined(USE_XBOX360_AUDIO)
+#include "x360_audio_system.h"
 #endif
 #include "noop_audio_system.h"
 #include "stb_ds.h"
@@ -978,6 +980,8 @@ int loop(CommandLineArgs args, const char *argv0) {
             audioSystem = (AudioSystem*) AlAudioSystem_create();
 #elif defined(USE_MINIAUDIO)
             audioSystem = (AudioSystem*) MaAudioSystem_create(dataWin);
+#elif defined(USE_XBOX360_AUDIO)
+            audioSystem = (AudioSystem*) X360AudioSystem_create();
 #else
             audioSystem = (AudioSystem*) NoopAudioSystem_create();
 #endif

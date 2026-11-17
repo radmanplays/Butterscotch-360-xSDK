@@ -166,10 +166,11 @@ option(ENABLE_FMOD "Enable standalone FMOD bank/event compatibility" ON)
 option(ENABLE_XBOX360_RENDERER "Enable the native Xbox 360 (Xenos) renderer" OFF)
 if(PLATFORM STREQUAL "xbox360")
     # There is no OpenGL on the console, and desktop video/file-picker backends have no place there.
-    # The Xenos renderer is selected in Milestone 3; until X360Renderer_create() exists the engine
-    # bootstrap uses the no-op renderer so the platform/VM path can be exercised on the console.
-    set(ENABLE_XBOX360_RENDERER OFF CACHE BOOL "Enable the native Xbox 360 (Xenos) renderer" FORCE)
-    set(ENABLE_NOOP_RENDERER ON CACHE BOOL "Enable the no-op renderer (headless stub, no drawing)" FORCE)
+    # The native Xenos renderer skeleton exists but is incomplete (Milestone 3). Default to the
+    # no-op bootstrap renderer so the platform/VM path can be exercised; opt in with
+    # -DENABLE_XBOX360_RENDERER=ON (and ensure src/xbox360/x360_renderer.c is in the build).
+    option(ENABLE_XBOX360_RENDERER "Enable the native Xbox 360 (Xenos) renderer" OFF)
+    option(ENABLE_NOOP_RENDERER "Enable the no-op renderer (headless stub, no drawing)" ON)
     set(ENABLE_LEGACY_GL OFF CACHE BOOL "Enable the legacy OpenGL renderer" FORCE)
     set(ENABLE_MODERN_GL OFF CACHE BOOL "Enable the modern OpenGL renderer" FORCE)
 endif()
@@ -368,9 +369,7 @@ elseif(AUDIO_BACKEND STREQUAL "ps2")
     add_compile_definitions(USE_PS2_AUDIO)
 elseif(AUDIO_BACKEND STREQUAL "xbox360")
     target_include_directories(butterscotch PUBLIC src/audio/xbox360)
-    # USE_XBOX360_AUDIO is defined by the backend once src/audio/xbox360 exists. Until then the
-    # engine intentionally falls back to the no-op audio system rather than submitting silence
-    # through a backend that is not implemented.
+    add_compile_definitions(USE_XBOX360_AUDIO)
 endif()
 
 # stb_ds
@@ -802,6 +801,11 @@ elseif(PLATFORM STREQUAL "xbox360")
 
     set(PLATFORM_LIBRARIES bzip2 stb_ds sha1 stb_vorbis)
     target_link_libraries(butterscotch PRIVATE ${PLATFORM_LIBRARIES})
+
+    # The native renderer's GLSL, compiled into butterscotch_shaders.h for x360_renderer.c. Generated
+    # for every xbox360 build: the renderer source is globbed into the platform sources whether or not
+    # ENABLE_XBOX360_RENDERER is on, so the header has to exist either way.
+    xsdk_add_shaders(butterscotch src/xbox360/shaders/x360.vert src/xbox360/shaders/x360.frag)
 
     # Packs build/butterscotch.elf into butterscotch.xex beside it.
     xsdk_add_xex(butterscotch TITLE_ID 0x42535443 NAME "Butterscotch")

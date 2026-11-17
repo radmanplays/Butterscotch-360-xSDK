@@ -297,3 +297,82 @@ No other threads are created by the port.
 
 **Why:** xSDK's GPU layer is not thread-safe; the audio feeder must run independently to
 avoid underruns. Thread placement is one of the platform's documented capabilities.
+
+---
+
+## D-016 — Texture decoding and real sampling are in scope (no white-texture substitutes)
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** The Xbox 360 renderer decodes the game's real texture pages and samples them.
+`PLATFORM=xbox360` compiles `src/image/*.c` and adds `src/image` to the include path, so
+`ImageDecoder_decodeToRgba` (wuffs with the bzip2 fallback) is available. Page load mirrors
+the GL renderer: `DataWin_loadTxtrIfNeeded` → optional `readFileBinary` for external textures
+→ decode → tiled `XSDK_FORMAT_R8G8B8A8` texture (`xsdk_texture_create`/`_upload`) →
+`xsdk_gpu_invalidate`. Untextured draws bind one shared 1×1 white texture rather than
+disabling sampling.
+
+**Why:** `docs/PORTING_SPEC.md` §5 forbids replacing unsupported shaders/textures with white
+textures or no-op rendering. Decoding on the console is required for any visible game, and the
+decoder is already endian-safe and WAD-version aware upstream.
+
+**Revisit if:** a page format appears that wuffs cannot decode; then log it explicitly rather
+than substituting.
+
+---
+
+## D-017 — One renderer source, no per-function `#ifdef`s; shaders built for every xbox360 build
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** `src/xbox360/x360_renderer.c` is a single source compiled whenever
+`PLATFORM=xbox360`, independent of `ENABLE_XBOX360_RENDERER` (which only chooses at runtime
+whether the renderer is created). Consequently `xsdk_add_shaders(butterscotch
+src/xbox360/shaders/x360.vert src/xbox360/shaders/x360.frag)` runs for **every** xbox360 build,
+because the renderer's `#include "butterscotch_shaders.h"` must resolve either way. The
+shader generation needs glslang and the host `libxsc.so`.
+
+**Why:** A single source with no conditional compilation is easier to reason about and to
+cross-compile, and the CMake `PLATFORM` branch already isolates Xbox-specific code. Gating the
+shader generation on the renderer option would make an engine build fail to compile.
+
+**Revisit if:** shader generation proves too slow or fragile to run unconditionally.
+
+---
+
+## D-018 — Use Xenos/D3D clip space directly; alpha test lives in the fragment shader
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:**
+- The vertex shader computes `gl_Position = u_wvp * vec4(position, 1.0)` with the game's
+  matrices unchanged. Xenos clip space matches D3D9's (z runs 0..w, y down in screen space),
+  so the GL renderer's `z = 2z - w` and `flipClipY` conversions are **not** applied.
+- Front-face winding is set to clockwise (`XSDK_CULL_BACK`, `front_clockwise = true`) to match
+  the GL index order under the flipped Y.
+- Alpha test is implemented in the fragment shader with a push constant
+  (`if (u_alpha_test.y > 0.5 && colour.a < u_alpha_test.x) discard;`) because Xenos has no
+  fixed-function alpha test. The renderer's alpha-test enable/reference feed that constant.
+
+**Why:** Applying GL's clip-space fix-ups on top of a D3D-style clip space would flip and
+misplace geometry. Xenos genuinely lacks a fixed-function alpha test, so the shader is the
+correct place for it.
+
+---
+
+## D-019 — Clear is a resolve-clear colour, not a mid-frame eDRAM clear
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** `clearScreen` records the requested colour with `X360_setResolveClear`, which
+`platformSwapBuffers` passes to `xsdk_gpu_resolve`; eDRAM is cleared to that colour **after**
+the resolve, preparing the next frame. The renderer also draws an explicit full-target
+clip-space quad for the current frame's clear so the visible result is correct immediately.
+`clearDepth` only sets `xsdk_gpu_set_depth_clear` (used by the frame-end resolve).
+
+**Why:** On Xenos the only CPU-addressable way to set the resolve/clear colour is the resolve
+call; there is no separate eDRAM clear packet. Clearing depth mid-frame without also clearing
+colour is not possible, which is a documented limitation rather than a silent no-op.
+
+**Consequence:** A game that clears depth mid-frame without clearing colour gets the
+frame-start depth clear only; this is recorded in `COMPATIBILITY.md`.
