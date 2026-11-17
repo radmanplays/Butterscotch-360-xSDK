@@ -2,7 +2,7 @@
 
 **Last updated:** 2026-11-17 (the **full Xbox 360 engine now cross-compiles to a valid `.xex`**; the renderer is still unverified on hardware)
 **Branch:** `xbox360`
-**HEAD:** `dbf402b xbox360: platform layer, renderer skeleton prep, docs, and Codespaces setup` (all work below is uncommitted working-tree state)
+**HEAD:** `7ccaca2 xbox360: full engine cross-compiles with native Xenos renderer` (committed and pushed to `origin/xbox360`; see section 9)
 **Current milestone:** 3 — native Xenos renderer. Toolchain, `libxsdk.a`, the probe `.xex` and now the **full engine `.xex`** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) all build. Exactly one compile error was found and fixed to get there (section 5.10). The engine has **not** been run on an emulator or console, so no rendering behaviour is verified (sections 6–7).
 
 ---
@@ -482,8 +482,10 @@ This session (working tree, **uncommitted**, 2026-11-17):
 No upstream VM, parser or core renderer implementations were modified. The probe build,
 `libxsdk.a` and the cross toolchain live outside the repository under `/tmp/opencode/`.
 
-**Commit/push:** **not performed.** Git inspection/plumbing commands time out or hang on the
-`/root` mount and a prior commit attempt failed with index errors; pushing also requires
-credentials and a healthy environment. A full copy of the tree **and** `.git` was made at
-`/tmp/opencode/bs-src`, so the work can be committed and pushed to `origin/xbox360` from a
-reliable filesystem once the `.git` copy completes and credentials are available.
+**Commit/push:** **done, from the `/tmp` copy.** Git plumbing (`status`/`diff`/`commit`)
+hangs on the `/root` mount, so the tree **and** `.git` were copied to `/tmp/opencode/bs-src`,
+where `git status`/`add`/`commit`/`push` all work. The work above was committed as
+`7ccaca2 xbox360: full engine cross-compiles with native Xenos renderer` and pushed to
+`origin/xbox360` (`dbf402b..7ccaca2`), authenticated via the logged-in `gh` account
+(`radmanplays`, `repo` scope). The workspace mount still cannot run git reliably, so continue
+using the `/tmp` copy for further commits until it is healthy.
