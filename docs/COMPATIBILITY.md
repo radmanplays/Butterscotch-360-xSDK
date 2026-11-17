@@ -6,7 +6,7 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-17 (Milestone 1 probe cross-compiled to a valid `.xex`; Milestone 3 renderer implemented but not yet cross-compiled).
+Last updated: 2026-11-17 (Milestone 1 probe **and** the full engine with the native Xenos renderer both cross-compile to a valid `.xex`; nothing has been run on an emulator or console).
 
 ---
 
@@ -14,9 +14,9 @@ Last updated: 2026-11-17 (Milestone 1 probe cross-compiled to a valid `.xex`; Mi
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | probe `.xex` **cross-compiled**; engine CMake configures and generates shaders, full build pending (mount) |
-| Platform startup / display | implemented; exercised by the cross-compiled probe |
-| Xenos renderer | implemented: drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI; **not yet cross-compiled**; surfaces/text/fonts/shaders stubbed |
+| Build system (`PLATFORM=xbox360`) | probe `.xex` and the full engine `.xex` **cross-compiled** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) |
+| Platform startup / display | implemented; exercised by the cross-compiled probe; engine `.xex` not yet run |
+| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI; **never run** on emulator/console; surfaces/text/fonts/shaders stubbed |
 | Audio backend | silent stub only (`src/audio/xbox360/`) |
 | Input | four-controller mapping implemented; not console-tested |
 | Game loading / VM | upstream code retained; not yet run on console |
@@ -37,39 +37,40 @@ therefore applies, subject to the platform pieces below.
 | Alarms, timelines | upstream | |
 | Data structures, arrays, maps | upstream | |
 | Views and cameras | upstream + renderer | renderer side pending |
-| Physics (Box2D) | build-enabled | cross-compilation to confirm |
+| Physics (Box2D) | build-enabled | cross-compiled; box2d linked into the engine `.xex` |
 | Video playback | disabled | `VIDEO_BACKEND=none`; documented limitation |
 | File picker | disabled | console has no desktop picker |
 
 ## 3. Renderer
 
-The renderer is written (Milestone 3) but has **not been cross-compiled**, so every
-"implemented" row below is code-complete but unverified on PowerPC.
+The renderer is **cross-compiled** into the engine `.xex` (Milestone 3), but it has never
+been executed. Every "implemented" row below is code-complete and compiles for PowerPC, yet
+**unverified on an emulator or console**.
 
 | Feature | Status | Milestone |
 |---|---|---|
-| Clear / present | implemented (cross-compile pending) | 3 |
-| Textured quad | implemented (cross-compile pending) | 3 |
-| Texture page upload and sampling | implemented (cross-compile pending) | 3 |
-| Point/linear filtering | implemented (cross-compile pending) | 3 |
-| Sprite draw, origin, scale, rotation | implemented (cross-compile pending) | 4 |
-| Partial sprite draw | implemented (cross-compile pending) | 4 |
-| Sprite colours (four-corner tint) | implemented (cross-compile pending) | 4 |
+| Clear / present | implemented (cross-compiled; unrun) | 3 |
+| Textured quad | implemented (cross-compiled; unrun) | 3 |
+| Texture page upload and sampling | implemented (cross-compiled; unrun) | 3 |
+| Point/linear filtering | implemented (cross-compiled; unrun) | 3 |
+| Sprite draw, origin, scale, rotation | implemented (cross-compiled; unrun) | 4 |
+| Partial sprite draw | implemented (cross-compiled; unrun) | 4 |
+| Sprite colours (four-corner tint) | implemented (cross-compiled; unrun) | 4 |
 | Nine-slice sprites | implemented via `drawSpritePart` defaults | 4 |
 | Tiles and tilemaps | implemented via `drawSpritePart` defaults | 4 |
 | Room backgrounds | implemented (same path) | 4 |
 | Fonts and text | stub (logged) | 4 |
-| Blending modes and alpha | implemented (cross-compile pending) | 4 |
+| Blending modes and alpha | implemented (cross-compiled; unrun) | 4 |
 | Alpha test | implemented in the fragment shader | 4 |
-| Colour write mask | implemented (cross-compile pending) | 4 |
-| Primitives (points/lines/triangles) | implemented (cross-compile pending) | 4 |
+| Colour write mask | implemented (cross-compiled; unrun) | 4 |
+| Primitives (points/lines/triangles) | implemented (cross-compiled; unrun) | 4 |
 | Vertex buffers (`drawVertexBuffer`) | stub (logged) | 4 |
 | Surfaces (create/use/free/resize) | bookkeeping only, no GPU storage | 4 |
 | Application surface | accepted as the eDRAM target | 4 |
 | `surface_get_pixels` / `set_pixels` | stub (returns false) | 4 |
 | `drawSurface` / `surfaceCopy` | stub | 4 |
-| Viewports, scissor, cameras | implemented (cross-compile pending) | 4 |
-| GUI layer | implemented (cross-compile pending) | 4 |
+| Viewports, scissor, cameras | implemented (cross-compiled; unrun) | 4 |
+| GUI layer | implemented (cross-compiled; unrun) | 4 |
 | Depth state / 3D | depth test/write/cull implemented; depth surfaces stubbed | 4 |
 | GameMaker shaders | stub (`shadersSupported()` returns false; see D-007) | 4 |
 | Fog | state tracked only, not applied | 4 |
@@ -80,10 +81,10 @@ The renderer is written (Milestone 3) but has **not been cross-compiled**, so ev
 | Case | Status |
 |---|---|
 | Present chain (eDRAM resolve to front buffer, vblank pacing) | implemented in `platform.c`; syntax-checked only |
-| 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it (not yet cross-compiled) |
+| 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it (cross-compiled; unrun) |
 | 4:3 letterboxing (xSDK behaviour) | handled by xSDK; not console-tested |
 | Game logical resolutions other than 1280x720 | engine application surface; not tested |
-| GUI positioning under scaling | GUI layer implemented (mirrors GL projection); not yet cross-compiled |
+| GUI positioning under scaling | GUI layer implemented (mirrors GL projection); cross-compiled but unrun |
 | Resolution changes | none (xSDK exposes 720p only) |
 
 ## 4. Audio
@@ -110,9 +111,9 @@ unimplemented until the real mixer lands.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Buttons, sticks, triggers | implemented (`cross-compiled` pending) | `XamInputGetState` mapping in `src/xbox360/x360_input.c`; no console test |
+| Buttons, sticks, triggers | implemented (cross-compiled; unrun) | `XamInputGetState` mapping in `src/xbox360/x360_input.c`; no console test |
 | Rumble | not implemented | upstream GML has no rumble entry point; no fake support added |
-| Four controllers | implemented (`cross-compiled` pending) | slots 0–3 map to XAM users 0–3 |
+| Four controllers | implemented (cross-compiled; unrun) | slots 0–3 map to XAM users 0–3 |
 | Keyboard / mouse | unsupported | console has no keyboard/mouse path in xSDK; position is fixed, events are not fabricated |
 | Chatpad, wheel, guitar | unsupported | xSDK lacks capabilities query |
 
@@ -156,7 +157,9 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-17 | xSDK library build | `make -C /tmp/opencode/ref/xsdk TOOLCHAIN=/tmp/opencode/xsdk-gcc/bin/powerpc-xsdk-elf-` | **success**: `build/libxsdk.a` = 4,343,914 bytes; host `libxsc.so` built |
 | 2026-11-17 | Probe `.xex` packaging | `python3 <xsdk>/tools/elf2xex.py probe.elf butterscotch_probe.xex` | **success**: 397,312 bytes, header `XEX2` |
 | 2026-11-17 | Engine CMake configure (cross) | `cmake -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc` | **configure succeeds**; 103 compile steps; `butterscotch_shaders.h` generated (4,713 bytes) |
-| 2026-11-17 | Engine cross-build | `cmake --build /tmp/opencode/engine-build` | **not completed** — the `/root` mount stalls the compile; renderer uncompiled (see PORTING_STATUS §6) |
+| 2026-11-17 | Engine cross-build | `cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-build2 -G Ninja -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc -DCMAKE_BUILD_TYPE=Release` then `cmake --build /tmp/opencode/engine-build2` | **success** (exit 0): `butterscotch` ELF 5,052,832 B (`PowerPC`, `EXEC`), `butterscotch.xex` 3,190,784 B, header `XEX2`. One compile fix needed in `x360_renderer.c` (`x360LoadPage`: `Txtr` has no `present`) |
+| 2026-11-17 | Engine `.xex` packaging | `xsdk_add_xex` POST_BUILD (`xenia_scan.py` + `elf2xex.py`) | **success**: valid `XEX2`; `xenia_scan` reports 694 skipped instructions (wuffs/box2d/newlib) |
+| 2026-11-17 | Engine runtime (emulator/console) | — | **not run**: no Xenia (Linux aarch64) and no console in this environment; all rendering behaviour remains unverified |
 
 ## 9. Regression targets
 
