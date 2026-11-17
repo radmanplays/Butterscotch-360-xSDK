@@ -494,7 +494,7 @@ clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -D__XSDK__ \
 # Probe (needs toolchain + libxsdk.a)
 cmake -S . -B build-xbox360 -G Ninja -DPLATFORM=xbox360 \
   -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DXSDK_TOOLCHAIN="$HOME/xsdk-gcc" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-xbox360
 
@@ -502,7 +502,7 @@ cmake --build build-xbox360
 cmake -S . -B build-xbox360-engine -G Ninja -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON \
   -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DXSDK_TOOLCHAIN="$HOME/xsdk-gcc" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-xbox360-engine
 ```

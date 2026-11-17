@@ -84,14 +84,13 @@ build selects the upstream no-op renderer, which is still useful for exercising 
 parsing, the VM, input polling and presentation pacing without drawing.
 
 `-DXSDK_TOOLCHAIN=<prefix>` overrides the toolchain location (CMake's cache default is
-`$ENV{HOME}/xsdk-gcc`), which is how a toolchain built elsewhere (for example
-`/tmp/opencode/xsdk-gcc`) is used.
+`$ENV{HOME}/xsdk-gcc`), which is how a toolchain built elsewhere is used.
 
 ```sh
 cmake -S . -B build-xbox360-engine -G Ninja \
   -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON \
   -DCMAKE_TOOLCHAIN_FILE="$HOME/ref/xsdk/cmake/xsdk.cmake" \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DXSDK_TOOLCHAIN="$HOME/xsdk-gcc" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build-xbox360-engine
 # -> build-xbox360-engine/butterscotch.xex
