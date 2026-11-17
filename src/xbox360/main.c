@@ -6,7 +6,8 @@
 
 // Startup for the native Xbox 360 backend. xSDK's libxsdk.a supplies the real entry point: it opens
 // the log, runs constructors and calls main(). The title directory is game:\ (the folder the .xex
-// was launched from), which is where data.win, textures.bin and included files are placed.
+// was launched from), which is where data.win and any files the game itself reads are placed.
+// (textures.bin is a PS Vita bundle and is not used here.)
 //
 // There is no command line on the console. The configuration below is the port's fixed configuration;
 // development-only switches remain in CommandLineArgs for later debugging builds.

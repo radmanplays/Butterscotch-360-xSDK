@@ -91,12 +91,9 @@ void X360Input_poll(Runner *runner) {
         slot->jid = slot_index;
         strncpy(slot->description, "Xbox 360 Controller", sizeof(slot->description) - 1);
         slot->description[sizeof(slot->description) - 1] = '\0';
-        {
-            char guid[sizeof(slot->guid)];
-            snprintf(guid, sizeof(guid), "xbox360-%d", (int) (slot_index + 1));
-            strncpy(slot->guid, guid, sizeof(slot->guid) - 1);
-            slot->guid[sizeof(slot->guid) - 1] = '\0';
-        }
+        // snprintf writes into the slot's own buffer, so it is always NUL-terminated and there is
+        // no truncated copy for the compiler to warn about.
+        snprintf(slot->guid, sizeof(slot->guid), "xbox360-%d", (int) (slot_index + 1));
 
         map_buttons(slot, &state.gamepad);
 
