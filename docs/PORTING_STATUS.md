@@ -434,15 +434,15 @@ confirm the result is reproducible and not an artefact of an incremental build d
 **Configure (fresh directory):**
 
 ```sh
-rm -rf /tmp/opencode/engine-final
-cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final -G Ninja \
+rm -rf /tmp/opencode/engine-final2
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final2 -G Ninja \
   -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DENABLE_XBOX360_RENDERER=ON \
   -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
   -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/opencode/engine-final
+cmake --build /tmp/opencode/engine-final2
 ```
 
 Result: **success, no warnings or errors**, and the outputs are **byte-identical** to the
@@ -450,8 +450,8 @@ incremental build, which confirms reproducibility:
 
 | Artifact | Size | sha256 |
 |---|---|---|
-| `butterscotch` (ELF) | 5,217,148 bytes | `f3bbe32e66bd42e12cf4506953fff4983d2032dcdf721174e6977c53ef09f036` |
-| `butterscotch.xex` | 3,325,952 bytes | `14a40435d00717a4311fad77386645b2081a3796e0d982e53921bcfda7748c94` |
+| `butterscotch` (ELF) | 5,217,124 bytes | `aa834b291a1568e757cfc5e75b938caeda133fb5a856500338a5de831ec9856f` |
+| `butterscotch.xex` | 3,325,952 bytes | `2cd55f3d675b08833cf7ffb34f63cc62d876a9159a6396f83e32e7da2387f7e8` |
 
 The `.xex` header is `XEX2`. `xsdk_add_xex` runs `xenia_scan.py`, which reports the same 694
 skipped instructions (D-022). See `docs/TESTING.md` for the ordered smoke test to run on
