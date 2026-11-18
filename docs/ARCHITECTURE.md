@@ -11,8 +11,9 @@ Status labels used throughout the project:
 - **Emulator-tested** — run under Xenia or another emulator.
 - **Console-tested** — run on a physical Xbox 360.
 
-As of Milestone 3, the probe `.xex` is cross-compiled; the renderer code exists but is not
-yet cross-compiled, and nothing is emulator- or console-tested.
+As of the current build, the engine `.xex` (renderer included) is **cross-compiled** from a clean
+tree and is reproducible; nothing is emulator- or console-tested (see `docs/PORTING_STATUS.md`,
+`docs/TESTING.md`).
 
 ---
 
@@ -126,17 +127,19 @@ present_end
 ```
 
 `beginView` sets the viewport and scissor for the room view. `beginGUI` sets an
-orthographic projection over the GUI rectangle. **Off-screen render targets are not
-implemented yet (stub).** The intended design: `setRenderTarget(surfaceID)` ends the current
-pass (flush + resolve) and starts one into an off-screen texture of the surface's size;
-`setRenderTarget(-1)`/`RENDER_TARGET_HOST_FRAMEBUFFER` ends the off-screen pass and
-re-establishes the on-screen target; and because a resolve invalidates
-target/depth/shader/literal/slot-0 state, the renderer re-applies all of it. Surfaces are
-intended to be `XSDK_FORMAT_A8R8G8B8` tiled textures created with `xsdk_texture_create`,
-their dimensions rounded up to the resolve's 32-pixel width requirement while the
-engine-visible size stays the requested size. Today `createSurface`/`surfaceExists`/
-`surfaceResize`/`surfaceFree`/`surfaceGetWidth`/`surfaceGetHeight` track bookkeeping only, and
-`drawSurface`/`surfaceCopy`/`surfaceGetPixels`/`surfaceSetPixels` are stubs.
+orthographic projection over the GUI rectangle. **Off-screen render targets are implemented
+(D-025).** `setRenderTarget(surfaceID)` flushes the batch and switches to the surface's own
+eDRAM tile region; `setRenderTarget(-1)`/`RENDER_TARGET_HOST_FRAMEBUFFER` returns to the host
+target and re-applies target/depth/shader/literal/slot-0 state, because a resolve invalidates it.
+A surface is a tiled `A8R8G8B8` texture (`xsdk_texture_create`, dimensions padded to the
+resolve's 32-pixel requirement) whose pixels live in a dedicated colour-only eDRAM region; on
+unbind the region is resolved into the texture with `xsdk_gpu_resolve_target`. A surface that
+would need more tiles than the host frame leaves free (notably a full-screen surface) refuses to
+become a render target — `surface_set_target` returns 0 — while its texture and pixel readback
+still work. `createSurface`/`surfaceExists`/`surfaceResize`/`surfaceFree`/`surfaceGetWidth`/
+`surfaceGetHeight`, `drawSurface`/`drawSurfaceTiled`/`surfaceCopy`/`surfaceGetPixels`/
+`surfaceSetPixels` are implemented. A surface shares the host's depth buffer; a depth/stencil
+surface is not supported and is logged.
 
 ### 4.3 Geometry batching
 
@@ -175,10 +178,13 @@ are converted to normalized UVs exactly as the GL renderers do, including the
 
 ### 4.5 Fonts and text
 
-**Not implemented (stub).** The intended design is fonts as texture pages plus glyph metrics
-from the data file, drawn as a textured quad batch through the same sprite shader; xSDK's
-`xsdk_text_*` fixed bitmap font would be used only for developer diagnostics, never for game
-text. `drawText`/`drawTextColor`/`drawTextUI` currently log once and draw nothing.
+**Implemented (D-024).** Fonts are texture pages plus glyph metrics from the data file, drawn
+as textured quads through the same batch as sprites; a sprite-font's glyphs use
+`targetY - font->spriteOriginYAdjust`. `drawText`/`drawTextColor`/`drawTextUI` mirror the
+`GLRenderer` path, including colour interpolation across the four corners, scaling, rotation,
+line separation and the `#`-escaped control codes. The UI font is packed into a 512×512 POT
+atlas exposed as a pseudo page (`X360_PAGE_UI_FONT`); xSDK's `xsdk_text_*` fixed bitmap font is
+used only for developer diagnostics, never for game text.
 
 ### 4.6 Blending, alpha test, colour write
 
@@ -194,38 +200,44 @@ text. `drawText`/`drawTextColor`/`drawTextUI` currently log once and draw nothin
 
 - Built-in pipelines: GLSL sources under `src/xbox360/shaders/`, compiled at build time
   by `xsdk_add_shaders()`.
-- GameMaker shaders: **not implemented yet.** The planned approach is to inspect the asset's
-  GLSL and translate it into xSDK's supported subset, logging each failure with the shader
-  name and reason (D-007). Currently `gpuSetShader`/`gpuResetShader` only track the current
-  shader id, `shaderGetUniform`/`shaderGetSamplerIndex` return -1, the uniform setters are
-  no-ops, and `shadersSupported()` returns **false** — so the engine's shader paths are
-  honestly reported as unsupported rather than silently drawn with the default shader.
-- Uniforms/samplers are bound by name through `xsdk_shader_constant` metadata (planned).
+- GameMaker shaders: **implemented as an offline sidecar (D-027).** The Xenos has no runtime
+  shader compiler, so `tools/xbox360/gm_shaders.py` extracts the `SHDR` chunk from `data.win`,
+  translates GameMaker's GLSL ES to Vulkan GLSL 450, compiles it to Xenos microcode with the
+  pinned xsc (host `glslang -V` + `libxsc`), and writes `data.x360shaders` beside the title. At
+  runtime the renderer loads that sidecar and binds a shader when the game calls `shader_set`.
+  `shadersSupported()` returns **true** when the sidecar loaded. A shader that the sidecar could
+  not compile, or a title shipped without the sidecar, is reported in the log and the affected
+  draws are **dropped** — never silently drawn with the default pair (D-021, D-027).
+- Uniforms/samplers are bound by name through the `xsdk_shader` push-constant/sampler metadata
+  recorded in the sidecar; the built-in `gm_Matrices[5]`, `gm_FogColour`, `gm_AlphaTestEnabled`
+  and `gm_AlphaRefValue` are uploaded each draw, and a shader's own uniforms are set from the
+  GameMaker uniform setters.
 
 This is the highest-risk area and is isolated so the rest of the renderer works with the
 built-in shaders even when a game shader is unsupported.
 
 ## 5. Audio
 
-`src/audio/xbox360/x360_audio_system.c` implements `src/audio_system.h` as a **silent stub**
-(Milestone 4 bootstrap): it satisfies the vtable with safe defaults and produces no sound.
-The design below is the planned real backend (D-008); none of it is implemented yet.
+`src/audio/xbox360/x360_audio_system.c` implements `src/audio_system.h` as a **real mixer**
+(D-020); it is not a stub. It produces no sound only if the game plays nothing.
 
-- Sources are decoded with the upstream decoders (OGG/WAV) on a worker/engine thread.
+- A sound's whole asset is decoded to 16-bit PCM on the caller's (main) thread and held in a
+  refcounted LRU cache (48 slots / 48 MB, idle-only eviction), so the audio thread never
+  decodes or allocates.
 - A single feeder thread calls `xsdk_audio_next_frame()` and mixes all active voices
   into one 6-channel 48 kHz float frame of 256 samples, with per-voice resampling,
-  gain, pitch and looping.
+  gain, pitch, pan and looping.
 - Voice state is allocated from a fixed pool; sounds that cannot get a voice are
   reported, not silently dropped.
-- Fades and gain ramps are computed per sample block, not per xSDK callback.
+- Fades are advanced in `update()` on the main thread, not per xSDK callback.
 - The queue is bounded by `xsdk_audio_open(frames_ahead)`; the code never submits more
   than one frame per `next_frame` call.
-- `xsdk_audio_stats()` is sampled periodically and exposed through the port's
-  diagnostics. Underruns are logged at a rate limit.
-
-Channel mapping: mono → front left/right; stereo → front left/right; anything else is
-downmixed to the 5.1 layout with documented weights. Master volume multiplies every
-channel.
+- Embedded `AUDO` assets are the primary source; external files and `playEncoded` are
+  supported. `AGRP` groups load from `audiogroup<N>.dat`; a sound in an unloaded group logs and
+  produces no voice. Streaming (`audio_create_stream`) is the one unsupported path and logs.
+- Channel mapping: mono → front left/right; stereo → front left/right; anything else is
+  downmixed to the 5.1 layout with documented weights. Master volume multiplies every
+  channel. A `RTL_CRITICAL_SECTION` guards the voice pool and cache.
 
 ## 6. Input
 

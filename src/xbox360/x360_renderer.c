@@ -31,19 +31,23 @@
 
 // Native Xbox 360 (Xenos) renderer.
 //
-// Draws through the Xenos with a single shader pair: one vertex format carries a position,
-// a colour and a texture coordinate, and every sprite, rectangle, line and primitive goes
-// through the same triangle-list batch. Untextured draws sample a 1x1 white texture, so the
-// fragment shader needs no branch. Alpha testing lives in the fragment shader because the
-// Xenos has no fixed-function alpha test.
+// Draws through the Xenos with a fixed vertex format: one vertex carries a position, a colour
+// and a texture coordinate, and every sprite, rectangle, line and primitive goes through the
+// same triangle-list batch. Untextured draws sample a 1x1 white texture, so the fragment shader
+// needs no branch. Alpha testing and fog live in the fragment/vertex shaders because the Xenos
+// has no fixed-function alpha test. A game shader, when set, replaces the default pair (D-027).
 //
 // The frame is drawn into eDRAM; the platform layer resolves it into the acquired front
 // buffer and presents in platformSwapBuffers() after GUI drawing (see x360_platform.h).
 //
 // Known gaps, all logged at the call site:
-//   * Surfaces are tracked but have no GPU storage: a user surface cannot be rendered to or
-//     sampled yet, and surface_get_pixels/set_pixels are unsupported.
-//   * The GML shader system is not implemented (the Xenos runs one fixed shader pair).
+//   * A user surface is given an eDRAM tile region, so it can be rendered to and sampled
+//     (D-025). A surface that would need more tiles than the host frame leaves free — notably a
+//     full-screen surface — refuses to become a render target (surface_set_target returns 0);
+//     its texture and pixel readback still work.
+//   * A surface shares the host's depth buffer; a *depth/stencil surface* is not supported.
+//   * The GML shader system runs through the offline sidecar (D-027). A shader that is absent or
+//     failed to compile has its draws dropped rather than drawn with the default pair.
 //   * Mid-frame depth clears are not possible on the Xenos without clearing colour too, so
 //     clearDepth() only changes what the frame-end resolve clears depth to.
 

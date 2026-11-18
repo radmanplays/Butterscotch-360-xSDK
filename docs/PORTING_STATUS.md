@@ -472,6 +472,40 @@ The `.xex` header is `XEX2`. `xsdk_add_xex` runs `xenia_scan.py`, which reports 
 skipped instructions (D-022). See `docs/TESTING.md` for the ordered smoke test to run on
 hardware.
 
+### 5.13 Clean reproducible engine build — VERIFIED (2026-11-18, final)
+
+The build was repeated once more from a **fresh directory** after the GameMaker shader runtime
+(D-027), fog and the surface depth-base / primitive-shader fixes (D-028), to confirm the current
+source still reproduces and that the package holds the exact new `.xex`.
+
+**Configure (fresh directory):**
+
+```sh
+rm -rf /tmp/opencode/engine-final4
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final4 -G Ninja \
+  -DPLATFORM=xbox360 \
+  -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/opencode/engine-final4
+```
+
+Result: **success, no warnings or errors**, and the clean build is **byte-identical** to the
+incremental build, which confirms reproducibility. (The build is deterministic: rebuilding an
+unchanged tree reproduces the same bytes. Debug line info is retained even in Release, so a
+change that shifts a source line — even a comment — changes the binary; identical source gives
+identical output.)
+
+| Artifact | Size | sha256 |
+|---|---|---|
+| `butterscotch` (ELF) | 5,217,244 bytes | `2d2f12c709e2d9e68130cca512deccad1cd76c8b93eccdfbaaf2939ab6b99baa` |
+| `butterscotch.xex` | 3,350,528 bytes | `c58371c6187b342c5c1a9b00c6e440c0412c922a9403a4b889fa1c502ddfdaad` |
+
+`tools/xbox360/package.sh` was re-run against this build, and `dist/xbox360/butterscotch.xex`
+hashes to `c58371c6…daad` — i.e. the package holds exactly this `.xex`.
+
 ## 6. Blockers
 
 1. **No emulator or console (current blocker).** There is no Xenia (Linux aarch64) and no
@@ -502,9 +536,12 @@ hardware.
    alpha test → depth → culling.** Add a small self-test draw (or extend
    `tools/xbox360_probe`) that exercises each path so the result is observable rather than
    inferred.
-2. **Iterate Milestone 3** to close the remaining stubs (now that the engine builds): the
-   GameMaker shader system (D-007), which the Xenos cannot support without an offline
-   GLSL-to-microcode compiler, and fog. Keep changes isolated to `src/xbox360/`.
+2. **Iterate Milestone 3.** The GameMaker shader system is implemented as an offline sidecar
+   (D-027): `tools/xbox360/gm_shaders.py` compiles the game's GLSL ES to Xenos microcode ahead of
+   time and the runtime binds it. It has only been exercised against synthetic GameMaker-style
+   shaders, so the next step is to run it against a real title's `data.win` on a host with the
+   pinned compiler and record which constructs compile. Fog is implemented in the default shaders
+   (D-028). Keep changes isolated to `src/xbox360/`.
 3. **Verify the audio backend on hardware.** It is implemented (D-020) but unrun: confirm
    output, pitch, looping, fades, group gain and simultaneous voices against the desktop build,
    and check the feeder thread starts and stops cleanly at title exit.
@@ -599,6 +636,19 @@ No upstream VM, parser or core renderer implementations were modified. The probe
 | `7856414` | `xbox360: silence input GUID warning and correct the asset comment` |
 | `55d4450` | `xbox360: test packaging and launch helpers` |
 | `5085508` | `docs(xbox360): record audio backend, renderer fixes, packaging and test plan` |
+| `2d20c35` | `docs(xbox360): record this session's local commit hashes` |
+| `c64ae6c` | `docs(xbox360): use $HOME rather than a machine-specific toolchain path` |
+| `6f20a9b` | `xbox360: implement text/font rendering (drawText, drawTextColor, drawTextUI)` |
+| `ad8ef0f` | `xbox360: implement surfaces (eDRAM render targets, draw, copy, pixels)` |
+| `970dd18` | `xbox360: fix textured primitives, add legacy UV remap and draw_vertex_buffer` |
+| `71beaff` | `docs: record text, surfaces and primitive/vertex-buffer work (D-024..D-026)` |
+| `f9b604e` | `docs: fix the host syntax-check command; record it as passing` |
+| `cfe7ae6` | `xbox360: make a surface's texture current before draw_surface samples it` |
+| `1b49e4f` | `docs: record the final clean build hashes (XEX 2cd55f3d..., 3,325,952 B)` |
+| `4ecbab9` | `xbox360: run GameMaker shaders through an offline-compiled sidecar` |
+| `338fa86` | `xbox360: fog, surface depth placement, and shaders on the primitive paths` |
+| `0339b6c` | `docs: shaders (D-027), fog and surface depth (D-028)` |
+| (this commit) | `docs: final clean build hashes (XEX c58371c6…, 3,350,528 B), package and comment refresh` |
 
 **Commit:** local only, from the `/tmp` copy. Git plumbing (`status`/`diff`/`commit`) hangs on the
 `/root` mount, so the tree **and** `.git` were copied to `/tmp/opencode/bs-src`, where git works.

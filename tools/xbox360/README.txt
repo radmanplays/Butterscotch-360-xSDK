@@ -13,6 +13,9 @@ Not included
                      Put the data.win you are entitled to use in this folder, beside the .xex.
                      Undertale 1.08 (GameMaker 1.4.1804) is the target; other GameMaker 1.4 WAD16
                      titles may work.
+  data.x360shaders  optional. GML shaders are compiled offline (tools/xbox360/gm_shaders.py)
+                     into this sidecar. Without it the title runs, but any draw that sets a
+                     shader is dropped rather than silently drawn with the default shader.
 
 How to run
 ----------
@@ -35,4 +38,7 @@ What to expect
 --------------
   See docs/TESTING.md in the repository for the ordered smoke-test checklist, the expected log
   lines and what to record if something fails. Audio is a native mixer (Ogg Vorbis and PCM WAV);
-  text, surfaces and GML shaders are not implemented and log a one-time warning when used.
+  text/fonts, surfaces, textured primitives, vertex buffers and fog are implemented. GML shaders
+  run when data.x360shaders is present (see above); a shader that is missing or could not be
+  compiled is reported in the log and its draws are dropped, never replaced with the default
+  shader.
