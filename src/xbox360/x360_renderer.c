@@ -172,6 +172,11 @@ typedef struct {
     int32_t primType;
     int32_t primPageIndex; // -1 means the white texture
     bool primActive;
+    // When legacy (d3d_*) texture coordinates are in use the caller's UVs are 0..1 over the
+    // sprite, not the page, so each vertex is remapped through the sprite's sub-rect as it arrives
+    // (the GL backend does this in its shader with uLocalUV/uTextureRect).
+    bool primLocalUV;
+    float primUVRect[4]; // left, top, width, height in page UVs
 
     // Surfaces: a texture, an eDRAM region to render into, and the bookkeeping for both.
     X360Surface *surfaces;
@@ -212,6 +217,7 @@ static X360Surface *x360SurfaceAt(X360Renderer *r, int32_t surfaceID);
 static void x360ReleaseSurfaceStorage(X360Renderer *r, X360Surface *s);
 static void x360BindHostTarget(X360Renderer *r);
 static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH);
+static bool x360ResolveTextureHandle(X360Renderer *r, uint32_t handle, TexturePageItem **outTpag, int32_t *outPageIndex);
 
 // ===[ Small helpers ]===
 
@@ -2184,6 +2190,9 @@ static void x360PrimitiveBegin(Renderer *renderer, int32_t kind) {
     X360Renderer *r = (X360Renderer *)renderer;
     r->primType = kind;
     r->primPageIndex = -1;
+    r->primLocalUV = false;
+    r->primUVRect[0] = 0.0f; r->primUVRect[1] = 0.0f;
+    r->primUVRect[2] = 1.0f; r->primUVRect[3] = 1.0f;
     r->primCount = 0;
     r->primActive = true;
 }
@@ -2191,14 +2200,42 @@ static void x360PrimitiveBegin(Renderer *renderer, int32_t kind) {
 static void x360PrimitiveBeginTexture(Renderer *renderer, int32_t kind, int32_t texture) {
     X360Renderer *r = (X360Renderer *)renderer;
     r->primType = kind;
-    r->primPageIndex = (texture > 0) ? x360LoadPage(r, texture - 1) : -1;
     r->primCount = 0;
     r->primActive = true;
+    r->primLocalUV = false;
+    r->primUVRect[0] = 0.0f; r->primUVRect[1] = 0.0f;
+    r->primUVRect[2] = 1.0f; r->primUVRect[3] = 1.0f;
+
+    // The argument is a texture handle from sprite_get_texture/surface_get_texture, not a page, so
+    // resolve it the same way the textured stage does: a sprite handle names its tpag (whose page
+    // and sub-rect we need), a surface handle names a whole surface texture.
+    r->primPageIndex = -1;
+    TexturePageItem *tpag = NULL;
+    int32_t pageIndex = -1;
+    if (x360ResolveTextureHandle(r, (uint32_t)texture, &tpag, &pageIndex)) {
+        r->primPageIndex = pageIndex;
+        if (tpag != NULL) {
+            int32_t w = 0, h = 0;
+            x360TextureSizeForPage(r, pageIndex, &w, &h);
+            if (w > 0 && h > 0) {
+                r->primUVRect[0] = (float)tpag->sourceX / (float)w;
+                r->primUVRect[1] = (float)tpag->sourceY / (float)h;
+                r->primUVRect[2] = (float)tpag->sourceWidth / (float)w;
+                r->primUVRect[3] = (float)tpag->sourceHeight / (float)h;
+            }
+        }
+        // d3d_* passes give UVs 0..1 over the sprite; draw_primitive_begin_texture gives page UVs.
+        r->primLocalUV = renderer->legacyTextureCoordinates;
+    }
 }
 
 static void x360DrawVertex(Renderer *renderer, float x, float y, float z, uint32_t colour, float alpha, float u, float v) {
     X360Renderer *r = (X360Renderer *)renderer;
     if (!r->primActive) return;
+    if (r->primLocalUV) {
+        u = r->primUVRect[0] + u * r->primUVRect[2];
+        v = r->primUVRect[1] + v * r->primUVRect[3];
+    }
     if (r->primCount >= r->primCapacity) {
         r->primCapacity = r->primCapacity ? r->primCapacity * 2 : 256;
         r->primVerts = (X360Vertex *)safeRealloc(r->primVerts, r->primCapacity * sizeof(X360Vertex));
@@ -2214,27 +2251,100 @@ static void x360PrimitiveEnd(Renderer *renderer) {
 
     x360FlushBatch(r);
 
-    X360Page *page = x360PageAt(r, r->primPageIndex);
+    bool pot = true;
+    const XsdkTexture *texture = x360BatchTexture(r, r->primPageIndex, &pot);
     const uint32_t address = x360ArenaAlloc(r, r->primCount * (uint32_t)sizeof(X360Vertex));
     x360UploadVertices(r, address, r->primVerts, r->primCount);
 
     x360SetMvp(r);
     x360ApplyAlphaTest(r);
-    x360ApplySampler(r, page ? page->pot : true);
+    x360ApplySampler(r, pot);
     x360ApplyBlend(r, false);
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
-    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, page ? &page->texture : &r->whiteTexture, &r->samplerState);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, texture, &r->samplerState);
     xsdk_gpu_set_vertices(0, address, r->primCount * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(x360PrimitiveType(r->primType), r->primCount);
     r->primCount = 0;
 }
 
-static void x360DrawVertexBuffer(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED VertexBuffer *buffer,
-    MAYBE_UNUSED int32_t primitive, MAYBE_UNUSED int32_t texture, MAYBE_UNUSED int32_t offset, MAYBE_UNUSED int32_t count)
+static void x360DrawVertexBuffer(Renderer *renderer, VertexBuffer *buffer, int32_t primitive,
+    int32_t texture, int32_t offset, int32_t count)
 {
-    static bool warned = false;
-    x360WarnOnce(&warned, "draw_vertex_buffer");
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (buffer == NULL || buffer->format == NULL || buffer->data == NULL) return;
+    const uint32_t stride = buffer->format->stride;
+    if (stride == 0) return;
+
+    const int32_t total = (int32_t)(buffer->size / stride);
+    if (total <= 0) return;
+    if (offset < 0) offset = 0;
+    if (offset > total) offset = total;
+    if (count < 0) count = total - offset;
+    if (offset + count > total) count = total - offset;
+    if (count <= 0) return;
+    if (!r->frameActive || !r->shadersReady) return;
+
+    // The buffer samples one texture, so it cannot share the quad batch's texture state.
+    x360FlushBatch(r);
+
+    bool pot = true;
+    const XsdkTexture *tex = &r->whiteTexture;
+    bool hasTexcoord = false;
+    for (int e = 0; e < buffer->format->numElements; e++)
+        if (buffer->format->elements[e].usage == VERTEX_USAGE_TEXCOORD) hasTexcoord = true;
+
+    if (texture != -1 && hasTexcoord) {
+        TexturePageItem *tpag = NULL;
+        int32_t pageIndex = -1;
+        if (x360ResolveTextureHandle(r, (uint32_t)texture, &tpag, &pageIndex))
+            tex = x360BatchTexture(r, pageIndex, &pot);
+    }
+
+    // Convert the caller's vertex layout to the renderer's fixed one.
+    X360Vertex *verts = (X360Vertex *)safeMalloc((size_t)count * sizeof(X360Vertex));
+    if (verts == NULL) return;
+    for (int32_t i = 0; i < count; i++) {
+        const uint8_t *v = buffer->data + (size_t)(offset + i) * stride;
+        float px = 0.0f, py = 0.0f, pz = 0.0f, u = 0.0f, vv = 0.0f;
+        uint32_t bgr = 0xFFFFFFu;
+        float alpha = 1.0f;
+        for (int e = 0; e < buffer->format->numElements; e++) {
+            const VertexElement *el = &buffer->format->elements[e];
+            const uint8_t *p = v + el->offset;
+            if (el->usage == VERTEX_USAGE_POSITION && (el->type == VERTEX_TYPE_FLOAT2 ||
+                    el->type == VERTEX_TYPE_FLOAT3 || el->type == VERTEX_TYPE_FLOAT4)) {
+                const float *f = (const float *)p;
+                px = f[0]; py = f[1];
+                pz = (el->type == VERTEX_TYPE_FLOAT2) ? 0.0f : f[2];
+            } else if (el->usage == VERTEX_USAGE_COLOR && el->type == VERTEX_TYPE_COLOR) {
+                // GML stores a colour as the native 32-bit word 0xAARRGGBB, so read it back as a
+                // word (endianness-independent) rather than as four bytes.
+                uint32_t word;
+                memcpy(&word, p, sizeof(word));
+                bgr = ((word >> 16) & 0xFFu) << 16 | ((word >> 8) & 0xFFu) << 8 | (word & 0xFFu);
+                alpha = (float)((word >> 24) & 0xFFu) / 255.0f;
+            } else if (el->usage == VERTEX_USAGE_TEXCOORD && el->type == VERTEX_TYPE_FLOAT2) {
+                const float *f = (const float *)p;
+                u = f[0]; vv = f[1];
+            }
+        }
+        x360SetVert(&verts[i], px, py, pz, bgr, alpha, u, vv);
+    }
+
+    const uint32_t address = x360ArenaAlloc(r, (uint32_t)count * (uint32_t)sizeof(X360Vertex));
+    x360UploadVertices(r, address, verts, (uint32_t)count);
+    free(verts);
+
+    x360SetMvp(r);
+    x360ApplyAlphaTest(r);
+    x360ApplySampler(r, pot);
+    x360ApplyBlend(r, false);
+    x360ApplyRaster(r);
+    x360ApplyDepth(r, false);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, tex, &r->samplerState);
+    xsdk_gpu_set_vertices(0, address, (uint32_t)count * (uint32_t)sizeof(X360Vertex));
+    xsdk_gpu_draw(x360PrimitiveType(primitive), (uint32_t)count);
 }
 
 // ===[ GML shaders (not implemented) ]===
