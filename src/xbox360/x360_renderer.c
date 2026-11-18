@@ -119,6 +119,83 @@ typedef struct {
     bool regionCleared;
 } X360Surface;
 
+// ===[ GameMaker shaders ]===
+//
+// GameMaker stores a shader as GLSL ES source. The Xenos has no GLSL front end, so the offline
+// tool tools/xbox360/gm_shaders.py translates each shader to Vulkan GLSL, compiles it with
+// glslang and xsc, and writes the resulting microcode plus the constant/sampler/attribute map
+// into data.x360shaders beside data.win. The renderer loads that sidecar and binds a shader when
+// the game sets one. A shader the tool could not compile is left not-ready, and a draw that uses
+// it is dropped rather than silently drawn with the default shader.
+
+// The most constant registers a translated stage block may occupy (mirrors the tool's limit).
+#define X360_GM_MAX_PUSH_REGISTERS 48
+
+// Uniform types, as the sidecar records them (mirrors tools/xbox360/gm_shaders.py).
+enum {
+    X360_GM_UNIFORM_FLOAT = 0,
+    X360_GM_UNIFORM_INT = 1,
+    X360_GM_UNIFORM_BOOL = 2,
+};
+
+// A uniform GameMaker's runtime supplies itself; anything else is a game uniform.
+enum {
+    X360_GM_ROLE_CUSTOM = 0,
+    X360_GM_ROLE_MATRICES = 1,
+    X360_GM_ROLE_FOG = 2,
+    X360_GM_ROLE_ALPHA_TEST_ENABLED = 3,
+    X360_GM_ROLE_ALPHA_REF = 4,
+};
+
+typedef struct {
+    char *name;
+    uint8_t stage;  // 0 vertex, 1 pixel
+    uint8_t type;   // X360_GM_UNIFORM_*
+    uint8_t role;   // X360_GM_ROLE_*
+    uint32_t rows, columns, elements;
+    uint32_t floatOffset;  // first component, in floats from the stage's constant block
+    uint32_t strideFloats; // distance between array elements, in floats
+} X360GmUniform;
+
+typedef struct {
+    char *name;
+    uint32_t fetchRegister;
+} X360GmSampler;
+
+typedef struct {
+    uint8_t stage;
+    uint32_t reg;
+    float value[4];
+} X360GmLiteral;
+
+typedef struct {
+    char *name;
+    XsdkShader vertShader;
+    XsdkShader fragShader;
+    bool vertReady, fragReady;
+    bool ready; // both stages loaded and the layout applied: the shader can draw
+    // Owned container copies, kept alive until the shader is freed (the loaded shader keeps
+    // pointers into its container).
+    uint8_t *vertContainer;
+    uint8_t *fragContainer;
+    uint32_t vertContainerBytes;
+    uint32_t fragContainerBytes;
+    XsdkVertexElement *layout;
+    uint32_t layoutCount;
+    uint32_t vsPushReg, vsPushRegs;
+    uint32_t psPushReg, psPushRegs;
+    X360GmUniform *uniforms;
+    uint32_t uniformCount;
+    X360GmSampler *samplers;
+    uint32_t samplerCount;
+    X360GmLiteral *literals;
+    uint32_t literalCount;
+    int32_t baseTextureSlot; // fetch constant gm_BaseTexture landed in, or -1
+    // The stage constant blocks, held as floats so a uniform write is a store into this buffer.
+    float *vsShadow; // vsPushRegs * 4 floats
+    float *psShadow; // psPushRegs * 4 floats
+} X360GmShader;
+
 // ===[ Renderer ]===
 
 typedef struct {
@@ -208,6 +285,14 @@ typedef struct {
     bool guiActive;
     bool savedDepthTest, savedDepthWrite, savedCull;
     Matrix4f savedGuiWorld;
+
+    // GameMaker shaders loaded from the data.x360shaders sidecar (empty when the title ships none).
+    X360GmShader *gmShaders;
+    uint32_t gmShaderCount;
+    // The shader pair currently programmed: -1 the default pair, >= 0 a GameMaker shader index,
+    // -2 unknown (a resolve dropped the shaders, so the next flush must program them again).
+    int32_t boundShader;
+    bool gmRejectWarned;
 } X360Renderer;
 
 // ===[ Forward declarations ]===
@@ -218,6 +303,12 @@ static void x360ReleaseSurfaceStorage(X360Renderer *r, X360Surface *s);
 static void x360BindHostTarget(X360Renderer *r);
 static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH);
 static bool x360ResolveTextureHandle(X360Renderer *r, uint32_t handle, TexturePageItem **outTpag, int32_t *outPageIndex);
+static X360GmShader *x360GmShaderAt(X360Renderer *r, int32_t index);
+static void x360GmSetBuiltins(X360Renderer *r, X360GmShader *gs);
+static void x360GmUploadConstants(X360GmShader *gs);
+static void x360GmShadersLoad(X360Renderer *r);
+static void x360GmShadersFree(X360Renderer *r);
+static void x360WarnOnce(bool *flag, const char *feature);
 
 // ===[ Small helpers ]===
 
@@ -366,10 +457,28 @@ static void x360ApplyAlphaTest(X360Renderer *r) {
     xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, values, X360_FRAG_PUSH_REGISTERS);
 }
 
-static void x360LoadShaders(X360Renderer *r) {
+// Programs the shader pair for a draw. index is -1 for the engine's default pair or a GameMaker
+// shader index; a GameMaker shader that did not load falls back to the default pair here (the
+// caller drops the draw, so this only keeps the GPU in a defined state). The default pair's own
+// constants are set by the caller, and a GameMaker shader's by x360GmUploadConstants.
+static void x360ProgramShader(X360Renderer *r, int32_t index) {
+    X360GmShader *gs = (index >= 0) ? x360GmShaderAt(r, index) : NULL;
+    if (gs != NULL && gs->ready) {
+        xsdk_gpu_set_shaders(&gs->vertShader, &gs->fragShader);
+        for (uint32_t i = 0; i < gs->literalCount; i++) {
+            const X360GmLiteral *literal = &gs->literals[i];
+            if (literal->stage == 0)
+                xsdk_gpu_set_vertex_constants(literal->reg, literal->value, 1);
+            else
+                xsdk_gpu_set_pixel_constants(literal->reg, literal->value, 1);
+        }
+        r->boundShader = index;
+        return;
+    }
     xsdk_gpu_set_shaders(&r->vertShader, &r->fragShader);
     xsdk_built_shader_set_literals(&x360_vert);
     xsdk_built_shader_set_literals(&x360_frag);
+    r->boundShader = -1;
 }
 
 // The MVP is the only per-draw constant; the shaders themselves load once per frame.
@@ -451,19 +560,41 @@ static void x360FlushBatch(X360Renderer *r) {
         return;
     }
 
+    // A GameMaker shader the game set but the sidecar could not provide (the tool skipped it, or
+    // the index is out of range) must not fall back to the default shader: drop the batch instead,
+    // so the missing effect is visible rather than silently wrong.
+    X360GmShader *gs = NULL;
+    if (r->base.currentShader >= 0) {
+        gs = x360GmShaderAt(r, r->base.currentShader);
+        if (gs == NULL || !gs->ready) {
+            x360WarnOnce(&r->gmRejectWarned, "a draw with an unavailable GameMaker shader");
+            r->batchVertexCount = 0;
+            return;
+        }
+    }
+
     const uint32_t address = x360ArenaAlloc(r, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
     x360UploadVertices(r, address, r->batchVerts, r->batchVertexCount);
 
     bool pot = true;
     const XsdkTexture *texture = x360BatchTexture(r, r->batchPageIndex, &pot);
 
-    x360SetMvp(r);
-    x360ApplyAlphaTest(r);
+    if (gs != NULL) {
+        if (r->boundShader != r->base.currentShader)
+            x360ProgramShader(r, r->base.currentShader);
+        x360GmSetBuiltins(r, gs);
+        x360GmUploadConstants(gs);
+    } else {
+        if (r->boundShader != -1) x360ProgramShader(r, -1);
+        x360SetMvp(r);
+        x360ApplyAlphaTest(r);
+    }
     x360ApplySampler(r, pot);
     x360ApplyBlend(r, false);
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
-    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, texture, &r->samplerState);
+    xsdk_gpu_set_texture(gs != NULL ? (uint32_t)gs->baseTextureSlot : X360_FRAG_SAMPLER_0_0,
+        texture, &r->samplerState);
 
     xsdk_gpu_set_vertices(0, address, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, r->batchVertexCount);
@@ -971,6 +1102,9 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
     x360ApplySampler(r, true);
 
     r->shadersReady = true;
+    // Load the GameMaker shaders from the sidecar, if the title has any. This needs the file
+    // system, which the runner sets before init.
+    x360GmShadersLoad(r);
     logInfo("X360: native Xenos renderer initialized\n");
 }
 
@@ -980,6 +1114,7 @@ static void x360Destroy(Renderer *renderer) {
 
     // Free whatever init managed to create, even if it failed part-way (shadersReady is only set
     // once everything succeeded).
+    x360GmShadersFree(r);
     if (r->uiFontReady) xsdk_texture_free(&r->uiFontTexture);
     if (r->whiteTextureReady) xsdk_texture_free(&r->whiteTexture);
     if (r->fragShaderReady) xsdk_shader_free(&r->fragShader);
@@ -1037,10 +1172,9 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     // The host framebuffer's depth and colour tiles; surface regions are allocated above them.
     r->hostTileEnd = xsdk_gpu_target_tiles((uint32_t)width, (uint32_t)height) * 2;
 
-    // The previous frame's resolve dropped the shaders and texture slot 0; load the pair for
-    // this frame (every draw after shares it, and a flush only updates constants).
-    if (r->shadersReady)
-        x360LoadShaders(r);
+    // The previous frame's resolve dropped the shaders and texture slot 0; the first draw of this
+    // frame reprograms the current pair (a flush only updates constants after that).
+    r->boundShader = -2;
     renderer->CPortX = 0;
     renderer->CPortY = 0;
     renderer->CPortW = width;
@@ -1490,6 +1624,10 @@ static void x360Flush(Renderer *renderer) {
 static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha) {
     if (!r->frameActive || !r->shadersReady) return;
 
+    // The quad uses the default pair's constants directly, so make sure it is the pair bound (a
+    // resolve may have dropped the shaders, or a GameMaker shader may be current).
+    if (r->boundShader != -1) x360ProgramShader(r, -1);
+
     const float ca = x360Clamp01(alpha);
     X360Vertex verts[6];
     x360SetVert(&verts[0], -1.0f, -1.0f, 0.0f, color, ca, 0.0f, 0.0f);
@@ -1665,7 +1803,8 @@ static void x360BindHostTarget(X360Renderer *r) {
     if (!r->frameActive || !r->shadersReady) return;
     xsdk_gpu_set_target((uint32_t)r->frameW, (uint32_t)r->frameH);
     xsdk_gpu_set_depth_clear(1.0f, 0);
-    x360LoadShaders(r);
+    // The resolve dropped the shaders; the next draw reprograms the current pair.
+    r->boundShader = -2;
     x360ReapplyPort(r);
 }
 
@@ -1680,7 +1819,7 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
 
     // Colour from the surface's region, depth from the host framebuffer's (shared; see above).
     xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, 0);
-    x360LoadShaders(r);
+    r->boundShader = -2;
 
     if (!s->regionCleared) {
         x360DrawFullTargetQuad(r, 0x000000, 0.0f);
@@ -1724,7 +1863,7 @@ static void x360EnsureSurfaceTextureCurrent(X360Renderer *r, int32_t surfaceID, 
     xsdk_gpu_resolve_target(0, &s->texture, zero);
     xsdk_gpu_set_resolve_clears(true, true);
     xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, 0);
-    x360LoadShaders(r);
+    r->boundShader = -2;
     x360ReapplyPort(r);
 }
 
@@ -1753,6 +1892,8 @@ static void x360BlitTextureToTarget(X360Renderer *r, X360Surface *s) {
 
     Matrix4f identity;
     Matrix4f_identity(&identity);
+    // The blit uses the default pair's constants directly, so make sure it is the pair bound.
+    if (r->boundShader != -1) x360ProgramShader(r, -1);
     xsdk_gpu_set_vertex_constants(X360_VERT_PUSH, identity.m, X360_VERT_PUSH_REGISTERS);
     const float noAlphaTest[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, noAlphaTest, X360_FRAG_PUSH_REGISTERS);
@@ -2352,25 +2493,392 @@ static void x360DrawVertexBuffer(Renderer *renderer, VertexBuffer *buffer, int32
     xsdk_gpu_draw(x360PrimitiveType(primitive), (uint32_t)count);
 }
 
-// ===[ GML shaders (not implemented) ]===
+// ===[ GML shaders ]===
+//
+// The sidecar data.x360shaders, written by tools/xbox360/gm_shaders.py, holds one compiled Xenos
+// container pair per GameMaker shader plus the map from GameMaker's uniform and sampler names to
+// where they landed. Loading is best-effort per shader: a shader the tool could not compile is
+// kept not-ready, and the flush drops draws that use it rather than drawing with the default pair.
 
-// GML shaders compile GLSL for a GL backend; the Xenos has its own fixed vertex/fragment programs,
-// so the whole shader interface is unsupported. gpuSetShader tracks the index so the shared code's
-// bookkeeping stays consistent, and each entry point warns once.
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    size_t pos;
+    bool ok;
+} X360GmCursor;
+
+static bool x360GmBytes(X360GmCursor *c, void *out, size_t n) {
+    if (!c->ok || c->pos + n > c->size) { c->ok = false; return false; }
+    memcpy(out, c->data + c->pos, n);
+    c->pos += n;
+    return true;
+}
+
+static uint32_t x360GmU32(X360GmCursor *c) {
+    uint32_t v = 0;
+    x360GmBytes(c, &v, 4);
+    return v;
+}
+
+static char *x360GmStr(X360GmCursor *c) {
+    const uint32_t n = x360GmU32(c);
+    if (!c->ok || n > 8192 || c->pos + n > c->size) { c->ok = false; return NULL; }
+    char *s = (char *)safeMalloc(n + 1);
+    memcpy(s, c->data + c->pos, n);
+    s[n] = '\0';
+    c->pos += n;
+    return s;
+}
+
+// A copy of a container, aligned for xsdk_shader_load and kept alive until the shader is freed
+// (the loaded shader keeps pointers into its container).
+static uint8_t *x360GmContainer(X360GmCursor *c, uint32_t *outBytes) {
+    const uint32_t n = x360GmU32(c);
+    if (!c->ok || n == 0 || c->pos + n > c->size) { c->ok = false; *outBytes = 0; return NULL; }
+    uint8_t *copy = (uint8_t *)safeMalloc(n);
+    memcpy(copy, c->data + c->pos, n);
+    c->pos += n;
+    *outBytes = n;
+    return copy;
+}
+
+static X360GmShader *x360GmShaderAt(X360Renderer *r, int32_t index) {
+    if (index < 0 || (uint32_t)index >= r->gmShaderCount) return NULL;
+    return &r->gmShaders[index];
+}
+
+static void x360GmFreeShader(X360GmShader *gs) {
+    if (gs->vertReady) xsdk_shader_free(&gs->vertShader);
+    if (gs->fragReady) xsdk_shader_free(&gs->fragShader);
+    free(gs->layout);
+    for (uint32_t i = 0; i < gs->uniformCount; i++) free(gs->uniforms[i].name);
+    free(gs->uniforms);
+    for (uint32_t i = 0; i < gs->samplerCount; i++) free(gs->samplers[i].name);
+    free(gs->samplers);
+    free(gs->literals);
+    free(gs->vsShadow);
+    free(gs->psShadow);
+    free(gs->vertContainer);
+    free(gs->fragContainer);
+    free(gs->name);
+    memset(gs, 0, sizeof(*gs));
+}
+
+static void x360GmShadersFree(X360Renderer *r) {
+    if (r->gmShaders == NULL) return;
+    for (uint32_t i = 0; i < r->gmShaderCount; i++)
+        x360GmFreeShader(&r->gmShaders[i]);
+    free(r->gmShaders);
+    r->gmShaders = NULL;
+    r->gmShaderCount = 0;
+}
+
+static void x360GmShadersLoad(X360Renderer *r) {
+    FileSystem *fs = (r->base.runner != NULL) ? r->base.runner->fileSystem : NULL;
+    if (fs == NULL || fs->vtable == NULL) return;
+    if (!fs->vtable->fileExists(fs, "data.x360shaders")) return; // the title ships no shaders
+
+    uint8_t *data = NULL;
+    int32_t size = 0;
+    if (!fs->vtable->readFileBinary(fs, "data.x360shaders", &data, &size) || data == NULL || size <= 0) {
+        logWarn("X360: data.x360shaders exists but could not be read; shaders will be unavailable\n");
+        return;
+    }
+
+    X360GmCursor c = { data, (size_t)size, 0, true };
+    char magic[8] = { 0 };
+    const uint32_t version = (x360GmBytes(&c, magic, 8) && memcmp(magic, "B360SHDR", 8) == 0)
+        ? x360GmU32(&c) : 0;
+    const uint32_t count = x360GmU32(&c);
+    if (!c.ok || version != 1 || count > 4096) {
+        logWarn("X360: data.x360shaders is not a supported shader sidecar; shaders will be unavailable\n");
+        free(data);
+        return;
+    }
+
+    X360GmShader *shaders = (count > 0) ? (X360GmShader *)safeCalloc(count, sizeof(X360GmShader)) : NULL;
+    uint32_t ready = 0;
+    for (uint32_t i = 0; i < count && c.ok; i++) {
+        X360GmShader *gs = &shaders[i];
+        gs->name = x360GmStr(&c);
+        gs->baseTextureSlot = -1;
+
+        const uint32_t attrCount = x360GmU32(&c);
+        if (attrCount > 16) { c.ok = false; break; }
+        if (attrCount > 0) {
+            gs->layout = (XsdkVertexElement *)safeCalloc(attrCount, sizeof(XsdkVertexElement));
+            for (uint32_t a = 0; a < attrCount && c.ok; a++) {
+                free(x360GmStr(&c)); // the attribute name is not needed after load
+                gs->layout[a].usage = x360GmU32(&c);
+                gs->layout[a].format = x360GmU32(&c);
+                gs->layout[a].offset_bytes = x360GmU32(&c);
+            }
+            gs->layoutCount = attrCount;
+        }
+
+        uint32_t vsBytes = 0, psBytes = 0;
+        gs->vertContainer = x360GmContainer(&c, &vsBytes);
+        gs->fragContainer = x360GmContainer(&c, &psBytes);
+        gs->vertContainerBytes = vsBytes;
+        gs->fragContainerBytes = psBytes;
+        gs->vsPushReg = x360GmU32(&c);
+        gs->vsPushRegs = x360GmU32(&c);
+        gs->psPushReg = x360GmU32(&c);
+        gs->psPushRegs = x360GmU32(&c);
+        if (gs->vsPushRegs > X360_GM_MAX_PUSH_REGISTERS || gs->psPushRegs > X360_GM_MAX_PUSH_REGISTERS) {
+            logWarn("X360: shader '%s' has a constant block over %d registers; skipping\n",
+                gs->name ? gs->name : "?", (int)X360_GM_MAX_PUSH_REGISTERS);
+            c.ok = false;
+            break;
+        }
+
+        const uint32_t uniformCount = x360GmU32(&c);
+        if (uniformCount > 1024) { c.ok = false; break; }
+        if (uniformCount > 0)
+            gs->uniforms = (X360GmUniform *)safeCalloc(uniformCount, sizeof(X360GmUniform));
+        for (uint32_t u = 0; u < uniformCount && c.ok; u++) {
+            X360GmUniform *uni = &gs->uniforms[u];
+            uni->name = x360GmStr(&c);
+            uint8_t stageTypeRole[4] = { 0, 0, 0, 0 };
+            x360GmBytes(&c, stageTypeRole, 4);
+            uni->stage = stageTypeRole[0];
+            uni->type = stageTypeRole[1];
+            uni->role = stageTypeRole[2];
+            uni->rows = x360GmU32(&c);
+            uni->columns = x360GmU32(&c);
+            uni->elements = x360GmU32(&c);
+            uni->floatOffset = x360GmU32(&c);
+            uni->strideFloats = x360GmU32(&c);
+        }
+        gs->uniformCount = uniformCount;
+
+        const uint32_t samplerCount = x360GmU32(&c);
+        if (samplerCount > 64) { c.ok = false; break; }
+        if (samplerCount > 0)
+            gs->samplers = (X360GmSampler *)safeCalloc(samplerCount, sizeof(X360GmSampler));
+        for (uint32_t s = 0; s < samplerCount && c.ok; s++) {
+            gs->samplers[s].name = x360GmStr(&c);
+            gs->samplers[s].fetchRegister = x360GmU32(&c);
+        }
+        gs->samplerCount = samplerCount;
+
+        const uint32_t literalCount = x360GmU32(&c);
+        if (literalCount > 1024) { c.ok = false; break; }
+        if (literalCount > 0)
+            gs->literals = (X360GmLiteral *)safeCalloc(literalCount, sizeof(X360GmLiteral));
+        for (uint32_t l = 0; l < literalCount && c.ok; l++) {
+            uint8_t stagePad[4] = { 0, 0, 0, 0 };
+            x360GmBytes(&c, stagePad, 4);
+            gs->literals[l].stage = stagePad[0];
+            gs->literals[l].reg = x360GmU32(&c);
+            x360GmBytes(&c, gs->literals[l].value, sizeof(float) * 4);
+        }
+        gs->literalCount = literalCount;
+
+        if (!c.ok) break;
+
+        // gm_BaseTexture is the sprite texture the engine binds; a shader with extra samplers
+        // cannot be fed (the engine has one texture stage), so warn once.
+        for (uint32_t s = 0; s < gs->samplerCount; s++) {
+            if (strcmp(gs->samplers[s].name, "gm_BaseTexture") == 0) {
+                gs->baseTextureSlot = (int32_t)gs->samplers[s].fetchRegister;
+                break;
+            }
+        }
+        if (gs->baseTextureSlot < 0 && gs->samplerCount > 0)
+            gs->baseTextureSlot = (int32_t)gs->samplers[0].fetchRegister;
+        if (gs->samplerCount > 1) {
+            static bool multiSamplerWarned = false;
+            x360WarnOnce(&multiSamplerWarned, "a GameMaker shader with more than one sampler "
+                "(only gm_BaseTexture is bound)");
+        }
+
+        if (gs->vsPushRegs > 0) gs->vsShadow = (float *)safeCalloc((size_t)gs->vsPushRegs * 4, sizeof(float));
+        if (gs->psPushRegs > 0) gs->psShadow = (float *)safeCalloc((size_t)gs->psPushRegs * 4, sizeof(float));
+
+        // Load the microcode and patch the vertex layout. A shader that fails either step stays
+        // not-ready and its draws are dropped.
+        NTSTATUS status = xsdk_shader_load(&gs->vertShader, (const uint32_t *)gs->vertContainer, gs->vertContainerBytes);
+        if (NT_SUCCESS(status)) {
+            gs->vertReady = true;
+            if (gs->layoutCount > 0) {
+                status = xsdk_shader_set_vertex_layout(&gs->vertShader, gs->layout, gs->layoutCount,
+                    (const uint32_t[]){ (uint32_t)X360_VERTEX_STRIDE });
+            }
+        }
+        if (NT_SUCCESS(status)) {
+            status = xsdk_shader_load(&gs->fragShader, (const uint32_t *)gs->fragContainer, gs->fragContainerBytes);
+            if (NT_SUCCESS(status)) gs->fragReady = true;
+        }
+        if (NT_SUCCESS(status)) {
+            gs->ready = true;
+            ready++;
+        } else {
+            logWarn("X360: shader '%s' failed to load (0x%08X); its draws will be dropped\n",
+                gs->name ? gs->name : "?", (unsigned)status);
+            if (gs->vertReady) { xsdk_shader_free(&gs->vertShader); gs->vertReady = false; }
+            if (gs->fragReady) { xsdk_shader_free(&gs->fragShader); gs->fragReady = false; }
+        }
+    }
+
+    if (!c.ok) {
+        logWarn("X360: data.x360shaders is truncated; the shaders after it are unavailable\n");
+        // Free anything past the shaders that did parse, and the unparsed entries' partial data.
+        for (uint32_t i = 0; i < count; i++) x360GmFreeShader(&shaders[i]);
+        free(shaders);
+        free(data);
+        return;
+    }
+
+    free(data);
+    r->gmShaders = shaders;
+    r->gmShaderCount = count;
+    logInfo("X360: loaded %u GameMaker shader(s) from data.x360shaders (%u ready)\n",
+        (unsigned)count, (unsigned)ready);
+}
+
+// Writes count floats into a stage's constant-block shadow at a float offset, clamped to the block.
+static void x360GmShadowWrite(X360GmShader *gs, uint8_t stage, uint32_t floatOffset,
+    const float *values, uint32_t count) {
+    float *shadow = (stage == 0) ? gs->vsShadow : gs->psShadow;
+    const uint32_t limit = ((stage == 0) ? gs->vsPushRegs : gs->psPushRegs) * 4;
+    if (shadow == NULL) return;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t idx = floatOffset + i;
+        if (idx >= limit) break;
+        shadow[idx] = values[i];
+    }
+}
+
+// Fills the GameMaker built-in uniforms (the matrices, fog and alpha test) from the renderer's
+// state, as the GL renderer does when it refreshes a shader's settings.
+static void x360GmSetBuiltins(X360Renderer *r, X360GmShader *gs) {
+    for (uint32_t i = 0; i < gs->uniformCount; i++) {
+        const X360GmUniform *u = &gs->uniforms[i];
+        switch (u->role) {
+            case X360_GM_ROLE_MATRICES:
+                // gm_Matrices[5], column-major and contiguous, as glUniformMatrix4fv sends it.
+                if (u->stage == 0 && u->elements >= 5)
+                    x360GmShadowWrite(gs, 0, u->floatOffset, (const float *)r->base.gmlMatrices, 5 * 16);
+                break;
+            case X360_GM_ROLE_FOG: {
+                // gm_FogColour is the packed BGR colour, as glUniform1i(fogColor) sets it.
+                const float v = (float)r->fogColor;
+                x360GmShadowWrite(gs, u->stage, u->floatOffset, &v, 1);
+                break;
+            }
+            case X360_GM_ROLE_ALPHA_TEST_ENABLED: {
+                const float v = r->alphaTestEnable ? 1.0f : 0.0f;
+                x360GmShadowWrite(gs, u->stage, u->floatOffset, &v, 1);
+                break;
+            }
+            case X360_GM_ROLE_ALPHA_REF: {
+                const float v = (float)r->alphaTestRef / 255.0f;
+                x360GmShadowWrite(gs, u->stage, u->floatOffset, &v, 1);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+// Uploads the two stage constant blocks, after the built-ins and any game uniforms have been
+// written into the shadows.
+static void x360GmUploadConstants(X360GmShader *gs) {
+    if (gs->vsShadow != NULL && gs->vsPushRegs > 0)
+        xsdk_gpu_set_vertex_constants(gs->vsPushReg, gs->vsShadow, gs->vsPushRegs);
+    if (gs->psShadow != NULL && gs->psPushRegs > 0)
+        xsdk_gpu_set_pixel_constants(gs->psPushReg, gs->psShadow, gs->psPushRegs);
+}
 
 static void x360GpuSetShader(Renderer *renderer, int32_t shaderIndex) {
-    static bool warned = false;
-    x360WarnOnce(&warned, "GML shaders (shader_set)");
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (renderer->currentShader == shaderIndex) return;
+    x360FlushBatch(r);
     renderer->currentShader = shaderIndex;
 }
-static void x360GpuResetShader(Renderer *renderer) { renderer->currentShader = -1; }
-static int32_t x360ShaderGetUniform(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shaderIndex, MAYBE_UNUSED char *uniform) { return -1; }
-static int32_t x360ShaderGetSamplerIndex(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shaderIndex, MAYBE_UNUSED char *uniform) { return -1; }
-static void x360ShaderSetUniformF(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED int32_t count, MAYBE_UNUSED float v1, MAYBE_UNUSED float v2, MAYBE_UNUSED float v3, MAYBE_UNUSED float v4) {}
-static void x360ShaderSetUniformFArray(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED float *values, MAYBE_UNUSED uint32_t count) {}
-static void x360ShaderSetUniformI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t handle, MAYBE_UNUSED int32_t count, MAYBE_UNUSED int32_t v1, MAYBE_UNUSED int32_t v2, MAYBE_UNUSED int32_t v3, MAYBE_UNUSED int32_t v4) {}
-static bool x360ShaderIsCompiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t shader) { return false; }
-static bool x360ShadersSupported(void) { return false; }
+
+static void x360GpuResetShader(Renderer *renderer) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (renderer->currentShader == -1) return;
+    x360FlushBatch(r);
+    renderer->currentShader = -1;
+}
+
+static int32_t x360ShaderGetUniform(Renderer *renderer, int32_t shaderIndex, char *uniform) {
+    X360GmShader *gs = x360GmShaderAt((X360Renderer *)renderer, shaderIndex);
+    if (gs == NULL || uniform == NULL) return -1;
+    for (uint32_t i = 0; i < gs->uniformCount; i++)
+        if (strcmp(gs->uniforms[i].name, uniform) == 0) return (int32_t)i;
+    return -1;
+}
+
+static int32_t x360ShaderGetSamplerIndex(Renderer *renderer, int32_t shaderIndex, char *uniform) {
+    X360GmShader *gs = x360GmShaderAt((X360Renderer *)renderer, shaderIndex);
+    if (gs == NULL || uniform == NULL) return -1;
+    for (uint32_t i = 0; i < gs->samplerCount; i++)
+        if (strcmp(gs->samplers[i].name, uniform) == 0) return (int32_t)i;
+    return -1;
+}
+
+// Writes up to four floats for a scalar or vector uniform, matching GameMaker's own rule of
+// taking the count from the uniform's declared type rather than the caller.
+static void x360ShaderSetUniformF(Renderer *renderer, int32_t handle, MAYBE_UNUSED int32_t count,
+    float v1, float v2, float v3, float v4) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360GmShader *gs = x360GmShaderAt(r, r->base.currentShader);
+    if (gs == NULL || !gs->ready) return;
+    if (handle < 0 || (uint32_t)handle >= gs->uniformCount) return;
+    const X360GmUniform *u = &gs->uniforms[handle];
+    if (u->rows != 1) return; // a matrix is set with shader_set_uniform_matrix
+    uint32_t n = u->columns;
+    if (n > 4) n = 4;
+    const float values[4] = { v1, v2, v3, v4 };
+    x360GmShadowWrite(gs, u->stage, u->floatOffset, values, n);
+}
+
+static void x360ShaderSetUniformI(Renderer *renderer, int32_t handle, MAYBE_UNUSED int32_t count,
+    int32_t v1, int32_t v2, int32_t v3, int32_t v4) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360GmShader *gs = x360GmShaderAt(r, r->base.currentShader);
+    if (gs == NULL || !gs->ready) return;
+    if (handle < 0 || (uint32_t)handle >= gs->uniformCount) return;
+    const X360GmUniform *u = &gs->uniforms[handle];
+    if (u->rows != 1) return;
+    uint32_t n = u->columns;
+    if (n > 4) n = 4;
+    // The tool lowers int uniforms to float, so store the value as a float.
+    const float values[4] = { (float)v1, (float)v2, (float)v3, (float)v4 };
+    x360GmShadowWrite(gs, u->stage, u->floatOffset, values, n);
+}
+
+// Writes a flat array of floats. The tool records each member's element stride, so an array the
+// game passes tightly packed lands in the same places OpenGL's glUniform*v would put it.
+static void x360ShaderSetUniformFArray(Renderer *renderer, int32_t handle, float *values, uint32_t count) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360GmShader *gs = x360GmShaderAt(r, r->base.currentShader);
+    if (gs == NULL || !gs->ready || values == NULL) return;
+    if (handle < 0 || (uint32_t)handle >= gs->uniformCount) return;
+    const X360GmUniform *u = &gs->uniforms[handle];
+    const uint32_t elemFloats = u->rows * u->columns;
+    if (elemFloats == 0) return;
+    const uint32_t stride = (u->elements > 1) ? u->strideFloats : elemFloats;
+    const uint32_t elems = (u->elements > 1) ? u->elements : count / elemFloats;
+    for (uint32_t i = 0; i < elems; i++) {
+        if ((i + 1) * elemFloats > count) break;
+        x360GmShadowWrite(gs, u->stage, u->floatOffset + i * stride, values + i * elemFloats, elemFloats);
+    }
+}
+
+static bool x360ShaderIsCompiled(Renderer *renderer, int32_t shader) {
+    X360GmShader *gs = x360GmShaderAt((X360Renderer *)renderer, shader);
+    return gs != NULL && gs->ready;
+}
+
+// The Xenos can run compiled GameMaker shaders (through the sidecar), so a game that checks
+// shaders_supported() should take its shader path.
+static bool x360ShadersSupported(void) { return true; }
 
 // ===[ Texture handles ]===
 
