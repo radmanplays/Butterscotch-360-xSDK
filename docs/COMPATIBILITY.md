@@ -6,9 +6,10 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-17 (Milestone 1 probe **and** the full engine with the native Xenos renderer
-both cross-compile to a valid `.xex`; the audio backend is now a real mixer. Nothing has been run
-on an emulator or console, so every "implemented" row below is **cross-compiled but unrun**.)
+Last updated: 2026-11-18 (the full engine with the native Xenos renderer cross-compiles to a valid
+`.xex`; the audio backend is a real mixer; GameMaker shaders compile offline into a
+`data.x360shaders` sidecar and fog is implemented in the default shaders. Nothing has been run on
+an emulator or console, so every "implemented" row below is **cross-compiled but unrun**.)
 
 ---
 
@@ -18,7 +19,7 @@ on an emulator or console, so every "implemented" row below is **cross-compiled 
 |---|---|
 | Build system (`PLATFORM=xbox360`) | probe `.xex` and the full engine `.xex` **cross-compiled** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) |
 | Platform startup / display | implemented; exercised by the cross-compiled probe; engine `.xex` not yet run |
-| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI, text/fonts (D-024), surfaces (D-025), textured primitives and `draw_vertex_buffer` (D-026); **never run** on emulator/console; GML shaders and fog log a one-time warning and fail (D-021) |
+| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI, text/fonts (D-024), surfaces (D-025), textured primitives and `draw_vertex_buffer` (D-026), fog, and GameMaker shaders through an offline-compiled sidecar (D-027); **never run** on emulator/console |
 | Audio backend | real mixer implemented (`src/audio/xbox360/`): Ogg Vorbis + WAV decode, resampling, gain/pitch/pan/fades, 6-channel 48 kHz output on an xSDK feeder thread (D-020); **cross-compiled, never run** |
 | Input | four-controller mapping implemented; not console-tested |
 | Game loading / VM | upstream code retained; not yet run on console |
@@ -75,8 +76,8 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 | Viewports, scissor, cameras | implemented (cross-compiled; unrun) | 4 |
 | GUI layer | implemented (cross-compiled; unrun) | 4 |
 | Depth state / 3D | depth test/write/cull implemented; depth surfaces not supported; a user surface shares the host depth | 4 |
-| GameMaker shaders | unsupported (`shadersSupported()` returns false, `shader_set` logs once; see D-007, D-021) | 4 |
-| Fog | state tracked only, not applied | 4 |
+| GameMaker shaders | supported for the subset the pinned xsc compiles: `tools/xbox360/gm_shaders.py` compiles a user's `data.win` SHDR into a `data.x360shaders` sidecar the renderer loads; a shader the tool skipped is dropped at draw time, never silently replaced (D-027) | 4 |
+| Fog | implemented in the default shaders (`x360.vert`/`x360.frag`); a GameMaker shader receives `gm_FogColour` as on GL (D-027) | 4 |
 | MRT / render-to-texture chains | not implemented | 4+ |
 
 ### Display and aspect ratio
@@ -143,13 +144,20 @@ below is verified on an emulator or console.
   a start-up smoke check only; see `TESTING.md`.
 - `xenia_scan` reports 694 skipped instructions in the engine image; these are a Xenia limitation
   (692 `rldic` + 2 `mcrf`), not a port defect (D-022).
-- Shader-model compatibility for arbitrary GameMaker shaders is unproven. Games relying
-  heavily on custom shaders must be treated as unsupported until tested.
+- Shader-model compatibility for arbitrary GameMaker shaders is unproven. The pinned `xsc`
+  compiler cannot load `int`/`bool` uniform constants, an unconditional `discard`, or
+  data-dependent array indexing; `gm_shaders.py` works around the first with float lowering and
+  skips shaders it cannot lower. A skipped shader is dropped at draw time (never silently drawn
+  with the default pair), so a game relying on one renders visibly wrong and diagnosably.
 - Video playback is disabled.
 - Keyboard/mouse-dependent games are unsupported.
-- GameMaker shaders (GLSL) are unsupported: the Xenos needs precompiled microcode and has no
-  runtime GLSL compiler, so `shader_set` logs a one-time warning (D-021). Fog is likewise
-  unimplemented. A game that needs either will render incorrectly, visibly and diagnosably.
+- GameMaker shaders (GLSL) cannot run on the Xenos as source: it needs precompiled microcode and
+  has no runtime GLSL compiler. The port compiles them offline (`tools/xbox360/gm_shaders.py`,
+  glslang + `xsc`) into `data.x360shaders` beside `data.win`; the sidecar is derived from the
+  user's own legally obtained game and is not committed. Without the sidecar, `shader_set` uses
+  the default pair only if the game sets no shader; a shader that is set but absent drops the
+  draw (D-027). Fog is implemented in the default shaders and passed to GameMaker shaders as
+  `gm_FogColour`.
 - Surfaces, text/fonts and `surface_get_pixels`/`set_pixels` are implemented (D-024, D-025) but
   unrun. A full-screen surface cannot get an eDRAM region (the eDRAM is 10 MB and the host
   framebuffer already uses most of it); such a surface logs once and refuses render, though its
@@ -190,6 +198,8 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-17 | Test package | `tools/xbox360/package.sh /tmp/opencode/engine-clean <out>` | **success**: `butterscotch.xex` (3,309,568 B, header `XEX2`) + `run.sh` + `README.txt` |
 | 2026-11-18 | Clean reproducible engine build (text, surfaces, primitives) | `rm -rf /tmp/opencode/engine-final2` then the exact configure/build in `PORTING_STATUS.md` §5.12 | **success**, no warnings, and byte-identical to the incremental build: `butterscotch.xex` sha256 `2cd55f3d…` (3,325,952 B), `butterscotch` ELF 5,217,124 B sha256 `aa834b29…` |
 | 2026-11-18 | Host syntax check of the platform layer + renderer | the corrected command in `BUILDING.md` §3.1 (`cc -fsyntax-only -std=c17 -Wall -Wextra -Werror -D_GNU_SOURCE -D__XSDK__ … -I<build-dir>`) | **success**, no warnings or errors (`platform.c`, `x360_input.c`, `log.c`, `main.c`, `x360_renderer.c`) |
+| 2026-11-18 | GML shader pipeline (sidecar) | `python3 tools/xbox360/gm_shaders.py --selftest --xsdk-root /tmp/opencode/ref/xsdk` | **success**: all four synthetic GM-style shaders compile (passthrough, grayscale, arrays, built-ins); `gm_shaders_dump.py` reads the sidecar back (uniform offsets match std430: `gm_Matrices[5]` at float 0, `u_colours[2]` at float 80, `u_values[4]` at float 88). A real title's shaders cannot be tested here: no local `data.win` has a non-empty `SHDR` chunk |
+| 2026-11-18 | Engine build after shader runtime + fog | `cmake --build /tmp/opencode/engine-final2` | **success**, no warnings; `butterscotch_shaders.h` regenerates with the fog push blocks (`X360_VERT_PUSH_REGISTERS = 9`, `X360_FRAG_PUSH_REGISTERS = 2`) and the static assertions match |
 
 ## 9. Regression targets
 

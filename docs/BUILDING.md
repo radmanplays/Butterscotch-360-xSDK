@@ -101,6 +101,24 @@ build (the renderer source is always compiled), so `glslang` and `build/host/lib
 be present even for a no-op-renderer engine build. `docs/PORTING_STATUS.md` records which
 renderer features are implemented and which are still stubs.
 
+### 2.1 GameMaker shaders (optional `data.x360shaders` sidecar)
+
+The Xenos has no GLSL front end, so a title's GameMaker shaders are compiled on the host into a
+sidecar that sits beside `data.win`. The engine loads `game:\data.x360shaders` at startup; if the
+file is absent, `shader_set` draws with the default pair only when the game sets no shader, and a
+shader the sidecar lacks drops the draw.
+
+```sh
+python3 tools/xbox360/gm_shaders.py /path/to/data.win --xsdk-root /path/to/xsdk
+# -> /path/to/data.x360shaders
+```
+
+It needs `glslang` on `PATH` and the xSDK host compiler (`build/host/libxsc.so`). The sidecar is
+derived from the user's own legally obtained game and is **never committed** (`.gitignore`). Run
+the tool against a real `data.win` to see which shaders compile; `tools/xbox360/gm_shaders_dump.py`
+prints a sidecar's contents. `--selftest` compiles synthetic GM-style shaders (writes to the temp
+directory) so the pipeline can be checked without a game.
+
 ## 3.1 Host syntax check of the platform layer
 
 This compiles the console layer against xSDK's headers with the host compiler. It catches

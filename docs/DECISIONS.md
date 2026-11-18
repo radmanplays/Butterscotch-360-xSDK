@@ -525,3 +525,58 @@ vertex layout and draws it with the requested primitive and texture.
 texture, and without the UV remap `d3d_*` primitives sampled the whole page. The brief asks for
 vertex-buffer drawing if a title needs it; GMS 1.4 titles (Undertale included) do not, but the
 entry point now behaves correctly rather than warning.
+
+---
+
+## D-027 — GameMaker shaders are compiled offline into a `data.x360shaders` sidecar
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** The Xenos takes precompiled microcode and has no GLSL front end, so a GameMaker
+shader's GLSL ES source cannot be handed to the GPU the way the GL backend does.
+`tools/xbox360/gm_shaders.py` reads the `SHDR` chunk of a user's `data.win`, translates each
+shader's GLSL ES to Vulkan GLSL 450 (attributes and varyings to explicit locations, non-sampler
+uniforms into one std430 push-constant block, samplers to bindings), compiles it with the host
+`glslang -V` and the pinned `libxsc`, and writes the microcode plus a map from GameMaker's
+uniform/sampler/attribute names to where they landed into `data.x360shaders` beside `data.win`.
+The renderer loads that sidecar, binds a shader when the game calls `shader_set`, and feeds the
+GameMaker built-ins (`gm_Matrices`, `gm_FogColour`, `gm_AlphaTestEnabled`, `gm_AlphaRefValue`)
+from its own state each draw, exactly as `GLRenderer` does. `shader_set_uniform_f`/`i`/`f_array`
+write the stage constant shadow.
+
+**Why:** The brief rules out "shaders impossible" without investigating the toolchain. The pinned
+`xsc` cannot load `int`/`bool` uniform constants, an unconditional `discard`, or data-dependent
+array indexing; the tool lowers `bool`/`int` uniforms to `float` and converts at each use, and
+refuses (skips) any shader it cannot lower. A skipped shader is **not** replaced by the default
+pair: the flush drops the draw, so a missing effect is visible rather than silently wrong. The
+sidecar is derived from the user's own legally obtained game and is never committed (it is in
+`.gitignore`). Only synthetic GM-style shaders can be exercised here; no local `data.win` has a
+non-empty `SHDR` chunk, so real-title shader coverage is unproven.
+
+---
+
+## D-028 — Fog is implemented in the default shaders; surfaces share the host's real depth base
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** Three renderer corrections found while reviewing D-024..D-026:
+
+1. **Fog.** `gpu_set_fog` was tracked but never drawn, so `gpu_set_fog(true)` was a silent no-op.
+   `x360.vert` now computes the same depth-based factor the GL backend's vertex shader does and
+   `x360.frag` mixes in `gm_FogColour`; `x360GpuSetFog` stores the range and flushes. Static
+   assertions pin the push-block register counts (`X360_VERT_PUSH_REGISTERS`, `X360_FRAG_PUSH_REGISTERS`)
+   so editing a shader without updating the C offsets fails the build.
+2. **Surface depth placement.** A surface's target passed depth tile `0`, which is over the host
+   framebuffer's colour tiles; a depth write while a surface was bound would have corrupted the
+   frame. It now starts at the host's own depth base (`hostTileEnd / 2`), which is what the
+   "shared depth" comment always claimed.
+3. **Shaders on the primitive paths.** `draw_primitive_*`, `draw_vertex_buffer` and
+   `draw_triangle` wrote the default pair's constants without programming the default pair, so
+   with a GameMaker shader set they shaded through the shader while overwriting its constant
+   block. They now go through one helper that programs the shader the draw must use (the current
+   GameMaker shader or the default pair) and sets its constants, and drops the draw when the
+   shader is unavailable, as the quad batch already did.
+
+**Why:** Each was a real defect: a silent no-op (forbidden), a frame-corrupting overlap, and a
+wrong-shader/wrong-constants draw. The internal full-target clear and surface blit deliberately
+force the default pair (they are engine draws, not game draws).

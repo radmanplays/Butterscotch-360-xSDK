@@ -132,17 +132,20 @@ still confirms the `.xex` and platform layer load.
 These paths are not implemented. A title that uses one logs a **single** warning and renders
 without that feature. Seeing the warning is expected; a crash is not.
 
-- GML shaders — `GML shaders (shader_set)`. The Xenos has no runtime GLSL compiler, so arbitrary
-  GameMaker shaders cannot be translated; `shaders_are_supported()` returns false.
-- Fog — tracked but not applied.
+- GML shaders the sidecar could not compile — `a draw with an unavailable GameMaker shader`. Run
+  `tools/xbox360/gm_shaders.py` against the title's `data.win` to produce `data.x360shaders`
+  first; with the sidecar present, shaders that compiled draw through it. A shader the tool
+  skipped drops its draw (never the default pair).
 - `sprite_create_from_surface` — returns -1.
 - A user surface that cannot get an eDRAM region (a full-screen surface, roughly) —
   `set_render_target to a surface with no eDRAM region (out of tiles)`. Its texture and readback
   still work.
 - Audio streaming — `createStream`/`destroyStream` are unsupported (whole-asset decode instead).
 
-Text/fonts, surfaces (create/use/free/resize/draw/copy/readback/write), textured primitives and
-`draw_vertex_buffer` are **implemented** (D-024–D-026) and must be exercised, not expected to warn.
+Text/fonts, surfaces (create/use/free/resize/draw/copy/readback/write), textured primitives,
+`draw_vertex_buffer` (D-024–D-026), GameMaker shaders through the sidecar (D-027) and fog (D-028)
+are **implemented** and must be exercised, not expected to warn. Verify the shader pipeline first
+with `python3 tools/xbox360/gm_shaders.py --selftest --xsdk-root <xsdk>`, which needs no game.
 
 If any warning appears and the game misbehaves in exactly that area, that is the documented
 limitation, not a new bug.

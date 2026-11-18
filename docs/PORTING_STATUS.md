@@ -165,8 +165,10 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
         reloads the shader pair (a resolve drops it); `beginView` mirrors `GLCommon_beginView`
         + `VMBuiltins_applyD3DDefaultView`; `beginGUI` mirrors `GLCommon_setGuiProjection`;
         `clearScreen` is a full-target clip-space quad plus `X360_setResolveClear`.
-      - **Still stubbed and logged**: the GameMaker shader system (the Xenos has no runtime GLSL
-        compiler) and fog. Everything else below is implemented.
+      - **Still stubbed and logged**: nothing in the renderer. The GameMaker shader system is
+        implemented through an offline sidecar (D-027) and fog is implemented in the default
+        shaders (D-028); a shader the sidecar could not compile is dropped at draw time, never
+        silently replaced. Everything below is implemented.
 - [x] Milestone 3 text/fonts (D-024): `drawText`/`drawTextColor`/`drawTextUI` mirror
       `GLRenderer` glyph by glyph (halign/valign, per-line width, kerning, scale, gradient
       colours) as per-glyph textured quads through the shared batch. A glyph is addressed as a
@@ -186,10 +188,23 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
       `VertexBuffer` (position, native `0xAARRGGBB` colour, texcoord) to the fixed layout and
       draws it with the requested primitive and texture.
 - [x] Milestone 3 shaders and build wiring: `src/xbox360/shaders/x360.{vert,frag}` (GLSL 450,
-      push-constant MVP and alpha test) and `xsdk_add_shaders(butterscotch …)` in the
-      `PLATFORM=xbox360` CMake branch, generated for every xbox360 build because the renderer
-      source is globbed in either way. `src/xbox360/platform.c`/`x360_platform.h` now track a
-      configurable resolve/clear colour (`X360_setResolveClear`) used by `platformSwapBuffers`.
+      push-constant MVP, world-view and fog range; fragment alpha test and fog colour) and
+      `xsdk_add_shaders(butterscotch …)` in the `PLATFORM=xbox360` CMake branch, generated for
+      every xbox360 build because the renderer source is globbed in either way.
+      `src/xbox360/platform.c`/`x360_platform.h` track a configurable resolve/clear colour
+      (`X360_setResolveClear`) used by `platformSwapBuffers`.
+- [x] Milestone 3 GameMaker shaders (D-027): `tools/xbox360/gm_shaders.py` extracts the `SHDR`
+      chunk from a user's `data.win`, translates each GLSL ES shader to Vulkan GLSL 450 with
+      std430 push-constant packing and bool/int lowering, compiles it with `glslang -V` + the
+      pinned `libxsc`, and writes `data.x360shaders` (magic `B360SHDR`, version 1). The renderer
+      loads that sidecar, binds a shader on `shader_set`, feeds the GameMaker built-ins each draw
+      and implements `shader_get_uniform`/`shader_set_uniform_f`/`_i`/`_f_array`. A shader the
+      tool skipped is dropped at draw time, never silently replaced by the default pair.
+      `gm_shaders_dump.py` reads a sidecar back; `--selftest` compiles four synthetic GM-style
+      shaders. The sidecar is derived from the user's own game and is not committed.
+- [x] Milestone 3 fog (D-028): the default vertex shader computes the depth-based fog factor and
+      the fragment shader mixes `gm_FogColour`; `gpu_set_fog` stores the range and flushes.
+      `x360GpuSetFog` was previously a silent no-op.
 - [x] Milestone 4 — **real audio backend** (`src/audio/xbox360/x360_audio_system.{h,c}`, D-020).
       No silent stub remains: the backend decodes whole assets to PCM on the main thread (Ogg
       Vorbis via `stb_vorbis`; PCM/float WAV including `WAVE_FORMAT_EXTENSIBLE`), mixes 32 voices
@@ -203,8 +218,8 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
 - [x] Renderer defect fixes (D-021): page state is stored as **indexes** and resolved on use,
       fixing a use-after-free after `x360EnsurePageCapacity` reallocates; `x360TextureSetStage`
       flushes the batch before switching page; shader and white-texture leaks are fixed with
-      per-resource ready flags; and every still-unimplemented entry point (GML shaders/uniforms,
-      `sprite_create_from_surface`, fog, a user surface that cannot get a region) logs a one-time
+      per-resource ready flags; and every still-unimplemented entry point
+      (`sprite_create_from_surface`, a user surface that cannot get a region) logs a one-time
       warning and fails visibly instead of silently no-op'ing.
 - [x] Input warning fixed: `src/xbox360/x360_input.c` writes the controller GUID with
       `snprintf(slot->guid, sizeof(slot->guid), …)`; `-Wstringop-truncation` is gone.
@@ -465,11 +480,11 @@ hardware.
    textured quad, filtering, blending, alpha test, depth, culling) are **pending an emulator
    or console** and must not be reported as passing until they have actually run.
 2. **Renderer compiles but is unverified.** It links into the engine `.xex` but has never
-   executed. Surfaces / render-target switching, `surface_get_pixels`/`set_pixels`, text/fonts
-   and `draw_vertex_buffer` are now **implemented** (D-024..D-026); the GameMaker shader system
-   and fog remain unimplemented and log a one-time warning and fail visibly rather than silently
-   faking a result (D-021). Depth/stencil *surfaces* (a surface used as a depth target) are not
-   supported. `ENABLE_XBOX360_RENDERER` stays opt-in.
+   executed. Surfaces / render-target switching, `surface_get_pixels`/`set_pixels`, text/fonts,
+   `draw_vertex_buffer` (D-024..D-026), GameMaker shaders through the offline sidecar (D-027) and
+   fog (D-028) are now **implemented**; a GameMaker shader the sidecar could not compile is
+   dropped at draw time rather than silently faked (D-021). Depth/stencil *surfaces* (a surface
+   used as a depth target) are not supported. `ENABLE_XBOX360_RENDERER` stays opt-in.
 3. **Audio is implemented but unverified.** `src/audio/xbox360/` is a real mixer (D-020), not a
    stub, but it has never run, so no playback, pitch, loop or mixing behaviour is verified.
    Streaming (`audio_create_stream`) is the one unsupported path and logs.

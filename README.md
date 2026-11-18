@@ -182,11 +182,12 @@ levels and the ordered smoke test, and `docs/COMPATIBILITY.md` for what is imple
 | Area | State |
 |---|---|
 | Platform startup / display (720p) | implemented; not run |
-| Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI); not run |
+| Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI, fog); not run |
 | Text/fonts | implemented through the game font pipeline (D-024); not run |
 | Surfaces / render targets | implemented as eDRAM regions above the host framebuffer (D-025); not run |
-| GML shaders | unsupported (the Xenos has no runtime GLSL compiler); logs a one-time warning (D-021) |
+| GML shaders | compiled offline into a `data.x360shaders` sidecar by `tools/xbox360/gm_shaders.py` (D-027); a shader the tool skipped drops its draw rather than silently falling back |
 | `draw_vertex_buffer`, textured primitives | implemented (D-026); not run |
+| Fog | implemented in the default shaders (D-028); not run |
 | Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); not run |
 | Input | four controllers mapped; not run |
 | Video playback, keyboard/mouse, audio streaming | unsupported |
@@ -253,7 +254,8 @@ mouse are not implemented.
 - Xenia cannot get past display init (`0xC00000BB`), so it only proves the title loads.
 - `xenia_scan` reports 694 skipped instructions; this is a Xenia limitation, not a port defect
   (see `docs/DECISIONS.md` D-022).
-- Surfaces, text/fonts and GameMaker shaders are unimplemented and log a one-time warning.
+- Surfaces, text/fonts, GameMaker shaders and fog are implemented but have never run on hardware;
+  a GameMaker shader the offline tool could not compile drops its draw rather than falling back.
 - Audio is whole-asset (not streaming): a large track is decoded to PCM at first play.
 
 ### License and attribution
