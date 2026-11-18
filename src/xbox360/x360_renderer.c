@@ -274,6 +274,13 @@ typedef struct {
     // The surface currently bound as the render target, or -1 for the host framebuffer. It is a
     // surface *id*, so the array may reallocate while one is bound.
     int32_t boundSurface;
+    // The real application surface the room draws into, or APPLICATION_SURFACE_ID (-1) when the
+    // host framebuffer serves as it (the fallback when eDRAM cannot hold a surface, and before the
+    // first ensureApplicationSurface). The frame end blits it to the screen.
+    int32_t appSurfaceId;
+    // Set when a real application surface could not get an eDRAM region, so the fallback is not
+    // retried (and a texture is not created and freed) every frame.
+    bool appSurfaceFailed;
     // The first eDRAM tile the host framebuffer does not use; surface regions are allocated from
     // here up. Derived from the frame size in beginFrame.
     uint32_t hostTileEnd;
@@ -329,6 +336,13 @@ static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, 
 static X360Surface *x360SurfaceAt(X360Renderer *r, int32_t surfaceID);
 static void x360ReleaseSurfaceStorage(X360Renderer *r, X360Surface *s);
 static void x360BindHostTarget(X360Renderer *r);
+static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surface *s);
+static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t height);
+static void x360SurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height);
+static void x360SurfaceFree(Renderer *renderer, int32_t surfaceID);
+static void x360BlitApplicationSurface(X360Renderer *r);
+static void x360ComputeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH,
+    int32_t *outSX, int32_t *outSY, int32_t *outEX, int32_t *outEY);
 static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH);
 static bool x360ResolveTextureHandle(X360Renderer *r, uint32_t handle, TexturePageItem **outTpag, int32_t *outPageIndex);
 static X360GmShader *x360GmShaderAt(X360Renderer *r, int32_t index);
@@ -345,6 +359,30 @@ static float x360Clamp01(float v) {
     if (v < 0.0f) return 0.0f;
     if (v > 1.0f) return 1.0f;
     return v;
+}
+
+// The rectangle that fits a gameW x gameH image inside windowW x windowH, centred, leaving black
+// bars. Mirrors GLCommon_computeLetterbox (in 64-bit arithmetic so a large target cannot overflow).
+static void x360ComputeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH,
+    int32_t *outSX, int32_t *outSY, int32_t *outEX, int32_t *outEY)
+{
+    if (gameW <= 0 || gameH <= 0 || windowW <= 0 || windowH <= 0) {
+        *outSX = 0; *outSY = 0; *outEX = windowW > 0 ? windowW : 0; *outEY = windowH > 0 ? windowH : 0;
+        return;
+    }
+    int32_t effW, effH;
+    if ((int64_t)gameW * windowH / gameH < windowW) {
+        effW = (int32_t)((int64_t)gameW * windowH / gameH);
+        effH = windowH;
+    } else {
+        effW = windowW;
+        effH = (int32_t)((int64_t)gameH * windowW / gameW);
+    }
+    if (effW < 1) effW = 1;
+    if (effH < 1) effH = 1;
+    const int32_t sx = (windowW - effW) / 2;
+    const int32_t sy = (windowH - effH) / 2;
+    *outSX = sx; *outSY = sy; *outEX = sx + effW; *outEY = sy + effH;
 }
 
 static uint32_t x360PackArgb(uint32_t bgr, float alpha) {
@@ -1156,6 +1194,8 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
     r->originalSpriteCount = dataWin ? dataWin->sprt.count : 0;
 
     r->boundSurface = -1;
+    // Until ensureApplicationSurface runs, the host framebuffer is the application surface.
+    r->appSurfaceId = APPLICATION_SURFACE_ID;
     // The host framebuffer is 1280x720 (see x360_platform.h) and its depth sits before its colour,
     // so it takes twice the colour tiles. Until beginFrame knows the real size, keep surface
     // regions above those tiles.
@@ -1295,6 +1335,13 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     r->frameW = width;
     r->frameH = height;
     r->frameActive = true;
+
+    // When the application surface is a real surface the room draws into it and the frame end
+    // blits it to the screen; otherwise the host framebuffer just set is the target, as before.
+    if (r->appSurfaceId >= 0) {
+        X360Surface *app = x360SurfaceAt(r, r->appSurfaceId);
+        if (app != NULL && app->hasRegion) x360BindSurfaceTarget(r, r->appSurfaceId, app);
+    }
 }
 
 static void x360EndFrameInit(MAYBE_UNUSED Renderer *renderer) {}
@@ -1304,6 +1351,8 @@ static void x360EndFrameEnd(Renderer *renderer) {
     // the wrong region; put the host framebuffer back. (Well-behaved GML resets its target.)
     X360Renderer *r = (X360Renderer *)renderer;
     if (r->boundSurface >= 0) x360BindHostTarget(r);
+    // The room drew into the application surface; put it on the screen now, before the GUI.
+    x360BlitApplicationSurface(r);
     // Resolve/present happens in platformSwapBuffers() after GUI drawing.
 }
 
@@ -1344,13 +1393,28 @@ static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, 
 }
 
 static void x360BeginGUI(Renderer *renderer, int32_t guiW, int32_t guiH,
-    int32_t portX, int32_t portY, int32_t portW, int32_t portH, MAYBE_UNUSED int32_t targetSurfaceId)
+    int32_t portX, int32_t portY, int32_t portW, int32_t portH, int32_t targetSurfaceId)
 {
     X360Renderer *r = (X360Renderer *)renderer;
 
-    // Every GUI pass on this port targets the host framebuffer (the application surface is the
-    // screen), so a surface left bound by a room pass must not receive the GUI.
-    if (r->boundSurface >= 0) x360BindHostTarget(r);
+    // Bind the pass's target. draw_pre targets the application surface; the GUI, draw_post and the
+    // debug overlay target the host framebuffer. A surface left bound by a room pass must not
+    // receive the GUI, and a stale target is not sampled.
+    if (targetSurfaceId >= 0) {
+        X360Surface *target = x360SurfaceAt(r, targetSurfaceId);
+        if (target != NULL) x360BindSurfaceTarget(r, targetSurfaceId, target);
+        else if (r->boundSurface >= 0) x360BindHostTarget(r);
+    } else if (r->boundSurface >= 0) {
+        x360BindHostTarget(r);
+    }
+
+    // A GUI pass onto the host framebuffer is letterboxed into the port, as GLCommon_beginGUI does,
+    // so a GUI smaller than the screen is centred and scaled rather than stretched.
+    if (targetSurfaceId == RENDER_TARGET_HOST_FRAMEBUFFER) {
+        int32_t sx, sy, ex, ey;
+        x360ComputeLetterbox(guiW, guiH, portW, portH, &sx, &sy, &ex, &ey);
+        portX = sx; portY = sy; portW = ex - sx; portH = ey - sy;
+    }
 
     if (!r->guiActive) {
         r->savedDepthTest = r->depthTest;
@@ -2019,6 +2083,67 @@ static void x360BlitTextureToTarget(X360Renderer *r, X360Surface *s) {
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
 }
 
+// Puts the application surface on the screen: the room drew into it at the game's own resolution,
+// so it is scaled to fit the framebuffer, centred, with black bars (GLRenderer's letterbox blit).
+// The host framebuffer must be the current target. A no-op when there is no real application
+// surface, or when the title draws it itself (application_surface_draw_enable(false)).
+static void x360BlitApplicationSurface(X360Renderer *r) {
+    const int32_t appId = r->appSurfaceId;
+    if (appId < 0) return;
+    X360Surface *s = x360SurfaceAt(r, appId);
+    if (s == NULL || !s->hasRegion || !s->textureReady) return;
+    if (!r->frameActive || !r->shadersReady) return;
+
+    Runner *runner = r->base.runner;
+    if (runner != NULL && runner->usingAppSurface && !runner->appSurfaceAutoDraw) return;
+
+    const int32_t fbW = r->frameW;
+    const int32_t fbH = r->frameH;
+    if (fbW <= 0 || fbH <= 0 || s->width <= 0 || s->height <= 0) return;
+
+    int32_t sx, sy, ex, ey;
+    x360ComputeLetterbox(s->width, s->height, fbW, fbH, &sx, &sy, &ex, &ey);
+    if (ex <= sx || ey <= sy) return;
+
+    // The blit addresses clip space directly, so the viewport must be the whole framebuffer (a GUI
+    // pass may have left it letterboxed). The Xenos clip space is Y-down, so pixel y maps straight
+    // through and clip y = -1 is the top row.
+    xsdk_gpu_set_viewport(0.0f, 0.0f, (float)fbW, (float)fbH, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor(0, 0, (uint32_t)fbW, (uint32_t)fbH);
+
+    const float xL = ((float)sx / (float)fbW) * 2.0f - 1.0f;
+    const float xR = ((float)ex / (float)fbW) * 2.0f - 1.0f;
+    const float yT = ((float)sy / (float)fbH) * 2.0f - 1.0f;
+    const float yB = ((float)ey / (float)fbH) * 2.0f - 1.0f;
+    const float uw = (float)s->width / (float)s->targetWidth;
+    const float uh = (float)s->height / (float)s->targetHeight;
+
+    X360Vertex verts[6];
+    x360SetVert(&verts[0], xL, yT, 0.0f, 0xFFFFFF, 1.0f, 0.0f, 0.0f);
+    x360SetVert(&verts[1], xR, yT, 0.0f, 0xFFFFFF, 1.0f, uw, 0.0f);
+    x360SetVert(&verts[2], xR, yB, 0.0f, 0xFFFFFF, 1.0f, uw, uh);
+    x360SetVert(&verts[3], xL, yB, 0.0f, 0xFFFFFF, 1.0f, 0.0f, uh);
+    verts[4] = verts[0];
+    verts[5] = verts[2];
+
+    const uint32_t address = x360ArenaAlloc(r, sizeof(verts));
+    x360UploadVertices(r, address, verts, 6);
+
+    Matrix4f identity;
+    Matrix4f_identity(&identity);
+    // The blit uses the default pair's constants directly, so make sure it is the pair bound.
+    if (r->boundShader != -1) x360ProgramShader(r, -1);
+    x360SetVertexConstants(r, &identity, &identity);
+    x360SetPixelConstants(r, false, 0.0f, false);
+    x360ApplySampler(r, s->pot);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &s->texture, &r->samplerState);
+    x360ApplyBlend(r, true);
+    x360ApplyRaster(r);
+    x360ApplyDepth(r, true);
+    xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
+}
+
 // The padded dimensions behind a page index that addresses a surface, the UI font or a data.win
 // page, for the texture_get_* entry points.
 static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH) {
@@ -2283,10 +2408,46 @@ static bool x360SetRenderTarget(Renderer *renderer, int32_t surfaceID, MAYBE_UNU
     return x360BindSurfaceTarget(r, surfaceID, s);
 }
 
-static int32_t x360EnsureApplicationSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) {
-    // The application surface is the screen itself: the room draws straight into eDRAM and is
-    // never blitted, so there is no separate surface to hand back.
-    return APPLICATION_SURFACE_ID;
+// Makes the application surface exist at the requested size and returns its id. The room draws
+// into it and the frame end blits it to the screen, exactly as GLRenderer's application surface
+// does, so draw_surface(application_surface) and surface_getpixel(application_surface) sample what
+// the room drew. When eDRAM cannot hold it, the host framebuffer serves as the application surface
+// instead (as the port did before there was a real one); that is logged, not silent.
+static int32_t x360EnsureApplicationSurface(Renderer *renderer, int32_t width, int32_t height) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (width <= 0 || height <= 0) return APPLICATION_SURFACE_ID;
+    if (r->appSurfaceFailed) return APPLICATION_SURFACE_ID;
+
+    X360Surface *s = (r->appSurfaceId >= 0) ? x360SurfaceAt(r, r->appSurfaceId) : NULL;
+
+    // Resize in place, keeping the id stable, as GLRenderer's application surface does.
+    if (s != NULL && (s->width != width || s->height != height))
+        x360SurfaceResize(renderer, r->appSurfaceId, width, height);
+
+    // Create it the first time, or replace one that has lost its eDRAM region (a resize too large
+    // for the remaining tiles, or a failed texture). Without a region it cannot be drawn into or
+    // sampled, so it is not handed back as a real surface.
+    if (s == NULL || !s->hasRegion || !s->textureReady) {
+        if (s != NULL) x360SurfaceFree(renderer, r->appSurfaceId);
+        r->appSurfaceId = APPLICATION_SURFACE_ID;
+        const int32_t id = x360CreateSurface(renderer, width, height);
+        s = (id >= 0) ? x360SurfaceAt(r, id) : NULL;
+        if (s != NULL && s->hasRegion && s->textureReady) {
+            r->appSurfaceId = id;
+            logInfo("X360: application surface is surface %d (%dx%d)\n", id, width, height);
+            return id;
+        }
+        // No eDRAM for a real surface: fall back to the screen and do not retry (eDRAM does not
+        // grow). The room still draws and presents; only sampling the application surface fails.
+        if (s != NULL) x360SurfaceFree(renderer, id);
+        r->appSurfaceId = APPLICATION_SURFACE_ID;
+        r->appSurfaceFailed = true;
+        static bool warned = false;
+        x360WarnOnce(&warned, "a real application surface (no eDRAM region left); the room "
+            "draws straight to the screen, so draw_surface(application_surface) cannot sample it");
+    }
+
+    return r->appSurfaceId;
 }
 
 static float x360GetSurfaceWidth(Renderer *renderer, int32_t surfaceID) {
@@ -2325,7 +2486,8 @@ static void x360DrawSurfaceColor(Renderer *renderer, int32_t surfaceID,
     if (s == NULL || !s->textureReady) {
         if (surfaceID == APPLICATION_SURFACE_ID) {
             static bool warned = false;
-            x360WarnOnce(&warned, "draw_surface(application_surface) (the screen is not a texture)");
+            x360WarnOnce(&warned, "draw_surface(application_surface) (the screen is not a texture; "
+                "the application surface could not be given an eDRAM region)");
         }
         return;
     }
