@@ -104,12 +104,14 @@ renderer features are implemented and which are still stubs.
 ## 3.1 Host syntax check of the platform layer
 
 This compiles the console layer against xSDK's headers with the host compiler. It catches
-API misuse and type errors but does not prove PowerPC code generation.
+API misuse and type errors but does not prove PowerPC code generation. `<build-dir>` is the
+xbox360 build directory: it holds `butterscotch_shaders.h`, which `xsdk_add_shaders()` generates
+for `x360_renderer.c`.
 
 ```sh
-clang -fsyntax-only -std=c17 -Wall -Wextra -Werror -D__XSDK__ \
+cc -fsyntax-only -std=c17 -Wall -Wextra -Werror -D_GNU_SOURCE -D__XSDK__ \
   -DENABLE_WAD14 -DENABLE_WAD16 -DENABLE_WAD17 -DENABLE_PHYSICS -DENABLE_FMOD \
-  -I"$HOME/ref/xsdk/include" -Isrc -Isrc/xbox360 \
+  -I"$HOME/ref/xsdk/include" -I<build-dir> -Isrc -Isrc/xbox360 -Isrc/image \
   -Ivendor/stb/ds -Ivendor/stb/vorbis -Ivendor/stb/image -Ivendor/box2d/include \
   -Ivendor/md5 -Ivendor/sha1 -Ivendor/base64 -Ivendor/miniaudio \
   src/xbox360/platform.c src/xbox360/x360_input.c src/xbox360/log.c src/xbox360/main.c \
