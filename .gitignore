@@ -18,3 +18,6 @@ build-xbox360/
 dist/
 *.xex
 *.elf
+
+# Xbox 360 shader sidecar: derived from a user's own data.win and never committed
+data.x360shaders

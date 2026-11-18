@@ -6,9 +6,18 @@ layout(location = 2) in vec2 a_uv;
 
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec2 v_uv;
+// The fog blend factor, computed here as the GL backend's vertex shader computes it.
+layout(location = 2) out float v_fog;
 
-// The world-view-projection the renderer sets before each draw, column-major.
-layout(push_constant) uniform Push { mat4 u_wvp; } pc;
+// u_wvp is set before each draw; u_world_view and u_fog_range follow it in the same block.
+// x360_renderer.c relies on this declaration order (see x360SetVertexConstants), so the
+// members must not be reordered without updating the offsets there.
+layout(push_constant) uniform Push {
+	mat4 u_wvp;
+	mat4 u_world_view;
+	// x is 1/(fogEnd - fogStart) (0 when the range is empty), y is fogEnd.
+	vec2 u_fog_range;
+} pc;
 
 void main()
 {
@@ -17,4 +26,8 @@ void main()
 	gl_Position = pc.u_wvp * vec4(a_position, 1.0);
 	v_color = a_color;
 	v_uv = a_uv;
+	// The same depth-based factor the GL backend computes; the enable flag is applied in
+	// the fragment stage, so the fog colour is only mixed in while fog is on.
+	float depth = (pc.u_world_view * vec4(a_position, 1.0)).z;
+	v_fog = 1.0 - (pc.u_fog_range.y - depth) * pc.u_fog_range.x;
 }

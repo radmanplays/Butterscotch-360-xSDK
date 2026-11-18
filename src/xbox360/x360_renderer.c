@@ -277,6 +277,8 @@ typedef struct {
     bool colorWriteR, colorWriteG, colorWriteB, colorWriteA;
     bool fogEnable;
     uint32_t fogColor;
+    float fogStart;
+    float fogEnd;
     bool depthTest, depthWrite, cull;
 
     int32_t frameW;
@@ -448,13 +450,54 @@ static void x360ApplySampler(X360Renderer *r, bool pot) {
     }
 }
 
-static void x360ApplyAlphaTest(X360Renderer *r) {
-    float values[4];
-    values[0] = r->alphaTestEnable ? (float)r->alphaTestRef / 255.0f : 0.0f;
-    values[1] = r->alphaTestEnable ? 1.0f : 0.0f;
+// The default shaders' constant blocks. x360.vert's block is mat4 u_wvp, mat4 u_world_view,
+// vec2 u_fog_range and x360.frag's is vec4 u_alpha_test, vec4 u_fog_color, in declaration
+// order; the static assertions pin the generated register counts so editing a shader without
+// updating the offsets here fails the build rather than misplacing a constant.
+#define X360_VERT_BLOCK_REGISTERS 9
+#define X360_VERT_WORLD_VIEW_REG 4
+#define X360_VERT_FOG_RANGE_REG 8
+_Static_assert(X360_VERT_PUSH == 0, "x360.vert's push block must start at register 0");
+_Static_assert(X360_VERT_PUSH_REGISTERS == X360_VERT_BLOCK_REGISTERS,
+    "x360.vert's push block changed; update x360SetVertexConstants");
+
+#define X360_FRAG_BLOCK_REGISTERS 2
+#define X360_FRAG_FOG_COLOR_REG 1
+_Static_assert(X360_FRAG_PUSH == 0, "x360.frag's push block must start at register 0");
+_Static_assert(X360_FRAG_PUSH_REGISTERS == X360_FRAG_BLOCK_REGISTERS,
+    "x360.frag's push block changed; update x360SetPixelConstants");
+
+// Sets the default vertex shader's constants: the transform for this draw, the world-view the
+// fog factor is derived from, and the fog range.
+static void x360SetVertexConstants(X360Renderer *r, const Matrix4f *wvp, const Matrix4f *worldView) {
+    float values[X360_VERT_BLOCK_REGISTERS * 4];
+    memcpy(&values[0], wvp->m, sizeof(float) * 16);
+    memcpy(&values[X360_VERT_WORLD_VIEW_REG * 4], worldView->m, sizeof(float) * 16);
+    const float range = r->fogEnd - r->fogStart;
+    values[X360_VERT_FOG_RANGE_REG * 4 + 0] = (range == 0.0f) ? 0.0f : 1.0f / range;
+    values[X360_VERT_FOG_RANGE_REG * 4 + 1] = r->fogEnd;
+    xsdk_gpu_set_vertex_constants(X360_VERT_PUSH, values, X360_VERT_BLOCK_REGISTERS);
+}
+
+// Sets the default fragment shader's constants: the alpha test cutoff and the fog colour (with
+// its alpha carrying the enable flag, so no fog colour is mixed in while fog is off). fogEnable
+// is passed separately so a full-target clear or a surface blit can force fog off.
+static void x360SetPixelConstants(X360Renderer *r, bool alphaTest, float alphaRef, bool fogEnable) {
+    float values[X360_FRAG_BLOCK_REGISTERS * 4];
+    values[0] = alphaRef;
+    values[1] = alphaTest ? 1.0f : 0.0f;
     values[2] = 0.0f;
     values[3] = 0.0f;
-    xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, values, X360_FRAG_PUSH_REGISTERS);
+    values[X360_FRAG_FOG_COLOR_REG * 4 + 0] = (float)BGR_R(r->fogColor) / 255.0f;
+    values[X360_FRAG_FOG_COLOR_REG * 4 + 1] = (float)BGR_G(r->fogColor) / 255.0f;
+    values[X360_FRAG_FOG_COLOR_REG * 4 + 2] = (float)BGR_B(r->fogColor) / 255.0f;
+    values[X360_FRAG_FOG_COLOR_REG * 4 + 3] = fogEnable ? 1.0f : 0.0f;
+    xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, values, X360_FRAG_BLOCK_REGISTERS);
+}
+
+static void x360ApplyAlphaTest(X360Renderer *r) {
+    x360SetPixelConstants(r, r->alphaTestEnable,
+        r->alphaTestEnable ? (float)r->alphaTestRef / 255.0f : 0.0f, r->fogEnable);
 }
 
 // Programs the shader pair for a draw. index is -1 for the engine's default pair or a GameMaker
@@ -481,10 +524,10 @@ static void x360ProgramShader(X360Renderer *r, int32_t index) {
     r->boundShader = -1;
 }
 
-// The MVP is the only per-draw constant; the shaders themselves load once per frame.
+// The transform, world-view and fog range are the default shader's per-draw constants.
 static void x360SetMvp(X360Renderer *r) {
-    xsdk_gpu_set_vertex_constants(X360_VERT_PUSH,
-        r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION].m, X360_VERT_PUSH_REGISTERS);
+    x360SetVertexConstants(r, &r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION],
+        &r->base.gmlMatrices[MATRIX_WORLD_VIEW]);
 }
 
 // ===[ Vertex arena ]===
@@ -553,6 +596,33 @@ static const XsdkTexture *x360BatchTexture(X360Renderer *r, int32_t index, bool 
 
 // ===[ Batch ]===
 
+// Programs the shader a draw must use and sets its per-draw constants: the GameMaker shader the
+// game set, or the default pair. Writes the texture slot the draw samples to *outSlot. Returns
+// false when the game set a shader the sidecar could not provide; the caller then drops the draw,
+// so a missing effect is visible rather than shaded with the wrong shader or constants.
+static bool x360PrepareDrawShader(X360Renderer *r, uint32_t *outSlot) {
+    X360GmShader *gs = NULL;
+    if (r->base.currentShader >= 0) {
+        gs = x360GmShaderAt(r, r->base.currentShader);
+        if (gs == NULL || !gs->ready) {
+            x360WarnOnce(&r->gmRejectWarned, "a draw with an unavailable GameMaker shader");
+            return false;
+        }
+    }
+    if (gs != NULL) {
+        if (r->boundShader != r->base.currentShader) x360ProgramShader(r, r->base.currentShader);
+        x360GmSetBuiltins(r, gs);
+        x360GmUploadConstants(gs);
+        *outSlot = (uint32_t)gs->baseTextureSlot;
+    } else {
+        if (r->boundShader != -1) x360ProgramShader(r, -1);
+        x360SetMvp(r);
+        x360ApplyAlphaTest(r);
+        *outSlot = X360_FRAG_SAMPLER_0_0;
+    }
+    return true;
+}
+
 static void x360FlushBatch(X360Renderer *r) {
     if (r->batchVertexCount == 0) return;
     if (!r->frameActive || !r->shadersReady) {
@@ -563,14 +633,10 @@ static void x360FlushBatch(X360Renderer *r) {
     // A GameMaker shader the game set but the sidecar could not provide (the tool skipped it, or
     // the index is out of range) must not fall back to the default shader: drop the batch instead,
     // so the missing effect is visible rather than silently wrong.
-    X360GmShader *gs = NULL;
-    if (r->base.currentShader >= 0) {
-        gs = x360GmShaderAt(r, r->base.currentShader);
-        if (gs == NULL || !gs->ready) {
-            x360WarnOnce(&r->gmRejectWarned, "a draw with an unavailable GameMaker shader");
-            r->batchVertexCount = 0;
-            return;
-        }
+    uint32_t slot = X360_FRAG_SAMPLER_0_0;
+    if (!x360PrepareDrawShader(r, &slot)) {
+        r->batchVertexCount = 0;
+        return;
     }
 
     const uint32_t address = x360ArenaAlloc(r, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
@@ -579,22 +645,11 @@ static void x360FlushBatch(X360Renderer *r) {
     bool pot = true;
     const XsdkTexture *texture = x360BatchTexture(r, r->batchPageIndex, &pot);
 
-    if (gs != NULL) {
-        if (r->boundShader != r->base.currentShader)
-            x360ProgramShader(r, r->base.currentShader);
-        x360GmSetBuiltins(r, gs);
-        x360GmUploadConstants(gs);
-    } else {
-        if (r->boundShader != -1) x360ProgramShader(r, -1);
-        x360SetMvp(r);
-        x360ApplyAlphaTest(r);
-    }
     x360ApplySampler(r, pot);
     x360ApplyBlend(r, false);
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
-    xsdk_gpu_set_texture(gs != NULL ? (uint32_t)gs->baseTextureSlot : X360_FRAG_SAMPLER_0_0,
-        texture, &r->samplerState);
+    xsdk_gpu_set_texture(slot, texture, &r->samplerState);
 
     xsdk_gpu_set_vertices(0, address, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, r->batchVertexCount);
@@ -921,13 +976,13 @@ static void x360DrawTriangle(Renderer *renderer, float x1, float y1, float x2, f
     const uint32_t address = x360ArenaAlloc(r, sizeof(verts));
     x360UploadVertices(r, address, verts, 3);
 
-    x360SetMvp(r);
-    x360ApplyAlphaTest(r);
+    uint32_t slot = X360_FRAG_SAMPLER_0_0;
+    if (!x360PrepareDrawShader(r, &slot)) return;
     x360ApplySampler(r, true);
     x360ApplyBlend(r, false);
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
-    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &r->whiteTexture, &r->samplerState);
+    xsdk_gpu_set_texture(slot, &r->whiteTexture, &r->samplerState);
     xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 3);
 }
@@ -1643,9 +1698,8 @@ static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha)
     Matrix4f identity;
     Matrix4f_identity(&identity);
 
-    xsdk_gpu_set_vertex_constants(X360_VERT_PUSH, identity.m, X360_VERT_PUSH_REGISTERS);
-    const float noAlphaTest[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, noAlphaTest, X360_FRAG_PUSH_REGISTERS);
+    x360SetVertexConstants(r, &identity, &identity);
+    x360SetPixelConstants(r, false, 0.0f, false);
     x360ApplySampler(r, true);
     xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &r->whiteTexture, &r->samplerState);
     x360ApplyBlend(r, true);
@@ -1818,7 +1872,10 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
     if (!r->frameActive || !r->shadersReady) return true;
 
     // Colour from the surface's region, depth from the host framebuffer's (shared; see above).
-    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, 0);
+    // The depth tile is the host's own depth base (the second half of its tiles), not 0: 0 would
+    // place the surface's depth over the host's colour tiles, so any depth write while the
+    // surface is bound would corrupt the frame being drawn.
+    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, r->hostTileEnd / 2);
     r->boundShader = -2;
 
     if (!s->regionCleared) {
@@ -1862,7 +1919,7 @@ static void x360EnsureSurfaceTextureCurrent(X360Renderer *r, int32_t surfaceID, 
     xsdk_gpu_set_resolve_clears(false, false);
     xsdk_gpu_resolve_target(0, &s->texture, zero);
     xsdk_gpu_set_resolve_clears(true, true);
-    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, 0);
+    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, r->hostTileEnd / 2);
     r->boundShader = -2;
     x360ReapplyPort(r);
 }
@@ -1894,9 +1951,8 @@ static void x360BlitTextureToTarget(X360Renderer *r, X360Surface *s) {
     Matrix4f_identity(&identity);
     // The blit uses the default pair's constants directly, so make sure it is the pair bound.
     if (r->boundShader != -1) x360ProgramShader(r, -1);
-    xsdk_gpu_set_vertex_constants(X360_VERT_PUSH, identity.m, X360_VERT_PUSH_REGISTERS);
-    const float noAlphaTest[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, noAlphaTest, X360_FRAG_PUSH_REGISTERS);
+    x360SetVertexConstants(r, &identity, &identity);
+    x360SetPixelConstants(r, false, 0.0f, false);
     x360ApplySampler(r, s->pot);
     xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &s->texture, &r->samplerState);
     x360ApplyBlend(r, true);
@@ -2310,12 +2366,16 @@ static void x360GpuGetColorWriteEnable(Renderer *renderer, bool *red, bool *gree
 }
 
 static void x360GpuSetFog(Renderer *renderer, bool enable, uint32_t color, float start, float end) {
-    // Fog needs a shader stage the Xenos renderer does not have yet; tracked so the state can
-    // be applied once it does.
-    (void)start; (void)end;
+    // The default shader mixes the fog colour by a depth-based factor (x360.vert/x360.frag),
+    // applied at the next flush; a GameMaker shader receives gm_FogColour as it does on GL.
     X360Renderer *r = (X360Renderer *)renderer;
+    if (r->fogEnable == enable && r->fogColor == color &&
+        r->fogStart == start && r->fogEnd == end) return;
+    x360FlushBatch(r);
     r->fogEnable = enable;
     r->fogColor = color;
+    r->fogStart = start;
+    r->fogEnd = end;
 }
 
 // ===[ Primitives ]===
@@ -2402,13 +2462,13 @@ static void x360PrimitiveEnd(Renderer *renderer) {
     const uint32_t address = x360ArenaAlloc(r, r->primCount * (uint32_t)sizeof(X360Vertex));
     x360UploadVertices(r, address, r->primVerts, r->primCount);
 
-    x360SetMvp(r);
-    x360ApplyAlphaTest(r);
+    uint32_t slot = X360_FRAG_SAMPLER_0_0;
+    if (!x360PrepareDrawShader(r, &slot)) { r->primCount = 0; return; }
     x360ApplySampler(r, pot);
     x360ApplyBlend(r, false);
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
-    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, texture, &r->samplerState);
+    xsdk_gpu_set_texture(slot, texture, &r->samplerState);
     xsdk_gpu_set_vertices(0, address, r->primCount * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(x360PrimitiveType(r->primType), r->primCount);
     r->primCount = 0;
@@ -2482,13 +2542,13 @@ static void x360DrawVertexBuffer(Renderer *renderer, VertexBuffer *buffer, int32
     x360UploadVertices(r, address, verts, (uint32_t)count);
     free(verts);
 
-    x360SetMvp(r);
-    x360ApplyAlphaTest(r);
+    uint32_t slot = X360_FRAG_SAMPLER_0_0;
+    if (!x360PrepareDrawShader(r, &slot)) return;
     x360ApplySampler(r, pot);
     x360ApplyBlend(r, false);
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
-    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, tex, &r->samplerState);
+    xsdk_gpu_set_texture(slot, tex, &r->samplerState);
     xsdk_gpu_set_vertices(0, address, (uint32_t)count * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(x360PrimitiveType(primitive), (uint32_t)count);
 }

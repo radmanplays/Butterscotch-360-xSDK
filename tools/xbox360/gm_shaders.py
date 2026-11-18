@@ -686,7 +686,9 @@ def main(argv=None) -> int:
         return 2
 
     if args.selftest:
-        out = args.out or "data.x360shaders"
+        # Write the throwaway sidecar to the temp directory so running the selftest never drops a
+        # data.x360shaders into the working tree.
+        out = args.out or os.path.join(tempfile.gettempdir(), "data.x360shaders")
         try:
             build_sidecar(SELFTEST, args.glslang, native, out)
         except ShaderError as e:
