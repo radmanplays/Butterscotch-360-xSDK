@@ -39,6 +39,9 @@ The port is therefore a **test-ready build that needs runtime verification**, no
 - A packaged directory: `tools/xbox360/package.sh <build-dir> dist/xbox360` (see `BUILDING.md`).
 - `data.win` from the game you are entitled to test, placed **beside** `butterscotch.xex`.
   Undertale 1.08 (GameMaker 1.4.1804, WAD16) is the target. Do not commit it.
+- If the title uses shaders, also generate `data.x360shaders` beside it:
+  `python3 tools/xbox360/gm_shaders.py <data.win> --xsdk-root <xsdk>` (needs `glslang` and
+  `build/host/libxsc.so`). Without it, `shader_set` draws drop.
 - Either an RGH/JTAG Xbox 360 with an FTP dashboard, or Xenia Canary on Windows.
 
 ## Known environment limits
@@ -82,8 +85,12 @@ still confirms the `.xex` and platform layer load.
 | Check | Expected |
 |---|---|
 | Title graphics draw | Sprites/backgrounds/text visible and correctly positioned |
+| Application surface | A 640x480 (or the title's logical size) room fills the screen, centred with black bars, not rendered at game resolution in a corner (D-029). Log: `X360: application surface is surface N (WxH)` |
+| GUI alignment | The GUI (HUD/menus) uses the same rectangle as the room, so it lines up with the room rather than being stretched (D-029) |
 | Text/fonts | The game's own font renders (not a fallback); colours and alignment match desktop (D-024) |
 | Surfaces | If the game uses `surface_create`/`draw_surface`, no `out of tiles` warning and the surface contents persist across `surface_set_target`/`reset` (D-025) |
+| `draw_surface(application_surface)` | Draws the room as it was rendered; if it is a blank/black rectangle, or warns about no application surface, note it (D-029) |
+| GameMaker shaders | If the title ships shaders, generate `data.x360shaders` first; with it present the shader effects draw. A `dropped` draw means the tool could not compile that shader (D-027) |
 | Colours | Not washed out, not inverted, alpha correct |
 | Texture pages | No missing/white pages where the game expects art |
 | Scale/aspect | 16:9 1280x720; 4:3 letterboxes (xSDK) |
@@ -118,6 +125,7 @@ still confirms the `.xex` and platform layer load.
 | Looping | Seamless; no click or gap at the loop point |
 | Stop / pause / resume | Immediate and correct |
 | Group volume | `audio_sound_gain`/group changes take effect |
+| Streaming (if used) | `audio_create_stream`/`audio_play_sound` on a stream plays and stops; `audio_destroy_stream` frees it (D-030) |
 | Title exit | The feeder thread stops; no hang at exit |
 
 ### 6. Stability
@@ -136,16 +144,20 @@ without that feature. Seeing the warning is expected; a crash is not.
   `tools/xbox360/gm_shaders.py` against the title's `data.win` to produce `data.x360shaders`
   first; with the sidecar present, shaders that compiled draw through it. A shader the tool
   skipped drops its draw (never the default pair).
-- `sprite_create_from_surface` — returns -1.
 - A user surface that cannot get an eDRAM region (a full-screen surface, roughly) —
   `set_render_target to a surface with no eDRAM region (out of tiles)`. Its texture and readback
   still work.
-- Audio streaming — `createStream`/`destroyStream` are unsupported (whole-asset decode instead).
+- Depth/stencil surfaces — no per-surface depth target; every surface shares one depth region
+  (D-032). Only a title that depth-tests through the legacy `d3d_*` layer is affected.
+- Any GameMaker function the engine does not implement — `VM: [<code>] Unknown function "<name>"!`
+  once per call site (D-031). This is the expected way to discover a missing feature.
 
 Text/fonts, surfaces (create/use/free/resize/draw/copy/readback/write), textured primitives,
-`draw_vertex_buffer` (D-024–D-026), GameMaker shaders through the sidecar (D-027) and fog (D-028)
-are **implemented** and must be exercised, not expected to warn. Verify the shader pipeline first
-with `python3 tools/xbox360/gm_shaders.py --selftest --xsdk-root <xsdk>`, which needs no game.
+`draw_vertex_buffer` (D-024–D-026), GameMaker shaders through the sidecar (D-027), fog (D-028), the
+application surface (D-029), `sprite_create_from_surface`, multi-sampler shaders
+(`texture_set_stage` + `shader_get_sampler_index`) and audio streaming (D-030) are **implemented**
+and must be exercised, not expected to warn. Verify the shader pipeline first with
+`python3 tools/xbox360/gm_shaders.py --selftest --xsdk-root <xsdk>`, which needs no game.
 
 If any warning appears and the game misbehaves in exactly that area, that is the documented
 limitation, not a new bug.

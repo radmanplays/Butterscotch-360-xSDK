@@ -506,6 +506,48 @@ identical output.)
 `tools/xbox360/package.sh` was re-run against this build, and `dist/xbox360/butterscotch.xex`
 hashes to `c58371c6…daad` — i.e. the package holds exactly this `.xex`.
 
+### 5.14 Clean reproducible engine build — VERIFIED (2026-11-18, session final)
+
+The build was repeated from a **fresh directory** after the application surface (D-029), audio
+streaming (D-030), `sprite_create_from_surface` and multi-sampler shaders, the point-sampled
+application-surface blit, and the VM unknown-function logs (D-031), to confirm the current source
+still reproduces and that the package holds the exact new `.xex`.
+
+**Configure (fresh directory):**
+
+```sh
+rm -rf /tmp/opencode/engine-final5
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final5 -G Ninja \
+  -DPLATFORM=xbox360 \
+  -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/opencode/engine-final5
+```
+
+Result: **success, no warnings or errors** (104/104 targets). A second, independent clean build in
+`/tmp/opencode/engine-repro` produced a **byte-identical** `butterscotch.xex`
+(`cmp` reported no difference), which confirms reproducibility. The build is deterministic: an
+unchanged tree reproduces the same bytes. Debug line info is retained even in Release, so a change
+that shifts a source line — even a comment — changes the binary.
+
+| Artifact | Size | sha256 |
+|---|---|---|
+| `butterscotch` (ELF) | 5,217,472 bytes | `34b3a943de9dfe16703ebbfb90ca66c3b26f1c9ed25ef7da067842fcd3811217` |
+| `butterscotch.xex` | 3,366,912 bytes | `9595347eb9ac87ba6d8767d24c80723cd04a026b0e2047399767bf81a2276522` |
+
+`tools/xbox360/package.sh /tmp/opencode/engine-final5 /tmp/opencode/dist-final` was run against this
+build, and `dist-final/butterscotch.xex` hashes to `9595347e…6522` — i.e. the package holds exactly
+this `.xex` (`cmp` reported no difference).
+
+The `.xex` is a XEX2 image whose execution info carries title id `0x42535443` (`BSTC`) and version
+`0.1.1.1`, as set by `xsdk_add_xex(butterscotch TITLE_ID 0x42535443 NAME "Butterscotch")`. The build
+leaves `BUTTERSCOTCH_COMMIT_HASH`/`BUTTERSCOTCH_COMMIT_DATE` at their `unknown` default, because the
+canonical configure command does not pass them; pass `-DBUTTERSCOTCH_COMMIT_HASH=$(git rev-parse HEAD)`
+to stamp a build with its commit (which then also changes its bytes).
+
 ## 6. Blockers
 
 1. **No emulator or console (current blocker).** There is no Xenia (Linux aarch64) and no
@@ -515,13 +557,17 @@ hashes to `c58371c6…daad` — i.e. the package holds exactly this `.xex`.
    or console** and must not be reported as passing until they have actually run.
 2. **Renderer compiles but is unverified.** It links into the engine `.xex` but has never
    executed. Surfaces / render-target switching, `surface_get_pixels`/`set_pixels`, text/fonts,
-   `draw_vertex_buffer` (D-024..D-026), GameMaker shaders through the offline sidecar (D-027) and
-   fog (D-028) are now **implemented**; a GameMaker shader the sidecar could not compile is
-   dropped at draw time rather than silently faked (D-021). Depth/stencil *surfaces* (a surface
-   used as a depth target) are not supported. `ENABLE_XBOX360_RENDERER` stays opt-in.
+   `draw_vertex_buffer` (D-024..D-026), GameMaker shaders through the offline sidecar (D-027), fog
+   (D-028), the application surface (D-029), `sprite_create_from_surface` and multi-sampler shaders
+   are now **implemented**; a GameMaker shader the sidecar could not compile is dropped at draw time
+   rather than silently faked (D-021). Depth/stencil *surfaces* (a per-surface depth target) and
+   full-screen surfaces as render targets are not supported, and are logged (D-029). MRT is not
+   applicable to GMS 1.4. `ENABLE_XBOX360_RENDERER` stays opt-in.
 3. **Audio is implemented but unverified.** `src/audio/xbox360/` is a real mixer (D-020), not a
    stub, but it has never run, so no playback, pitch, loop or mixing behaviour is verified.
-   Streaming (`audio_create_stream`) is the one unsupported path and logs.
+   Streaming (`audio_create_stream`/`audio_destroy_stream`) is implemented with a per-voice
+   incremental decoder and a bounded window, decoded on the feeder thread (D-030), but it too is
+   unrun.
 4. **Git/repo tooling unreliable on the workspace mount.** `git status`/`diff` time out or
    hang and a prior `git commit` failed with index errors. A copy of `.git` was made into the
    `/tmp` tree so commits can be attempted from a reliable filesystem (section 7).
@@ -540,22 +586,29 @@ hashes to `c58371c6…daad` — i.e. the package holds exactly this `.xex`.
    (D-027): `tools/xbox360/gm_shaders.py` compiles the game's GLSL ES to Xenos microcode ahead of
    time and the runtime binds it. It has only been exercised against synthetic GameMaker-style
    shaders, so the next step is to run it against a real title's `data.win` on a host with the
-   pinned compiler and record which constructs compile. Fog is implemented in the default shaders
-   (D-028). Keep changes isolated to `src/xbox360/`.
-3. **Verify the audio backend on hardware.** It is implemented (D-020) but unrun: confirm
+   pinned compiler and record which constructs compile, then run the title with the generated
+   `data.x360shaders` sidecar. Fog is implemented in the default shaders (D-028). Keep changes
+   isolated to `src/xbox360/`.
+3. **Verify the newly implemented paths on hardware.** In order, and recording each result:
+   the application surface (the room fills the screen at the game's aspect ratio, and
+   `draw_surface(application_surface)`/`surface_getpixel(application_surface)` sample the room);
+   the GUI letterbox (GUI and room share the same rectangle); `sprite_create_from_surface`
+   (the baked sprite draws and `sprite_delete` frees it); multi-sampler shaders
+   (`texture_set_stage` + `shader_get_sampler_index`); and audio streaming
+   (`audio_create_stream`/`audio_destroy_stream`). Any that fail should be fixed against the
+   reference backend, then re-tested.
+4. **Verify the audio backend on hardware.** It is implemented (D-020) but unrun: confirm
    output, pitch, looping, fades, group gain and simultaneous voices against the desktop build,
    and check the feeder thread starts and stops cleanly at title exit.
-4. After each verifiable step, update `PORTING_STATUS.md`, `COMPATIBILITY.md`,
+5. After each verifiable step, update `PORTING_STATUS.md`, `COMPATIBILITY.md`,
    `ARCHITECTURE.md`/`DECISIONS.md` as needed, and commit logically scoped changes from a
    healthy git environment.
 
 **Explicit next action:** with no emulator/console available in this environment, the next
-verifiable step is to run `butterscotch.xex` under Xenia on a supported host (or on a
-console) and exercise the renderer in the order above; until then all rendering behaviour is
-**unverified**. In parallel, commit the preserved worktree from the `/tmp` copy
-(`/tmp/opencode/bs-src`) — a full `.git` copy was made there — so the uncommitted Xbox 360
-work is preserved in git history and can be pushed to `origin/xbox360` from a healthy
-environment.
+verifiable step is to run `butterscotch.xex` under Xenia on a supported host (or on a console) and
+exercise the renderer in the order above; until then all rendering behaviour is **unverified**.
+The uncommitted Xbox 360 work has since been committed and pushed to `origin/xbox360` from the
+`/tmp/opencode/bs-src` worktree (section 5.14); continue committing there.
 
 ---
 
@@ -602,7 +655,7 @@ Committed through `dbf402b`: project docs (`docs/*`, `AGENTS.md`), `deps/xsdk.re
 `src/platformdefs.h` (`XBOX360`), guarded hooks in `src/loop.c`, Xbox 360 platform layer
 and renderer skeleton in `src/xbox360/*`, and devcontainer/scripts.
 
-This session (2026-11-17, local commits on `xbox360`; **not pushed**):
+This session (2026-11-17/18, commits on `xbox360`):
 
 - `src/xbox360/x360_renderer.c` — defect fixes (page-index state instead of page pointers, fixing
   a use-after-free after capacity realloc; `textureSetStage` flushes before switching page;
@@ -649,9 +702,13 @@ No upstream VM, parser or core renderer implementations were modified. The probe
 | `338fa86` | `xbox360: fog, surface depth placement, and shaders on the primitive paths` |
 | `0339b6c` | `docs: shaders (D-027), fog and surface depth (D-028)` |
 | `fa6032b` | `docs: final clean build hashes, package and comment refresh` |
+| `92b071b` | `docs: name the final docs commit in the session table` |
+| `3a5837c` | `x360: implement sprite_create_from_surface and multi-sampler shaders` |
+| `95d28d9` | `x360 audio: implement audio_create_stream / audio_destroy_stream` |
+| `03ae0cc` | `x360: make application_surface a real surface` |
+| `ac16bd3` | `x360: point-sample the application-surface blit` |
+| `cf41f3f` | `x360: log unimplemented GameMaker functions to the title log` |
 
-**Commit:** local only, from the `/tmp` copy. Git plumbing (`status`/`diff`/`commit`) hangs on the
-`/root` mount, so the tree **and** `.git` were copied to `/tmp/opencode/bs-src`, where git works.
-Earlier work was pushed as `7ccaca2`, `f735768`, `4ee8b5f`, `5a5baba` (`origin/xbox360` = `5a5baba`).
-This session's commits are **local only** and are not pushed. The workspace mount still cannot run
-git reliably, so continue using the `/tmp` copy for further commits until it is healthy.
+The work is committed from the `/tmp/opencode/bs-src` worktree, where git is reliable (the
+workspace mount hangs on `git status`/`diff`/`commit`). The earlier work and all of the above are
+**pushed to `origin/xbox360`**; see section 5.14 for the clean-build and package verification.

@@ -119,6 +119,15 @@ the tool against a real `data.win` to see which shaders compile; `tools/xbox360/
 prints a sidecar's contents. `--selftest` compiles synthetic GM-style shaders (writes to the temp
 directory) so the pipeline can be checked without a game.
 
+### 2.2 Diagnosing unsupported functions
+
+The `xbox360` platform branch sets `VM_STUB_LOGS_DEFAULT ON`, so `ENABLE_VM_STUB_LOGS` is defined
+and a GameMaker function the engine does not implement logs once per call site to `<title>.log`
+beside the `.xex` (xSDK writes stdout/stderr there, and to DbgPrint when `dbgprint.txt` is present)
+instead of pushing `undefined` silently. This is the primary way to find out which feature a title
+needs that the port does not yet provide; it only adds log lines and does not change behaviour.
+Pass `-DENABLE_VM_STUB_LOGS=OFF` to a configure to silence it.
+
 ## 3.1 Host syntax check of the platform layer
 
 This compiles the console layer against xSDK's headers with the host compiler. It catches

@@ -69,16 +69,20 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 | Primitives (points/lines/triangles) | implemented, textured handles resolved, legacy UVs remapped (D-026) | 4 |
 | Vertex buffers (`drawVertexBuffer`) | implemented (D-026) | 4 |
 | Surfaces (create/use/free/resize) | implemented as eDRAM regions above the host framebuffer (D-025) | 4 |
-| Application surface | accepted as the eDRAM target | 4 |
+| Application surface | a real eDRAM surface at the game's logical resolution; `endFrameEnd` letterbox-blits it to the host at the frame's aspect ratio (D-029); falls back to the host framebuffer, logged once, when no region fits | 4 |
 | `surface_get_pixels` / `set_pixels` | implemented via texture download/upload (D-025) | 4 |
 | `drawSurface` / `surfaceCopy` | implemented (D-025) | 4 |
+| `draw_surface(application_surface)` | implemented: `application_surface` is a real sampleable surface (D-029); warns only on the eDRAM fallback | 4 |
 | User-surface render target | bound to its eDRAM region; refused (returns false) and logs once only when no region fits | 4 |
 | Viewports, scissor, cameras | implemented (cross-compiled; unrun) | 4 |
-| GUI layer | implemented (cross-compiled; unrun) | 4 |
-| Depth state / 3D | depth test/write/cull implemented; depth surfaces not supported; a user surface shares the host depth | 4 |
+| GUI layer | implemented; letterboxed into the port as GLCommon_beginGUI does (D-029); cross-compiled, unrun | 4 |
+| Depth state / 3D | depth test/write/cull implemented; **depth/stencil surfaces not implemented** (a surface shares one depth region with every other; depth testing is reachable only via the legacy `d3d_*` layer) and logged; the shared depth is cleared each frame by the present resolve | 4 |
 | GameMaker shaders | supported for the subset the pinned xsc compiles: `tools/xbox360/gm_shaders.py` compiles a user's `data.win` SHDR into a `data.x360shaders` sidecar the renderer loads; a shader the tool skipped is dropped at draw time, never silently replaced (D-027) | 4 |
+| Multi-sampler shaders (`texture_set_stage`) | implemented: samplers are bound in GLSL declaration order and `shader_get_sampler_index` returns that index (D-027) | 4 |
 | Fog | implemented in the default shaders (`x360.vert`/`x360.frag`); a GameMaker shader receives `gm_FogColour` as on GL (D-027) | 4 |
-| MRT / render-to-texture chains | not implemented | 4+ |
+| MRT | not applicable: GMS 1.4 exposes no multiple-render-target API (`xsdk_gpu_set_targets` supports up to four, but no GML reaches it) | 4 |
+| Render-to-texture chains (`surface_set_target` A → draw → reset → draw A into B) | work: surfaces are real textures | 4 |
+| Unimplemented GameMaker functions | log once per call site to `<title>.log` (`ENABLE_VM_STUB_LOGS`, D-031); never a silent undefined | 4 |
 
 ### Display and aspect ratio
 
@@ -87,7 +91,7 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 | Present chain (eDRAM resolve to front buffer, vblank pacing) | implemented in `platform.c`; syntax-checked only |
 | 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it (cross-compiled; unrun) |
 | 4:3 letterboxing (xSDK behaviour) | handled by xSDK; not console-tested |
-| Game logical resolutions other than 1280x720 | engine application surface; not tested |
+| Game logical resolutions other than 1280x720 | the room draws into a real application surface at the game resolution and is letterbox-blitted to the 1280x720 host (D-029); cross-compiled, unrun |
 | GUI positioning under scaling | GUI layer implemented (mirrors GL projection); cross-compiled but unrun |
 | Resolution changes | none (xSDK exposes 720p only) |
 
@@ -107,7 +111,7 @@ below is verified on an emulator or console.
 | Looping | implemented (seamless, position wraps within the decoded buffer) | 4 |
 | Pause/resume/stop | implemented (`pauseSound`/`resumeSound`/`stopSound`/`stopAll`) | 4 |
 | Multiple simultaneous sounds | implemented (32-voice pool, LRU steal) | 4 |
-| Streaming music | not implemented; `createStream`/`destroyStream` log and return failure (whole-asset decode instead) | 4 |
+| Streaming music | implemented: `createStream`/`destroyStream` use a per-voice incremental decoder with a bounded window, decoded on the feeder thread (D-030) | 4 |
 | External audio files | implemented (`SOND` file path via the overlay filesystem) | 4 |
 | Audio groups (`AGRP`) | implemented from `audiogroup<N>.dat`; a missing/unloaded group fails clearly (D-023) | 4 |
 | Spatial audio | `setSoundSpatial` maps x to left/right pan; `setListenerPosition` is accepted (no distance model) | 4 |
@@ -161,9 +165,24 @@ below is verified on an emulator or console.
 - Surfaces, text/fonts and `surface_get_pixels`/`set_pixels` are implemented (D-024, D-025) but
   unrun. A full-screen surface cannot get an eDRAM region (the eDRAM is 10 MB and the host
   framebuffer already uses most of it); such a surface logs once and refuses render, though its
-  texture and readback still work. A surface shares the host's depth buffer.
-- Audio is a whole-asset mixer, not a streaming one: a very large music track is decoded to PCM
-  in full at first play. Streaming (`audio_create_stream`) is not implemented and logs.
+  texture and readback still work.
+- Depth/stencil surfaces are not implemented: every surface shares one depth region (eDRAM's
+  reserved depth band above the host colour tiles), because a per-surface depth region would double
+  a surface's tile cost and starve the title's own surfaces. Depth testing is reachable only
+  through the legacy `d3d_*` layer, so a pure-GML 2D title is unaffected; the shared band is cleared
+  every frame by the present resolve. Stencil is created disabled; GMS 1.4 exposes no stencil API.
+  See D-032.
+- There is no MRT in GMS 1.4 (no GML reaches `xsdk_gpu_set_targets`); render-to-texture chains work
+  because surfaces are real textures.
+- The application surface is a real surface letterbox-blitted to the host (D-029), so a game whose
+  room is smaller than 1280x720 fills the screen. It is unrun, and the blit's orientation and
+  letterbox geometry are unverified on hardware.
+- Audio is a whole-asset mixer for ordinary sounds: a very large music track is decoded to PCM in
+  full at first play. `audio_create_stream` is implemented with a per-voice incremental decoder and
+  a bounded window (D-030), decoded on the feeder thread; the target title's embedded `AUDO` music
+  is not expected to use it.
+- Unimplemented GameMaker functions log once per call site to `<title>.log` (D-031), so a title that
+  uses an unsupported feature shows it in the log instead of silently returning undefined.
 - The old port's known 4:3 problems are not inherited by design, but the new path is
   untested.
 

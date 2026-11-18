@@ -580,3 +580,85 @@ non-empty `SHDR` chunk, so real-title shader coverage is unproven.
 **Why:** Each was a real defect: a silent no-op (forbidden), a frame-corrupting overlap, and a
 wrong-shader/wrong-constants draw. The internal full-target clear and surface blit deliberately
 force the default pair (they are engine draws, not game draws).
+
+## D-029 — The application surface is a real surface, blitted to the screen at the frame end
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** `ensureApplicationSurface` creates (or resizes in place) a real eDRAM-backed surface
+at the game's logical resolution and returns its id, exactly as `GLRenderer` does. `beginFrame`
+binds it, so the room draws into it at the game's own resolution; `endFrameEnd` letterbox-blits it
+to the host framebuffer at the frame's aspect ratio (`GLCommon_computeLetterbox`) before the GUI
+draws. `beginGUI` now honours the pass's target surface — `draw_pre` targets the application
+surface, the GUI/`draw_post`/overlay target the host — instead of always binding the host, and
+letterboxes a GUI pass onto the host into the port as `GLCommon_beginGUI` does. When eDRAM cannot
+hold the surface, the host framebuffer serves as the application surface again (the previous
+behaviour), logged once, and `draw_surface(application_surface)` then warns; the fallback is not
+retried.
+
+**Why:** The room previously drew straight into the host framebuffer, so a game whose logical
+resolution is smaller than 1280x720 (Undertale is 640x480) rendered at that resolution in the
+corner of the screen, and `draw_surface(application_surface)` had no texture to sample. A real
+application surface fixes both and mirrors the reference backend. The GUI had the same problem: it
+was stretched to the full framebuffer instead of letterboxed to match the room, so the two no
+longer align; both now use the same letterbox rectangle. The fallback is kept so a title whose
+application surface cannot get a region still runs, and the failure is logged rather than silent.
+
+## D-030 — Audio streaming: a per-voice incremental decoder, decoded on the feeder thread
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** `audio_create_stream`/`audio_destroy_stream` are implemented. Each *stream voice*
+holds its own incremental decoder and a bounded source-frame window
+(`X360_STREAM_WINDOW_FRAMES`) that the mixer refills as playback advances, so a streamed file
+plays without decoding the whole asset up front and the same stream can play at several
+independent positions. Stream ids are allocated from a separate range
+(`X360_AUDIO_STREAM_ID_BASE = 90000`) **below** the instance-id base
+(`X360_AUDIO_INSTANCE_ID_BASE = 100000`), so the existing voice selectors, which split only on the
+instance base, read a stream id as a sound with no change; real `SOND` indices are far below
+90000. This deliberately relaxes D-020's "no decoding on the audio thread" rule for streams only:
+whole-asset decode for ordinary sounds still happens off-lock on the main thread, and the
+streaming decoder runs on the feeder thread under the same `RTL_CRITICAL_SECTION` that guards the
+voice pool. Caps: `X360_AUDIO_MAX_STREAM_VOICES = 8`, `X360_AUDIO_MAX_STREAMS = 32`.
+
+**Why:** GameMaker's stream API plays a file that may be larger than memory, so the whole-asset
+model does not apply. A per-voice decoder and window is the simplest correct model (a per-stream
+one could not play the same stream at two positions), and the id-range choice avoids rewriting
+every instance-versus-sound comparison in the backend. Undertale's music is embedded `AUDO`
+played with `audio_play_sound`, so the target title is not expected to exercise this path.
+
+## D-031 — VM unknown/stubbed function logs are on for xbox360
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** The `xbox360` platform branch sets `VM_STUB_LOGS_DEFAULT ON`, so
+`ENABLE_VM_STUB_LOGS` is defined for the console build. A function the engine does not implement
+then logs once per call site to `<title>.log` beside the `.xex` instead of pushing `undefined`
+silently.
+
+**Why:** D-012 and the port's standing rule require unsupported operations to fail loudly. Without
+this define an unimplemented GameMaker function was a silent undefined — exactly the "silent
+no-op" the rule forbids — and the log is the only diagnostic channel a console build has. Logging
+does not change behaviour, so the cost is only a few lines in the log.
+
+## D-032 — Depth/stencil surfaces are not implemented; every surface shares one depth region
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** A surface is not given its own depth/stencil region. Every surface (including the
+application surface) binds the same depth base — eDRAM's reserved depth band above the host colour
+tiles (`hostTileEnd / 2`) — and stencil is created disabled. A title that uses a depth/stencil
+surface is not silently wrong: nothing in GMS 1.4 GML can request one, and the shared band is
+cleared every frame by the present resolve. There is likewise no MRT: `xsdk_gpu_set_targets`
+supports up to four colour targets, but no GMS 1.4 GML reaches it. Render-to-texture *chains*
+(`surface_set_target` A, draw, reset, then draw A into B) already work, because a surface is a real
+texture.
+
+**Why:** A per-surface depth region costs as many eDRAM tiles as the surface's colour region
+(`xsdk_gpu_target_tiles` counts both). The host framebuffer already takes 1440 of eDRAM's 2048
+tiles, so a 640x480 surface would need 240 colour **plus** 240 depth tiles instead of 240 — halving
+the number of the title's own surfaces that fit, and starving them for a feature a pure-GML 2D
+title never uses. Depth testing in this engine is reachable only through the legacy `d3d_*` layer
+(`setDepthState` is called only from `d3dApplyState`), and `GLRenderer` itself clears a surface's
+depth only at creation, so depth persistence is already the reference behaviour. The limit is
+therefore documented (`COMPATIBILITY.md`, `TESTING.md`) rather than paid for by every title.

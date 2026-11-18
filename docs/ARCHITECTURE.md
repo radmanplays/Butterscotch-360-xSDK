@@ -126,20 +126,45 @@ present_begin -> address, width, height
 present_end
 ```
 
-`beginView` sets the viewport and scissor for the room view. `beginGUI` sets an
-orthographic projection over the GUI rectangle. **Off-screen render targets are implemented
-(D-025).** `setRenderTarget(surfaceID)` flushes the batch and switches to the surface's own
-eDRAM tile region; `setRenderTarget(-1)`/`RENDER_TARGET_HOST_FRAMEBUFFER` returns to the host
-target and re-applies target/depth/shader/literal/slot-0 state, because a resolve invalidates it.
-A surface is a tiled `A8R8G8B8` texture (`xsdk_texture_create`, dimensions padded to the
-resolve's 32-pixel requirement) whose pixels live in a dedicated colour-only eDRAM region; on
-unbind the region is resolved into the texture with `xsdk_gpu_resolve_target`. A surface that
-would need more tiles than the host frame leaves free (notably a full-screen surface) refuses to
-become a render target — `surface_set_target` returns 0 — while its texture and pixel readback
-still work. `createSurface`/`surfaceExists`/`surfaceResize`/`surfaceFree`/`surfaceGetWidth`/
-`surfaceGetHeight`, `drawSurface`/`drawSurfaceTiled`/`surfaceCopy`/`surfaceGetPixels`/
-`surfaceSetPixels` are implemented. A surface shares the host's depth buffer; a depth/stencil
-surface is not supported and is logged.
+`beginView` sets the viewport and scissor for the room view. `beginGUI` binds the pass's target
+(see the application surface below) and sets an orthographic projection over the GUI rectangle;
+when the target is the host framebuffer it letterboxes the GUI into the port exactly as
+`GLCommon_beginGUI` does, so a GUI smaller than the screen is centred and scaled rather than
+stretched.
+
+**Off-screen render targets are implemented (D-025).** `setRenderTarget(surfaceID)` flushes the
+batch and switches to the surface's own eDRAM tile region; `setRenderTarget(-1)`/
+`RENDER_TARGET_HOST_FRAMEBUFFER` returns to the host target and re-applies
+target/depth/shader/literal/slot-0 state, because a resolve invalidates it. A surface is a tiled
+`A8R8G8B8` texture (`xsdk_texture_create`, dimensions padded to the resolve's 32-pixel
+requirement) whose pixels live in a dedicated colour-only eDRAM region; on unbind the region is
+resolved into the texture with `xsdk_gpu_resolve_target`. A surface that would need more tiles
+than the host frame leaves free (notably a full-screen surface) refuses to become a render target
+— `surface_set_target` returns 0 — while its texture and pixel readback still work.
+`createSurface`/`surfaceExists`/`surfaceResize`/`surfaceFree`/`surfaceGetWidth`/`surfaceGetHeight`,
+`drawSurface`/`drawSurfaceTiled`/`surfaceCopy`/`surfaceGetPixels`/`surfaceSetPixels` are
+implemented.
+
+**The application surface is a real surface (D-029).** `ensureApplicationSurface` creates (or
+resizes) an eDRAM-backed surface at the game's logical resolution; `beginFrame` binds it, the room
+draws into it at the game's own resolution, and `endFrameEnd` letterbox-blits it to the host at the
+frame's aspect ratio (`GLCommon_computeLetterbox`), before the GUI. This is what lets a game whose
+room is smaller than 1280x720 (Undertale is 640x480) fill the screen instead of rendering at game
+resolution in a corner, and it makes `draw_surface(application_surface)` and
+`surface_getpixel(application_surface)` sample what the room drew. When eDRAM cannot hold the
+surface the host framebuffer serves as the application surface again (the pre-D-029 behaviour),
+logged once; `application_surface_draw_enable(false)` suppresses the blit so the title draws it.
+
+**Depth/stencil surfaces are not implemented, and are logged (D-032).** A surface shares one depth
+region with every other surface (eDRAM's reserved depth band above the host colour tiles); a
+per-surface depth region would double a surface's tile cost and starve the title's own surfaces.
+Depth testing in this engine is reachable only through the legacy `d3d_*` layer — `setDepthState` is
+called only from `d3dApplyState` — so a pure-GML 2D title never tests depth and is unaffected. The
+shared depth band is cleared every frame by the present resolve, so it does not go stale across
+frames. Stencil is created disabled and GameMaker exposes no stencil API. There is no
+multiple-render-target API in GMS 1.4 (`xsdk_gpu_set_targets` supports up to four, but no GML
+reaches it); render-to-texture *chains* (`surface_set_target` A, draw, reset, then draw A into B)
+work because surfaces are real textures.
 
 ### 4.3 Geometry batching
 
@@ -234,7 +259,13 @@ built-in shaders even when a game shader is unsupported.
   than one frame per `next_frame` call.
 - Embedded `AUDO` assets are the primary source; external files and `playEncoded` are
   supported. `AGRP` groups load from `audiogroup<N>.dat`; a sound in an unloaded group logs and
-  produces no voice. Streaming (`audio_create_stream`) is the one unsupported path and logs.
+  produces no voice.
+- Streaming (`audio_create_stream`) is implemented: each stream voice holds an incremental
+  decoder and a bounded source-frame window that the mixer refills as playback advances, so a
+  streamed file plays without decoding the whole asset up front. Stream ids live in their own
+  range (90000..) below the instance ids, so the existing voice selectors treat a stream id as a
+  sound. The mixer (feeder thread) decodes bounded chunks for streams only, under the same lock;
+  whole-asset decode for ordinary sounds still happens on the main thread (D-030).
 - Channel mapping: mono → front left/right; stereo → front left/right; anything else is
   downmixed to the 5.1 layout with documented weights. Master volume multiplies every
   channel. A `RTL_CRITICAL_SECTION` guards the voice pool and cache.

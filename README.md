@@ -183,14 +183,20 @@ levels and the ordered smoke test, and `docs/COMPATIBILITY.md` for what is imple
 |---|---|
 | Platform startup / display (720p) | implemented; not run |
 | Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI, fog); not run |
+| Application surface | a real eDRAM surface at the game's logical resolution, letterbox-blitted to the screen (D-029); not run |
 | Text/fonts | implemented through the game font pipeline (D-024); not run |
 | Surfaces / render targets | implemented as eDRAM regions above the host framebuffer (D-025); not run |
-| GML shaders | compiled offline into a `data.x360shaders` sidecar by `tools/xbox360/gm_shaders.py` (D-027); a shader the tool skipped drops its draw rather than silently falling back |
+| `sprite_create_from_surface` | implemented: bakes a surface rectangle into a new sprite (dynamic page + TPAG + SPRT); not run |
+| GML shaders | compiled offline into a `data.x360shaders` sidecar by `tools/xbox360/gm_shaders.py` (D-027); a shader the tool skipped drops its draw rather than silently falling back. Multi-sampler shaders (`texture_set_stage`) supported |
 | `draw_vertex_buffer`, textured primitives | implemented (D-026); not run |
 | Fog | implemented in the default shaders (D-028); not run |
 | Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); not run |
+| Audio streaming (`audio_create_stream`) | implemented with a per-voice incremental decoder (D-030); not run |
 | Input | four controllers mapped; not run |
-| Video playback, keyboard/mouse, audio streaming | unsupported |
+| Unimplemented GML functions | logged once per call site to `<title>.log` (D-031); never a silent undefined |
+| Depth/stencil surfaces, full-screen surfaces as render targets | unsupported; logged (D-029) |
+| MRT | not applicable to GMS 1.4 |
+| Video playback, keyboard/mouse | unsupported |
 
 ### Building
 
