@@ -1895,6 +1895,10 @@ static void x360DrawSurfaceColor(Renderer *renderer, int32_t surfaceID,
         }
         return;
     }
+    // If the surface is currently the render target its texture is stale until it is resolved;
+    // drawing it (e.g. a surface that samples itself, or one surface onto another) needs the
+    // texture to hold what has been drawn so far.
+    x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
     float u0, v0, u1, v1;
     if (!x360SurfaceQuadUV(s, &srcLeft, &srcTop, &srcWidth, &srcHeight, &u0, &v0, &u1, &v1)) return;
 
@@ -1923,6 +1927,7 @@ static void x360DrawSurfaceTiled(Renderer *renderer, int32_t surfaceID, float x,
     X360Renderer *r = (X360Renderer *)renderer;
     X360Surface *s = x360SurfaceAt(r, surfaceID);
     if (s == NULL || !s->textureReady) return;
+    x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
 
     const float axScale = fabsf(xscale);
     const float ayScale = fabsf(yscale);
