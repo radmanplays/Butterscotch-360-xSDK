@@ -648,7 +648,7 @@ No upstream VM, parser or core renderer implementations were modified. The probe
 | `4ecbab9` | `xbox360: run GameMaker shaders through an offline-compiled sidecar` |
 | `338fa86` | `xbox360: fog, surface depth placement, and shaders on the primitive paths` |
 | `0339b6c` | `docs: shaders (D-027), fog and surface depth (D-028)` |
-| (this commit) | `docs: final clean build hashes (XEX c58371c6…, 3,350,528 B), package and comment refresh` |
+| `fa6032b` | `docs: final clean build hashes, package and comment refresh` |
 
 **Commit:** local only, from the `/tmp` copy. Git plumbing (`status`/`diff`/`commit`) hangs on the
 `/root` mount, so the tree **and** `.git` were copied to `/tmp/opencode/bs-src`, where git works.
