@@ -135,6 +135,10 @@ typedef struct {
 // The most constant registers a translated stage block may occupy (mirrors the tool's limit).
 #define X360_GM_MAX_PUSH_REGISTERS 48
 
+// The sampler slots texture_set_stage may address. GameMaker assigns one slot per sampler the
+// shader declares; a title with more than this many samplers in one shader is beyond the port.
+#define X360_MAX_SAMPLERS 8
+
 // Uniform types, as the sidecar records them (mirrors tools/xbox360/gm_shaders.py).
 enum {
     X360_GM_UNIFORM_FLOAT = 0,
@@ -195,6 +199,7 @@ typedef struct {
     X360GmLiteral *literals;
     uint32_t literalCount;
     int32_t baseTextureSlot; // fetch constant gm_BaseTexture landed in, or -1
+    int32_t baseSamplerIndex; // index of gm_BaseTexture among samplers, or the fallback (0)
     // The stage constant blocks, held as floats so a uniform write is a store into this buffer.
     float *vsShadow; // vsPushRegs * 4 floats
     float *psShadow; // psPushRegs * 4 floats
@@ -235,6 +240,9 @@ typedef struct {
 
     X360Page *pages;
     uint32_t pageCount;
+    // The data.win TXTR page count at init. A dynamic page (sprite_create_from_surface) is
+    // allocated at or above this index, so it can never be mistaken for a real TXTR page.
+    uint32_t originalPageCount;
 
     // Vertex arena (GPU) and the CPU staging buffer feeding it.
     volatile uint32_t *vertexArena;
@@ -272,6 +280,12 @@ typedef struct {
     // Which eDRAM tiles are spoken for, one bit a tile.
     uint8_t surfaceTileBits[XSDK_EDRAM_TILES / 8];
 
+    // The data.win TPAG and SPRT counts at init. Entries at or above these belong to a dynamic
+    // sprite (sprite_create_from_surface) and may be reused and freed; entries below are the
+    // title's own and must never be touched.
+    uint32_t originalTpagCount;
+    uint32_t originalSpriteCount;
+
     // Tracked draw state, applied to the GPU at every flush.
     bool blendEnable;
     int32_t blendMode;
@@ -299,6 +313,14 @@ typedef struct {
     // -2 unknown (a resolve dropped the shaders, so the next flush must program them again).
     int32_t boundShader;
     bool gmRejectWarned;
+
+    // texture_set_stage: the page bound to each GameMaker sampler slot, indexed by the sampler
+    // index shader_get_sampler_index returns. -1 means the game has not set that slot, and a draw
+    // then samples the white texture there.
+    int32_t stagePageIndex[X360_MAX_SAMPLERS];
+    // The GameMaker shader the draw being prepared uses, or NULL for the default pair. Set by
+    // x360PrepareDrawShader so the extra samplers can be bound after the base texture.
+    X360GmShader *activeGmShader;
 } X360Renderer;
 
 // ===[ Forward declarations ]===
@@ -315,6 +337,7 @@ static void x360GmUploadConstants(X360GmShader *gs);
 static void x360GmShadersLoad(X360Renderer *r);
 static void x360GmShadersFree(X360Renderer *r);
 static void x360WarnOnce(bool *flag, const char *feature);
+static bool x360SurfaceGetPixels(Renderer *renderer, int32_t surfaceID, uint8_t *outRGBA);
 
 // ===[ Small helpers ]===
 
@@ -624,7 +647,29 @@ static bool x360PrepareDrawShader(X360Renderer *r, uint32_t *outSlot) {
         x360ApplyAlphaTest(r);
         *outSlot = X360_FRAG_SAMPLER_0_0;
     }
+    r->activeGmShader = gs;
     return true;
+}
+
+// Binds the samplers of the current GameMaker shader other than the base texture. The caller has
+// already bound the draw's own texture (the sprite it samples) at the base sampler's fetch
+// register; each remaining sampler gets the page the game set with texture_set_stage, or the
+// white texture when it set none. A no-op for the default pair.
+static void x360BindExtraSamplers(X360Renderer *r) {
+    X360GmShader *gs = r->activeGmShader;
+    if (gs == NULL) return;
+    for (uint32_t s = 0; s < gs->samplerCount; s++) {
+        if ((int32_t)s == gs->baseSamplerIndex) continue;
+        if (s >= X360_MAX_SAMPLERS) {
+            static bool warned = false;
+            x360WarnOnce(&warned, "a GameMaker shader with more samplers than the port can bind");
+            break;
+        }
+        bool pot = true;
+        const XsdkTexture *texture = x360BatchTexture(r, r->stagePageIndex[s], &pot);
+        x360ApplySampler(r, pot);
+        xsdk_gpu_set_texture(gs->samplers[s].fetchRegister, texture, &r->samplerState);
+    }
 }
 
 static void x360FlushBatch(X360Renderer *r) {
@@ -654,6 +699,7 @@ static void x360FlushBatch(X360Renderer *r) {
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
     xsdk_gpu_set_texture(slot, texture, &r->samplerState);
+    x360BindExtraSamplers(r);
 
     xsdk_gpu_set_vertices(0, address, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, r->batchVertexCount);
@@ -987,6 +1033,7 @@ static void x360DrawTriangle(Renderer *renderer, float x1, float y1, float x2, f
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
     xsdk_gpu_set_texture(slot, &r->whiteTexture, &r->samplerState);
+    x360BindExtraSamplers(r);
     xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 3);
 }
@@ -1101,6 +1148,12 @@ static void x360DrawSpriteTiled(Renderer *renderer, int32_t tpagIndex,
 static void x360Init(Renderer *renderer, DataWin *dataWin) {
     X360Renderer *r = (X360Renderer *)renderer;
     renderer->dataWin = dataWin;
+
+    // Freeze the data.win asset counts so a dynamic sprite (sprite_create_from_surface) can be
+    // told apart from the title's own pages, TPAG items and sprites.
+    r->originalPageCount = dataWin ? dataWin->txtr.count : 0;
+    r->originalTpagCount = dataWin ? dataWin->tpag.count : 0;
+    r->originalSpriteCount = dataWin ? dataWin->sprt.count : 0;
 
     r->boundSurface = -1;
     // The host framebuffer is 1280x720 (see x360_platform.h) and its depth sits before its colour,
@@ -1988,18 +2041,198 @@ static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW
     return true;
 }
 
-static int32_t x360CreateSpriteFromSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
-    MAYBE_UNUSED int32_t x, MAYBE_UNUSED int32_t y, MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h,
-    MAYBE_UNUSED bool removeback, MAYBE_UNUSED bool smooth, MAYBE_UNUSED int32_t xorig, MAYBE_UNUSED int32_t yorig)
-{
-    static bool warned = false;
-    x360WarnOnce(&warned, "sprite_create_from_surface");
-    return -1;
+// Finds a free dynamic texture page (a page above the data.win count that is not loaded), or
+// appends one, and returns its index. The page array grows in powers of two, so the caller must
+// index r->pages again after this returns.
+static uint32_t x360AllocDynamicPage(X360Renderer *r) {
+    for (uint32_t i = r->originalPageCount; i < r->pageCount; i++)
+        if (!r->pages[i].loaded) return i;
+    const uint32_t index = r->pageCount;
+    if (!x360EnsurePageCapacity(r, index + 1)) return UINT32_MAX;
+    return index;
 }
 
-static void x360DeleteSprite(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t spriteIndex) {
-    // Sprites created from surfaces never exist, so there is nothing to delete. No warning: a
-    // delete of a sprite the port refused to create is expected, not a lost feature.
+// Finds a free dynamic TPAG slot (texturePageId == -1) at or above the data.win count, or appends
+// one. Mirrors GLRenderer's findOrAllocTpagSlot.
+static int32_t x360AllocTpagSlot(X360Renderer *r) {
+    DataWin *dw = r->base.dataWin;
+    for (uint32_t i = r->originalTpagCount; i < dw->tpag.count; i++)
+        if (dw->tpag.items[i].texturePageId == -1) return (int32_t)i;
+    const uint32_t index = dw->tpag.count;
+    TexturePageItem *items = (TexturePageItem *)safeRealloc(
+        dw->tpag.items, (index + 1) * sizeof(TexturePageItem));
+    if (items == NULL) return -1;
+    dw->tpag.items = items;
+    dw->tpag.count = index + 1;
+    memset(&dw->tpag.items[index], 0, sizeof(TexturePageItem));
+    dw->tpag.items[index].texturePageId = -1;
+    return (int32_t)index;
+}
+
+// sprite_create_from_surface: bakes a rectangle of a surface into a new sprite. The pixels get a
+// texture page of their own (a dynamic page), a TPAG item and a SPRT entry, all above the counts
+// the data.win supplied, so a later sprite_delete can free exactly what this made.
+static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID,
+    int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth, int32_t xorig, int32_t yorig)
+{
+    X360Renderer *r = (X360Renderer *)renderer;
+    DataWin *dw = renderer->dataWin;
+    if (dw == NULL) return -1;
+    if (w <= 0 || h <= 0) {
+        logWarn("X360: sprite_create_from_surface with a non-positive size %dx%d\n", w, h);
+        return -1;
+    }
+
+    // A pending batch may reference a page this call is about to reuse, so drain it first.
+    x360FlushBatch(r);
+
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady) {
+        logWarn("X360: sprite_create_from_surface on a surface that cannot be read\n");
+        return -1;
+    }
+
+    // Read the whole surface (x360SurfaceGetPixels resolves it first if it is bound), then crop
+    // the requested rectangle. The surface texture is top-left addressed, as GameMaker's source
+    // rectangle is, so the crop is a straight copy.
+    uint8_t *full = (uint8_t *)safeMalloc((size_t)s->width * (size_t)s->height * 4u);
+    if (full == NULL) return -1;
+    if (!x360SurfaceGetPixels(renderer, surfaceID, full)) {
+        free(full);
+        return -1;
+    }
+
+    uint8_t *pixels = (uint8_t *)safeCalloc((size_t)w * (size_t)h, 4u);
+    if (pixels == NULL) {
+        free(full);
+        return -1;
+    }
+    for (int32_t row = 0; row < h; row++) {
+        const int32_t sy = y + row;
+        uint8_t *dstRow = pixels + (size_t)row * (size_t)w * 4u;
+        if (sy < 0 || sy >= s->height) continue; // outside the surface: leave transparent black
+        for (int32_t col = 0; col < w; col++) {
+            const int32_t sx = x + col;
+            if (sx < 0 || sx >= s->width) continue;
+            memcpy(dstRow + (size_t)col * 4u, full + ((size_t)sy * (size_t)s->width + (size_t)sx) * 4u, 4);
+        }
+    }
+    free(full);
+
+    if (removeback) {
+        // GameMaker keys on the region's bottom-left pixel: every pixel of that colour becomes
+        // fully transparent. The region is top-left addressed, so bottom-left is (0, h - 1).
+        const uint8_t *key = pixels + (size_t)(h - 1) * (size_t)w * 4u;
+        const uint8_t kr = key[0], kg = key[1], kb = key[2];
+        for (int32_t i = 0; i < w * h; i++) {
+            uint8_t *p = pixels + (size_t)i * 4u;
+            if (p[0] == kr && p[1] == kg && p[2] == kb) p[3] = 0;
+        }
+    }
+
+    const uint32_t pageIndex = x360AllocDynamicPage(r);
+    if (pageIndex == UINT32_MAX) {
+        free(pixels);
+        return -1;
+    }
+    X360Page *page = &r->pages[pageIndex];
+    const NTSTATUS status = xsdk_texture_create(
+        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, true);
+    if (!NT_SUCCESS(status)) {
+        free(pixels);
+        logWarn("X360: sprite_create_from_surface texture creation failed: 0x%08X\n", (unsigned)status);
+        return -1;
+    }
+    xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
+    xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
+    free(pixels);
+
+    page->loaded = true;
+    page->failed = false;
+    page->width = w;
+    page->height = h;
+    page->pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
+
+    const int32_t tpagIndex = x360AllocTpagSlot(r);
+    if (tpagIndex < 0) {
+        xsdk_texture_free(&page->texture);
+        page->loaded = false;
+        return -1;
+    }
+    TexturePageItem *tpag = &dw->tpag.items[tpagIndex];
+    tpag->present = true;
+    tpag->sourceX = 0;
+    tpag->sourceY = 0;
+    tpag->sourceWidth = (uint16_t)w;
+    tpag->sourceHeight = (uint16_t)h;
+    tpag->targetX = 0;
+    tpag->targetY = 0;
+    tpag->targetWidth = (uint16_t)w;
+    tpag->targetHeight = (uint16_t)h;
+    tpag->boundingWidth = (uint16_t)w;
+    tpag->boundingHeight = (uint16_t)h;
+    tpag->texturePageId = (int16_t)pageIndex;
+
+    const uint32_t spriteIndex = DataWin_allocSpriteSlot(dw, r->originalSpriteCount);
+    Sprite *sprite = &dw->sprt.sprites[spriteIndex];
+    // DataWin_allocSpriteSlot sets a "__newsprite<N>" name; leave it so asset_get_index can find it.
+    sprite->width = (uint32_t)w;
+    sprite->height = (uint32_t)h;
+    sprite->originX = xorig;
+    sprite->originY = yorig;
+    sprite->smooth = smooth;
+    sprite->textureCount = 1;
+    sprite->tpagIndices = (int32_t *)safeMalloc(sizeof(int32_t));
+    sprite->tpagIndices[0] = tpagIndex;
+    sprite->maskCount = 0;
+    sprite->masks = NULL;
+
+    logInfo("X360: created sprite %u (%dx%d) from surface %d at (%d,%d) on page %u\n",
+        spriteIndex, w, h, surfaceID, x, y, pageIndex);
+    return (int32_t)spriteIndex;
+}
+
+static void x360DeleteSprite(Renderer *renderer, int32_t spriteIndex) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    DataWin *dw = renderer->dataWin;
+    if (dw == NULL) return;
+    if (spriteIndex < 0 || (uint32_t)spriteIndex >= dw->sprt.count) return;
+    if ((uint32_t)spriteIndex < r->originalSpriteCount) {
+        logWarn("X360: refusing to delete data.win sprite %d\n", spriteIndex);
+        return;
+    }
+
+    Sprite *sprite = &dw->sprt.sprites[spriteIndex];
+    if (sprite->textureCount == 0) return; // already deleted
+
+    // Drain the batch first: it may still reference a page this frees.
+    x360FlushBatch(r);
+
+    for (uint32_t i = 0; i < sprite->textureCount; i++) {
+        const int32_t tpagIndex = sprite->tpagIndices[i];
+        if (tpagIndex < 0 || (uint32_t)tpagIndex < r->originalTpagCount) continue;
+        TexturePageItem *tpag = &dw->tpag.items[tpagIndex];
+        const int32_t pageIndex = tpag->texturePageId;
+        if (pageIndex >= 0 && (uint32_t)pageIndex < r->pageCount) {
+            X360Page *page = &r->pages[pageIndex];
+            if (page->loaded) {
+                xsdk_texture_free(&page->texture);
+                page->loaded = false;
+                page->failed = false;
+                page->width = 0;
+                page->height = 0;
+            }
+        }
+        tpag->texturePageId = -1; // the TPAG slot is free for reuse
+    }
+
+    // Clear the sprite so it cannot be drawn and the slot can be reused, but keep its name: the
+    // slot stays within sprt.count and name lookups must not see a dangling pointer.
+    free(sprite->tpagIndices);
+    const char *keepName = sprite->name;
+    memset(sprite, 0, sizeof(Sprite));
+    sprite->name = keepName;
+    logInfo("X360: deleted sprite %d\n", spriteIndex);
 }
 
 static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t height) {
@@ -2473,6 +2706,7 @@ static void x360PrimitiveEnd(Renderer *renderer) {
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
     xsdk_gpu_set_texture(slot, texture, &r->samplerState);
+    x360BindExtraSamplers(r);
     xsdk_gpu_set_vertices(0, address, r->primCount * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(x360PrimitiveType(r->primType), r->primCount);
     r->primCount = 0;
@@ -2553,6 +2787,7 @@ static void x360DrawVertexBuffer(Renderer *renderer, VertexBuffer *buffer, int32
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
     xsdk_gpu_set_texture(slot, tex, &r->samplerState);
+    x360BindExtraSamplers(r);
     xsdk_gpu_set_vertices(0, address, (uint32_t)count * (uint32_t)sizeof(X360Vertex));
     xsdk_gpu_draw(x360PrimitiveType(primitive), (uint32_t)count);
 }
@@ -2741,20 +2976,21 @@ static void x360GmShadersLoad(X360Renderer *r) {
 
         if (!c.ok) break;
 
-        // gm_BaseTexture is the sprite texture the engine binds; a shader with extra samplers
-        // cannot be fed (the engine has one texture stage), so warn once.
+        // gm_BaseTexture is the sprite texture the engine binds at every draw. Its sampler index
+        // is the slot a game's texture_set_stage addresses for it; the renderer always overrides
+        // it with the draw's own texture, as GLRenderer does. A shader without gm_BaseTexture has
+        // its first sampler fed the sprite texture instead.
+        gs->baseSamplerIndex = -1;
         for (uint32_t s = 0; s < gs->samplerCount; s++) {
             if (strcmp(gs->samplers[s].name, "gm_BaseTexture") == 0) {
+                gs->baseSamplerIndex = (int32_t)s;
                 gs->baseTextureSlot = (int32_t)gs->samplers[s].fetchRegister;
                 break;
             }
         }
-        if (gs->baseTextureSlot < 0 && gs->samplerCount > 0)
+        if (gs->baseSamplerIndex < 0 && gs->samplerCount > 0) {
+            gs->baseSamplerIndex = 0;
             gs->baseTextureSlot = (int32_t)gs->samplers[0].fetchRegister;
-        if (gs->samplerCount > 1) {
-            static bool multiSamplerWarned = false;
-            x360WarnOnce(&multiSamplerWarned, "a GameMaker shader with more than one sampler "
-                "(only gm_BaseTexture is bound)");
         }
 
         if (gs->vsPushRegs > 0) gs->vsShadow = (float *)safeCalloc((size_t)gs->vsPushRegs * 4, sizeof(float));
@@ -3018,15 +3254,23 @@ static void x360TextureSetStage(Renderer *renderer, int32_t slot, uint32_t texID
         logWarn("X360: invalid texture stage %d\n", slot);
         return;
     }
+    TexturePageItem *tpag;
+    int32_t pageIndex;
+    const bool resolved = x360ResolveTextureHandle(r, texID, &tpag, &pageIndex);
     if (slot == 0) {
-        // The batched shader samples one texture; stage 0 picks it for the next flush. Resolve and
-        // flush first, so quads already queued keep the texture they were issued with.
-        TexturePageItem *tpag;
-        int32_t pageIndex;
-        const bool resolved = x360ResolveTextureHandle(r, texID, &tpag, &pageIndex);
+        // Stage 0 is the texture the batched shader samples. Resolve and flush first, so quads
+        // already queued keep the texture they were issued with.
         x360FlushBatch(r);
         r->batchPageIndex = resolved ? pageIndex : -1;
     }
+    if (slot >= X360_MAX_SAMPLERS) {
+        static bool warned = false;
+        x360WarnOnce(&warned, "texture_set_stage beyond the port's sampler slots");
+        return;
+    }
+    // A GameMaker shader with more than one sampler reads the extra ones from here at flush time;
+    // the base sampler is always overridden with the draw's own texture, as GLRenderer does.
+    r->stagePageIndex[slot] = resolved ? pageIndex : -1;
 }
 
 // ===[ Matrices, depth state, clear depth ]===
@@ -3072,6 +3316,7 @@ static RendererVtable x360Vtable;
 Renderer* X360Renderer_create(void) {
     X360Renderer *r = (X360Renderer *)safeCalloc(1, sizeof(X360Renderer));
     r->base.vtable = &x360Vtable;
+    for (int32_t i = 0; i < X360_MAX_SAMPLERS; i++) r->stagePageIndex[i] = -1;
 
     x360Vtable.init = x360Init;
     x360Vtable.destroy = x360Destroy;
