@@ -708,6 +708,10 @@ No upstream VM, parser or core renderer implementations were modified. The probe
 | `03ae0cc` | `x360: make application_surface a real surface` |
 | `ac16bd3` | `x360: point-sample the application-surface blit` |
 | `cf41f3f` | `x360: log unimplemented GameMaker functions to the title log` |
+| `779036a` | `docs: application surface (D-029), audio streaming (D-030), VM logs (D-031), depth limit (D-032)` |
+
+The row above is followed by a small commit that names itself in this table; `origin/xbox360`'s HEAD
+is that commit.
 
 The work is committed from the `/tmp/opencode/bs-src` worktree, where git is reliable (the
 workspace mount hangs on `git status`/`diff`/`commit`). The earlier work and all of the above are
