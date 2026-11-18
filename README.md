@@ -183,10 +183,13 @@ levels and the ordered smoke test, and `docs/COMPATIBILITY.md` for what is imple
 |---|---|
 | Platform startup / display (720p) | implemented; not run |
 | Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI); not run |
-| Text/fonts, surfaces, GML shaders | not implemented; each logs a one-time warning |
+| Text/fonts | implemented through the game font pipeline (D-024); not run |
+| Surfaces / render targets | implemented as eDRAM regions above the host framebuffer (D-025); not run |
+| GML shaders | unsupported (the Xenos has no runtime GLSL compiler); logs a one-time warning (D-021) |
+| `draw_vertex_buffer`, textured primitives | implemented (D-026); not run |
 | Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); not run |
 | Input | four controllers mapped; not run |
-| Video playback, keyboard/mouse | unsupported |
+| Video playback, keyboard/mouse, audio streaming | unsupported |
 
 ### Building
 

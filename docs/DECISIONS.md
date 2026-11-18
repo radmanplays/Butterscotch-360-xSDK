@@ -411,17 +411,18 @@ logged and produces no voice rather than silence or wrong audio.
 
 **Status:** Accepted (Milestone 3/4)
 
-**Decision:** Every `Renderer` entry point the Xenos backend does not implement (text/fonts,
-surfaces and surface readback, GML shaders and uniforms, `draw_vertex_buffer`, user-surface
-render targets) logs a single `X360: <feature> is not implemented yet` warning through
-`x360WarnOnce()` and then behaves as a defined failure (returns `false`/`-1`/`0`, or draws
-nothing). `x360SetRenderTarget` refuses a user surface instead of accepting it and drawing to
-eDRAM anyway.
+**Decision:** Every `Renderer` entry point the Xenos backend does not implement (GML shaders and
+uniforms; `sprite_create_from_surface`; fog; a user surface that cannot get an eDRAM region) logs a
+single `X360: <feature> is not implemented yet` warning through `x360WarnOnce()` and then behaves
+as a defined failure (returns `false`/`-1`/`0`, or draws nothing). `x360SetRenderTarget` refuses a
+user surface with no region instead of accepting it and drawing to the host framebuffer anyway.
 
 **Why:** `PORTING_SPEC.md` §5 and the project brief require unsupported features to fail
 visibly, so a title that needs them is diagnosable from the log rather than appearing to work.
 
-**Revisit if:** any of these gains a real implementation; then remove its warning.
+**Revisit if:** any of these gains a real implementation; then remove its warning. (Text/fonts,
+surfaces and surface readback, and `draw_vertex_buffer` have since been implemented; see D-024,
+D-025 and D-026.)
 
 ---
 
@@ -458,3 +459,69 @@ no voice (it does not silently fall back to `data.win`).
 **Why:** The miniaudio backend already does this, and silently substituting the main `data.win`
 for a group's audio would play the wrong sound. Undertale 1.08 keeps its audio in `data.win`
 (group 0), but other WAD16 titles use groups.
+
+---
+
+## D-024 — Text/font rendering goes through the game's real font pipeline
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** `drawText`/`drawTextColor`/`drawTextUI` mirror `GLRenderer` exactly, glyph by glyph:
+halign/valign, per-line width and kerning, the font's scale, gradient colours and per-glyph
+textured quads through the shared quad batch. A glyph's texture is addressed as a *page index*
+(the data.win `TXTR` page, a sprite font's own page, or the pseudo page `X360_PAGE_UI_FONT = -2`),
+so the same batch path draws it. The built-in UI font (used before the game supplies a font) is
+built lazily into a 512x512 POT atlas. GM 2023.2+ sprite fonts subtract `font->spriteOriginYAdjust`
+from the glyph Y. `x360BatchTexture()` resolves a page index to a texture and whether it is
+power-of-two.
+
+**Why:** The brief requires text through the actual game font/resource pipeline rather than a
+bespoke text path, so a title's fonts and colours look right and share the renderer's state.
+
+---
+
+## D-025 — A user surface owns an eDRAM region above the host framebuffer's tiles
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** A surface is a tiled `R8G8B8A8` texture (target and sample source) plus a run of
+eDRAM **colour-only** tiles above the host framebuffer's. Binding it renders into its region;
+resetting resolves the region into the texture with the resolve's clears **off** (so the contents
+survive `surface_set_target`/`surface_reset_target`) and restores the host framebuffer. The region
+is cleared once, to transparent black, on first bind. The host layout is `xsdk_gpu_set_target(w,h)`:
+depth at `[0,t)`, colour at `[t,2t)`, `t = xsdk_gpu_target_tiles(w,h)`; the tile bitmap allocator
+starts at `hostTileEnd = 2t`. Surface targets and textures are padded to a multiple of 32 (the
+resolve works in whole 8x8 blocks) and UVs divide by the padded size, so padding is never visible.
+Depth is **shared** with the host framebuffer (a documented limitation: a surface that uses depth
+testing would disturb the room's depth). `drawSurface*` sample through the pseudo page index
+`X360_PAGE_SURFACE_BASE - surfaceID` (`X360_PAGE_SURFACE_BASE = -1000`); `surface_get_texture`
+returns a handle with `X360_TEXTURE_HANDLE_SURFACE_FLAG` set. Readback/copy use
+`xsdk_texture_download_rows`/`upload_rows` after an `xsdk_gpu_fence`; `set_pixels`/`upload_pixels`
+while bound also blit the new texels back into the region.
+
+**Why:** GML surfaces must keep their pixels across target switches, and rendering them straight
+into the host framebuffer would corrupt the frame on screen. The Xenos eDRAM is only 10 MB
+(2048 tiles); the host framebuffer at 720p uses 1440 of them, leaving ~608 for surfaces, so a
+full-screen surface cannot get a region. Such a surface logs once and refuses render; its texture
+and readback still work. No silent fallback to the host framebuffer.
+
+---
+
+## D-026 — Textured primitives resolve a texture handle; legacy UVs are remapped on the CPU
+
+**Status:** Accepted (Milestone 3)
+
+**Decision:** `primitive_begin_texture` receives a texture handle
+(`sprite_get_texture`/`surface_get_texture`), not a page, so it resolves it through
+`x360ResolveTextureHandle` and keeps the resulting page index (surfaces included). When the
+caller uses legacy `d3d_*` texture coordinates, each vertex's UV (0..1 over the sprite) is remapped
+through the sprite's `tpag` sub-rect as it arrives, mirroring the GL backend's
+`uLocalUV`/`uTextureRect` shader path on the CPU instead of in the fragment shader.
+`draw_vertex_buffer` converts a caller `VertexBuffer` (position, colour read back as the native
+`0xAARRGGBB` word so the byte order is endianness-independent, texcoord) into the renderer's fixed
+vertex layout and draws it with the requested primitive and texture.
+
+**Why:** Without the handle resolution a primitive textured with a surface sampled the wrong
+texture, and without the UV remap `d3d_*` primitives sampled the whole page. The brief asks for
+vertex-buffer drawing if a title needs it; GMS 1.4 titles (Undertale included) do not, but the
+entry point now behaves correctly rather than warning.

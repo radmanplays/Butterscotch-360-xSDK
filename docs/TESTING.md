@@ -82,6 +82,8 @@ still confirms the `.xex` and platform layer load.
 | Check | Expected |
 |---|---|
 | Title graphics draw | Sprites/backgrounds/text visible and correctly positioned |
+| Text/fonts | The game's own font renders (not a fallback); colours and alignment match desktop (D-024) |
+| Surfaces | If the game uses `surface_create`/`draw_surface`, no `out of tiles` warning and the surface contents persist across `surface_set_target`/`reset` (D-025) |
 | Colours | Not washed out, not inverted, alpha correct |
 | Texture pages | No missing/white pages where the game expects art |
 | Scale/aspect | 16:9 1280x720; 4:3 letterboxes (xSDK) |
@@ -130,14 +132,19 @@ still confirms the `.xex` and platform layer load.
 These paths are not implemented. A title that uses one logs a **single** warning and renders
 without that feature. Seeing the warning is expected; a crash is not.
 
-- Text/fonts — `X360: drawText is not implemented yet` (and `drawTextColor`, `drawTextUI`).
-- Surfaces — `draw_surface`, `surface_copy`, `surface_get_pixels`, `surface_set_pixels`,
-  `surface_upload_pixels`, `surface_get_texture`, `set_render_target to a user surface`.
-- GML shaders — `GML shaders (shader_set)`.
-- `draw_vertex_buffer`.
+- GML shaders — `GML shaders (shader_set)`. The Xenos has no runtime GLSL compiler, so arbitrary
+  GameMaker shaders cannot be translated; `shaders_are_supported()` returns false.
+- Fog — tracked but not applied.
+- `sprite_create_from_surface` — returns -1.
+- A user surface that cannot get an eDRAM region (a full-screen surface, roughly) —
+  `set_render_target to a surface with no eDRAM region (out of tiles)`. Its texture and readback
+  still work.
 - Audio streaming — `createStream`/`destroyStream` are unsupported (whole-asset decode instead).
 
-If any of these appears and the game misbehaves in exactly that area, that is the documented
+Text/fonts, surfaces (create/use/free/resize/draw/copy/readback/write), textured primitives and
+`draw_vertex_buffer` are **implemented** (D-024–D-026) and must be exercised, not expected to warn.
+
+If any warning appears and the game misbehaves in exactly that area, that is the documented
 limitation, not a new bug.
 
 ## Reporting a failure

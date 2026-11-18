@@ -165,8 +165,26 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
         reloads the shader pair (a resolve drops it); `beginView` mirrors `GLCommon_beginView`
         + `VMBuiltins_applyD3DDefaultView`; `beginGUI` mirrors `GLCommon_setGuiProjection`;
         `clearScreen` is a full-target clip-space quad plus `X360_setResolveClear`.
-      - **Still stubbed and logged**: surfaces / render-target switching, `surface_get_pixels`,
-        `set_pixels`, depth/stencil surfaces, text/fonts and the GameMaker shader system.
+      - **Still stubbed and logged**: the GameMaker shader system (the Xenos has no runtime GLSL
+        compiler) and fog. Everything else below is implemented.
+- [x] Milestone 3 text/fonts (D-024): `drawText`/`drawTextColor`/`drawTextUI` mirror
+      `GLRenderer` glyph by glyph (halign/valign, per-line width, kerning, scale, gradient
+      colours) as per-glyph textured quads through the shared batch. A glyph is addressed as a
+      page index — the data.win `TXTR` page, a sprite font's page, or the pseudo page
+      `X360_PAGE_UI_FONT` — and the built-in UI font is a lazily built 512x512 POT atlas.
+- [x] Milestone 3 surfaces (D-025): each surface is a tiled `R8G8B8A8` texture plus a run of
+      eDRAM colour-only tiles above the host framebuffer's; binding renders into the region,
+      resetting resolves it into the texture with clears off (contents survive) and restores the
+      host. Tile bitmap allocator, padded targets, `create/exists/resize/free`,
+      `setRenderTarget`, `drawSurface`/`Color`/`Tiled`, `copy`/`get_pixels`/`set_pixels`/
+      `upload_pixels` (fence + download/upload rows) and the flagged texture handle are all
+      implemented. A surface with no free region logs once and refuses render (texture/readback
+      still work). Depth is shared with the host (documented limitation).
+- [x] Milestone 3 primitives/vertex buffers (D-026): `primitive_begin_texture` resolves a texture
+      handle (sprites and surfaces) instead of treating it as a page; legacy `d3d_*` UVs are
+      remapped through the sprite sub-rect on the CPU; `draw_vertex_buffer` converts a caller
+      `VertexBuffer` (position, native `0xAARRGGBB` colour, texcoord) to the fixed layout and
+      draws it with the requested primitive and texture.
 - [x] Milestone 3 shaders and build wiring: `src/xbox360/shaders/x360.{vert,frag}` (GLSL 450,
       push-constant MVP and alpha test) and `xsdk_add_shaders(butterscotch …)` in the
       `PLATFORM=xbox360` CMake branch, generated for every xbox360 build because the renderer
@@ -185,9 +203,9 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
 - [x] Renderer defect fixes (D-021): page state is stored as **indexes** and resolved on use,
       fixing a use-after-free after `x360EnsurePageCapacity` reallocates; `x360TextureSetStage`
       flushes the batch before switching page; shader and white-texture leaks are fixed with
-      per-resource ready flags; and every unimplemented entry point (text/fonts, surfaces and
-      readback, GML shaders/uniforms, `draw_vertex_buffer`, user-surface render targets) logs a
-      one-time warning and fails visibly instead of silently no-op'ing.
+      per-resource ready flags; and every still-unimplemented entry point (GML shaders/uniforms,
+      `sprite_create_from_surface`, fog, a user surface that cannot get a region) logs a one-time
+      warning and fails visibly instead of silently no-op'ing.
 - [x] Input warning fixed: `src/xbox360/x360_input.c` writes the controller GUID with
       `snprintf(slot->guid, sizeof(slot->guid), …)`; `-Wstringop-truncation` is gone.
 - [x] Test packaging: `tools/xbox360/package.sh` assembles a package (`.xex` + `run.sh` +
@@ -402,27 +420,38 @@ After the renderer fixes, the audio backend, the `loop.c` `parseAudo` gate and t
 engine was rebuilt from scratch to confirm the result is reproducible and not an artefact of an
 incremental build directory.
 
+| Artifact | Size | sha256 |
+|---|---|---|
+| `butterscotch` (ELF) | 5,216,992 bytes | `83d6958ac909443bc9df87779145dc393fbeda6df6e686eda5ab38a92f8b2e02` |
+| `butterscotch.xex` | 3,309,568 bytes | `03c0acf3adce103f1b553255814935ccc52524b532714ad5f2c2b98dc888ae6e` |
+
+### 5.12 Clean reproducible engine build — VERIFIED (2026-11-18)
+
+After the renderer fixes, the audio backend, the `loop.c` `parseAudo` gate, the input fix, text
+rendering, surfaces and the primitive/vertex-buffer work, the engine was rebuilt from scratch to
+confirm the result is reproducible and not an artefact of an incremental build directory.
+
 **Configure (fresh directory):**
 
 ```sh
-rm -rf /tmp/opencode/engine-clean
-cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-clean -G Ninja \
+rm -rf /tmp/opencode/engine-final
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final -G Ninja \
   -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DENABLE_XBOX360_RENDERER=ON \
   -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
   -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/opencode/engine-clean
+cmake --build /tmp/opencode/engine-final
 ```
 
 Result: **success, no warnings or errors**, and the outputs are **byte-identical** to the
-incremental build (`engine-clean`), which confirms reproducibility:
+incremental build, which confirms reproducibility:
 
 | Artifact | Size | sha256 |
 |---|---|---|
-| `butterscotch` (ELF) | 5,216,992 bytes | `83d6958ac909443bc9df87779145dc393fbeda6df6e686eda5ab38a92f8b2e02` |
-| `butterscotch.xex` | 3,309,568 bytes | `03c0acf3adce103f1b553255814935ccc52524b532714ad5f2c2b98dc888ae6e` |
+| `butterscotch` (ELF) | 5,217,148 bytes | `f3bbe32e66bd42e12cf4506953fff4983d2032dcdf721174e6977c53ef09f036` |
+| `butterscotch.xex` | 3,325,952 bytes | `14a40435d00717a4311fad77386645b2081a3796e0d982e53921bcfda7748c94` |
 
 The `.xex` header is `XEX2`. `xsdk_add_xex` runs `xenia_scan.py`, which reports the same 694
 skipped instructions (D-022). See `docs/TESTING.md` for the ordered smoke test to run on
@@ -435,11 +464,12 @@ hardware.
    verified; every runtime behaviour is not. The incremental rendering tests (clear/present,
    textured quad, filtering, blending, alpha test, depth, culling) are **pending an emulator
    or console** and must not be reported as passing until they have actually run.
-2. **Renderer compiles but is unverified and partially complete.** It links into the engine
-   `.xex` but has never executed. **Surfaces / render-target switching,
-   `surface_get_pixels`/`set_pixels`, depth/stencil surfaces, text/fonts and the GameMaker
-   shader system remain unimplemented**; each now logs a one-time warning and fails visibly rather
-   than silently faking a result (D-021). `ENABLE_XBOX360_RENDERER` stays opt-in.
+2. **Renderer compiles but is unverified.** It links into the engine `.xex` but has never
+   executed. Surfaces / render-target switching, `surface_get_pixels`/`set_pixels`, text/fonts
+   and `draw_vertex_buffer` are now **implemented** (D-024..D-026); the GameMaker shader system
+   and fog remain unimplemented and log a one-time warning and fail visibly rather than silently
+   faking a result (D-021). Depth/stencil *surfaces* (a surface used as a depth target) are not
+   supported. `ENABLE_XBOX360_RENDERER` stays opt-in.
 3. **Audio is implemented but unverified.** `src/audio/xbox360/` is a real mixer (D-020), not a
    stub, but it has never run, so no playback, pitch, loop or mixing behaviour is verified.
    Streaming (`audio_create_stream`) is the one unsupported path and logs.
@@ -457,9 +487,9 @@ hardware.
    alpha test → depth → culling.** Add a small self-test draw (or extend
    `tools/xbox360_probe`) that exercises each path so the result is observable rather than
    inferred.
-2. **Iterate Milestone 3** to close the remaining stubs (now that the engine builds):
-   surfaces / render-target switching and `surface_get_pixels`/`set_pixels`; then text/fonts;
-   then the GameMaker shader system (D-007). Keep changes isolated to `src/xbox360/`.
+2. **Iterate Milestone 3** to close the remaining stubs (now that the engine builds): the
+   GameMaker shader system (D-007), which the Xenos cannot support without an offline
+   GLSL-to-microcode compiler, and fog. Keep changes isolated to `src/xbox360/`.
 3. **Verify the audio backend on hardware.** It is implemented (D-020) but unrun: confirm
    output, pitch, looping, fades, group gain and simultaneous voices against the desktop build,
    and check the feeder thread starts and stops cleanly at title exit.
@@ -525,7 +555,10 @@ This session (2026-11-17, local commits on `xbox360`; **not pushed**):
 - `src/xbox360/x360_renderer.c` — defect fixes (page-index state instead of page pointers, fixing
   a use-after-free after capacity realloc; `textureSetStage` flushes before switching page;
   shader/white-texture leak fixes; user-surface render target refused) and one-time warnings on
-  every unimplemented entry point (D-021).
+  every still-unimplemented entry point (D-021).
+- `src/xbox360/x360_renderer.c` — **text/font rendering** through the game font pipeline (D-024),
+  **surfaces** as eDRAM regions with draw/copy/readback/write (D-025), and **textured primitives +
+  `draw_vertex_buffer`** (D-026).
 - `src/audio/xbox360/x360_audio_system.{h,c}` — **real** mixer, replacing the silent stub
   (D-020, D-023).
 - `src/loop.c` — `options.parseAudo` is now also set for `USE_XBOX360_AUDIO`, so the embedded
@@ -536,7 +569,7 @@ This session (2026-11-17, local commits on `xbox360`; **not pushed**):
 - `tools/xbox360/package.sh`, `tools/xbox360/run.sh`, `tools/xbox360/README.txt` — test packaging
   and a path-configurable launcher (new).
 - `.gitignore` — ignores `build-xbox360/`, `dist/`, `*.xex`, `*.elf`.
-- `docs/PORTING_STATUS.md`, `docs/COMPATIBILITY.md`, `docs/DECISIONS.md` (D-020–D-023),
+- `docs/PORTING_STATUS.md`, `docs/COMPATIBILITY.md`, `docs/DECISIONS.md` (D-020–D-026),
   `docs/BUILDING.md`, `docs/TESTING.md` (new), `README.md` — this update.
 
 No upstream VM, parser or core renderer implementations were modified. The probe build,

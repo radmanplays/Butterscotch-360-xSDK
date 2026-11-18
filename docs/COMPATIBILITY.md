@@ -18,7 +18,7 @@ on an emulator or console, so every "implemented" row below is **cross-compiled 
 |---|---|
 | Build system (`PLATFORM=xbox360`) | probe `.xex` and the full engine `.xex` **cross-compiled** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) |
 | Platform startup / display | implemented; exercised by the cross-compiled probe; engine `.xex` not yet run |
-| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI; **never run** on emulator/console; surfaces/text/fonts/shaders log a one-time warning and fail (D-021) |
+| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI, text/fonts (D-024), surfaces (D-025), textured primitives and `draw_vertex_buffer` (D-026); **never run** on emulator/console; GML shaders and fog log a one-time warning and fail (D-021) |
 | Audio backend | real mixer implemented (`src/audio/xbox360/`): Ogg Vorbis + WAV decode, resampling, gain/pitch/pan/fades, 6-channel 48 kHz output on an xSDK feeder thread (D-020); **cross-compiled, never run** |
 | Input | four-controller mapping implemented; not console-tested |
 | Game loading / VM | upstream code retained; not yet run on console |
@@ -61,21 +61,21 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 | Nine-slice sprites | implemented via `drawSpritePart` defaults | 4 |
 | Tiles and tilemaps | implemented via `drawSpritePart` defaults | 4 |
 | Room backgrounds | implemented (same path) | 4 |
-| Fonts and text | stub; logs once (`x360WarnOnce`) | 4 |
+| Fonts and text | implemented through the game font pipeline (D-024) | 4 |
 | Blending modes and alpha | implemented (cross-compiled; unrun) | 4 |
 | Alpha test | implemented in the fragment shader | 4 |
 | Colour write mask | implemented (cross-compiled; unrun) | 4 |
-| Primitives (points/lines/triangles) | implemented (cross-compiled; unrun) | 4 |
-| Vertex buffers (`drawVertexBuffer`) | stub; logs once | 4 |
-| Surfaces (create/use/free/resize) | bookkeeping only, no GPU storage; logs once | 4 |
+| Primitives (points/lines/triangles) | implemented, textured handles resolved, legacy UVs remapped (D-026) | 4 |
+| Vertex buffers (`drawVertexBuffer`) | implemented (D-026) | 4 |
+| Surfaces (create/use/free/resize) | implemented as eDRAM regions above the host framebuffer (D-025) | 4 |
 | Application surface | accepted as the eDRAM target | 4 |
-| `surface_get_pixels` / `set_pixels` | stub; returns false, logs once | 4 |
-| `drawSurface` / `surfaceCopy` | stub; logs once | 4 |
-| User-surface render target | refused (returns false) and logs once, rather than drawing to eDRAM | 4 |
+| `surface_get_pixels` / `set_pixels` | implemented via texture download/upload (D-025) | 4 |
+| `drawSurface` / `surfaceCopy` | implemented (D-025) | 4 |
+| User-surface render target | bound to its eDRAM region; refused (returns false) and logs once only when no region fits | 4 |
 | Viewports, scissor, cameras | implemented (cross-compiled; unrun) | 4 |
 | GUI layer | implemented (cross-compiled; unrun) | 4 |
-| Depth state / 3D | depth test/write/cull implemented; depth surfaces stubbed | 4 |
-| GameMaker shaders | stub (`shadersSupported()` returns false, `shader_set` logs once; see D-007, D-021) | 4 |
+| Depth state / 3D | depth test/write/cull implemented; depth surfaces not supported; a user surface shares the host depth | 4 |
+| GameMaker shaders | unsupported (`shadersSupported()` returns false, `shader_set` logs once; see D-007, D-021) | 4 |
 | Fog | state tracked only, not applied | 4 |
 | MRT / render-to-texture chains | not implemented | 4+ |
 
@@ -147,8 +147,13 @@ below is verified on an emulator or console.
   heavily on custom shaders must be treated as unsupported until tested.
 - Video playback is disabled.
 - Keyboard/mouse-dependent games are unsupported.
-- Surfaces, text/fonts and `surface_get_pixels` are not implemented; they log a one-time warning
-  (D-021). A game that needs them will render incorrectly, visibly and diagnosably.
+- GameMaker shaders (GLSL) are unsupported: the Xenos needs precompiled microcode and has no
+  runtime GLSL compiler, so `shader_set` logs a one-time warning (D-021). Fog is likewise
+  unimplemented. A game that needs either will render incorrectly, visibly and diagnosably.
+- Surfaces, text/fonts and `surface_get_pixels`/`set_pixels` are implemented (D-024, D-025) but
+  unrun. A full-screen surface cannot get an eDRAM region (the eDRAM is 10 MB and the host
+  framebuffer already uses most of it); such a surface logs once and refuses render, though its
+  texture and readback still work. A surface shares the host's depth buffer.
 - Audio is a whole-asset mixer, not a streaming one: a very large music track is decoded to PCM
   in full at first play. Streaming (`audio_create_stream`) is not implemented and logs.
 - The old port's known 4:3 problems are not inherited by design, but the new path is
@@ -183,6 +188,7 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-17 | Clean reproducible engine build | `rm -rf /tmp/opencode/engine-clean2` then the exact configure/build in `PORTING_STATUS.md` §5.11 | **success**, no warnings, and byte-identical to the incremental build: `butterscotch.xex` sha256 `03c0acf3…` (3,309,568 B), `butterscotch` ELF 5,216,992 B sha256 `83d6958a…` |
 | 2026-11-17 | `xenia_scan` investigation | `python3 <xsdk>/tools/xenia_scan.py butterscotch.elf` (categorised) | **expected**: 694 skipped = 692 `rldic` + 2 `mcrf`; wuffs 384, box2d 8, newlib 3, engine/VM ~299 functions; a Xenia gap, not a port defect (D-022) |
 | 2026-11-17 | Test package | `tools/xbox360/package.sh /tmp/opencode/engine-clean <out>` | **success**: `butterscotch.xex` (3,309,568 B, header `XEX2`) + `run.sh` + `README.txt` |
+| 2026-11-18 | Clean reproducible engine build (text, surfaces, primitives) | `rm -rf /tmp/opencode/engine-final` then the exact configure/build in `PORTING_STATUS.md` §5.12 | **success**, no warnings, and byte-identical to the incremental build: `butterscotch.xex` sha256 `14a40435…` (3,325,952 B), `butterscotch` ELF 5,217,148 B sha256 `f3bbe32e…` |
 
 ## 9. Regression targets
 
