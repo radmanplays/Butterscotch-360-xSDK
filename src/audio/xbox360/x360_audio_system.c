@@ -1,11 +1,15 @@
 // Native Xbox 360 audio backend. See x360_audio_system.h.
 //
-// The mixer is deliberately small and allocation-free on the audio thread:
+// The mixer is deliberately small, and allocation-free on the audio thread for ordinary sounds:
 //   * playSound decodes the whole asset to 16-bit PCM on the caller's (main) thread and caches it,
 //     so the feeder thread only ever reads finished PCM.
 //   * A fixed voice pool is mixed into each 256-sample frame the kernel hands the feeder.
 //   * A critical section guards the voice pool and the decode cache; it is held for the length of
-//     one mix, which is short because no decoding or allocation happens there.
+//     one mix, which is short because no decoding or allocation happens there for a normal sound.
+//   * Streams (audio_create_stream) are the exception: a stream is far too long to decode whole, so
+//     each stream voice owns a small decoder and a window of decoded frames that the feeder refills
+//     as playback advances. That refill decodes a bounded chunk under the lock; it is the only work
+//     the feeder does beyond mixing, and it is bounded so the lock hold stays far below a frame.
 
 #include "x360_audio_system.h"
 #include "fmod/fmod.h"
@@ -37,6 +41,17 @@ enum {
     X360_AUDIO_CACHE_SLOTS = 48,
     // Instance ids start here; below it a value names a SOND index, as the other backends do.
     X360_AUDIO_INSTANCE_ID_BASE = 100000,
+    // audio_create_stream ids start here and run up to the instance base, so a stream id is still
+    // read as a "sound" by the voice selectors (which split only on the instance base) while never
+    // colliding with a SOND index.
+    X360_AUDIO_STREAM_ID_BASE = 90000,
+    X360_AUDIO_MAX_STREAMS = 32,
+    // Concurrent stream voices. Each owns a decoder and a PCM window, so this bounds the memory a
+    // title can make the mixer hold.
+    X360_AUDIO_MAX_STREAM_VOICES = 8,
+    // Source frames a stream voice keeps decoded ahead of its play position. Refilled as playback
+    // advances, so a long track never needs its whole decoded form in memory.
+    X360_STREAM_WINDOW_FRAMES = 4096,
     X360_AUDIO_FEEDER_STACK = 64 * 1024,
     X360_AUDIO_FEED_WAIT_MS = 100,
     // Decoded PCM the cache may hold before it evicts the least recently used idle entry.
@@ -79,13 +94,44 @@ typedef struct {
     float fadeTotal;
     float pan; // -1 full left .. +1 full right
     int32_t priority;
+
+    // Streaming voice (audio_create_stream). stream is -1 for a decoded voice. A stream is decoded
+    // incrementally: the decoder and the window are owned per voice because the same stream can
+    // play more than once at independent positions.
+    int32_t stream;         // index into streams[], or -1
+    stb_vorbis *vorbis;     // OGG decoder (owned), or NULL for a WAV stream
+    size_t wavPos;          // WAV byte offset of the next frame
+    int16_t *window;        // decoded frames, interleaved, owned
+    uint32_t windowStart;   // absolute source frame of window[0]
+    uint32_t windowCount;   // frames decoded into the window
 } X360Voice;
+
+// One audio_create_stream file. The encoded bytes are held for the life of the stream because the
+// Vorbis decoder reads them in place; only the small decoded window lives in the voice.
+typedef struct {
+    bool active;
+    bool isOgg;
+    char *path;        // resolved path (owned)
+    uint8_t *fileData; // whole encoded file (owned)
+    size_t fileBytes;
+    // WAV view into fileData
+    size_t wavOffset;
+    size_t wavDataSize;
+    uint32_t wavFrameBytes;
+    uint16_t wavFormat;
+    uint16_t wavBits;
+    uint32_t channels;
+    uint32_t sampleRate;
+    uint32_t totalFrames;
+    float lengthSeconds;
+} X360Stream;
 
 struct X360AudioSystem {
     AudioSystem base; // must stay first
 
     X360Voice voices[X360_AUDIO_MAX_VOICES];
     X360Decoded decoded[X360_AUDIO_CACHE_SLOTS];
+    X360Stream streams[X360_AUDIO_MAX_STREAMS];
     size_t cacheBytes;
 
     FileSystem *fileSystem;
@@ -159,12 +205,37 @@ static bool x360WavHeader(const uint8_t *data, size_t bytes, uint16_t *outFormat
     return true;
 }
 
+// Converts one sample of a WAV data chunk to 16-bit PCM. Shared by the whole-asset decoder and
+// the streaming WAV path.
+static int16_t x360WavSample(uint16_t format, uint16_t bits, const uint8_t *s) {
+    if (format == 1 && bits == 16) return (int16_t)readU16le(s);
+    if (format == 1 && bits == 8) return (int16_t)(((int32_t)s[0] - 128) << 8);
+    if (format == 1 && bits == 24) {
+        int32_t v = (int32_t)(s[0] | (s[1] << 8) | (s[2] << 16));
+        if (v & 0x800000) v -= 0x1000000;
+        return (int16_t)(v >> 8);
+    }
+    if (format == 1 && bits == 32) return (int16_t)(readU32le(s) >> 16);
+    if (format == 3 && bits == 32) {
+        const uint32_t raw = readU32le(s);
+        float f;
+        memcpy(&f, &raw, sizeof(f));
+        if (f > 1.0f) f = 1.0f;
+        else if (f < -1.0f) f = -1.0f;
+        return (int16_t)(int32_t)(f * 32767.0f);
+    }
+    return 0;
+}
+
 static bool x360DecodeWav(const uint8_t *data, size_t bytes, int16_t **outPcm, uint32_t *outFrames,
     uint32_t *outChannels, uint32_t *outRate) {
     uint16_t format = 0, channels = 0, bits = 0;
     uint32_t rate = 0;
     size_t dataOffset = 0, dataSize = 0;
     if (!x360WavHeader(data, bytes, &format, &channels, &rate, &bits, &dataOffset, &dataSize)) return false;
+    if (!((format == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) ||
+          (format == 3 && bits == 32)))
+        return false;
 
     const uint32_t bytesPerSample = (uint32_t)(bits / 8);
     if (bytesPerSample == 0) return false;
@@ -175,29 +246,7 @@ static bool x360DecodeWav(const uint8_t *data, size_t bytes, int16_t **outPcm, u
     int16_t *pcm = (int16_t *)safeMalloc((size_t)frames * channels * sizeof(int16_t));
     const uint8_t *s = data + dataOffset;
     for (uint32_t i = 0; i < frames * channels; i++) {
-        int32_t value;
-        if (format == 1 && bits == 16) {
-            value = (int16_t)readU16le(s);
-        } else if (format == 1 && bits == 8) {
-            value = ((int32_t)s[0] - 128) << 8;
-        } else if (format == 1 && bits == 24) {
-            int32_t v = (int32_t)(s[0] | (s[1] << 8) | (s[2] << 16));
-            if (v & 0x800000) v -= 0x1000000;
-            value = v >> 8;
-        } else if (format == 1 && bits == 32) {
-            value = (int16_t)(readU32le(s) >> 16);
-        } else if (format == 3 && bits == 32) {
-            const uint32_t raw = readU32le(s);
-            float f;
-            memcpy(&f, &raw, sizeof(f));
-            if (f > 1.0f) f = 1.0f;
-            else if (f < -1.0f) f = -1.0f;
-            value = (int32_t)(f * 32767.0f);
-        } else {
-            free(pcm);
-            return false;
-        }
-        pcm[i] = (int16_t)value;
+        pcm[i] = x360WavSample(format, bits, s);
         s += bytesPerSample;
     }
 
@@ -379,6 +428,8 @@ static int32_t x360InsertDecodedLocked(X360AudioSystem *a, bool isEncoded, int32
 
 // ===[ Voice pool ]===
 
+static void x360ReleaseVoice(X360AudioSystem *a, X360Voice *v);
+
 static void x360ReleaseVoiceDecoded(X360AudioSystem *a, X360Voice *v) {
     if (v->decoded >= 0 && (uint32_t)v->decoded < X360_AUDIO_CACHE_SLOTS) {
         X360Decoded *d = &a->decoded[v->decoded];
@@ -394,7 +445,7 @@ static X360Voice *x360AllocVoiceLocked(X360AudioSystem *a) {
         if (!a->voices[i].active) return &a->voices[i];
         if (best == NULL || a->voices[i].priority < best->priority) best = &a->voices[i];
     }
-    if (best != NULL) x360ReleaseVoiceDecoded(a, best);
+    if (best != NULL) x360ReleaseVoice(a, best);
     return best;
 }
 
@@ -423,6 +474,171 @@ static void x360ForEachVoice(X360AudioSystem *a, int32_t soundOrInstance, X360Vo
     }
 }
 
+// ===[ Streaming (audio_create_stream) ]===
+//
+// A stream is decoded on demand: the voice keeps a window of X360_STREAM_WINDOW_FRAMES source
+// frames decoded ahead of its play position, refilled from its own decoder as playback advances.
+// Only this small window (plus the encoded file, which is compressed) is held, so a long track
+// never needs its whole decoded form in memory. The decoder and window are per voice because the
+// same stream may play more than once at independent positions.
+
+static void x360ReleaseVoiceStream(X360AudioSystem *a, X360Voice *v) {
+    (void)a;
+    if (v->vorbis != NULL) {
+        stb_vorbis_close(v->vorbis);
+        v->vorbis = NULL;
+    }
+    free(v->window);
+    v->window = NULL;
+    v->windowStart = 0;
+    v->windowCount = 0;
+    v->stream = -1;
+    v->active = false;
+}
+
+// Releases whatever a voice is playing and marks it free. The single place a voice's decoder or
+// cache reference is dropped.
+static void x360ReleaseVoice(X360AudioSystem *a, X360Voice *v) {
+    if (v->stream >= 0) {
+        x360ReleaseVoiceStream(a, v);
+        return;
+    }
+    x360ReleaseVoiceDecoded(a, v);
+    v->active = false;
+}
+
+// Moves a voice's decoder to `frame`. Vorbis seeking lands on the page before the frame and decodes
+// forward, so it is exact but not free; it is only used on a jump (a seek, or a loop wrap).
+static bool x360StreamSeekDecoder(X360Stream *st, X360Voice *v, uint32_t frame) {
+    if (st->isOgg) {
+        if (v->vorbis == NULL) return false;
+        return stb_vorbis_seek(v->vorbis, frame) != 0;
+    }
+    size_t offset = (size_t)frame * st->wavFrameBytes;
+    if (offset > st->wavDataSize) offset = st->wavDataSize;
+    v->wavPos = offset;
+    return true;
+}
+
+// Decodes up to `frames` source frames into `out` (interleaved). Returns how many it produced; 0
+// means the decoder is at the end.
+static uint32_t x360StreamDecode(X360Stream *st, X360Voice *v, int16_t *out, uint32_t frames) {
+    if (st->isOgg) {
+        if (v->vorbis == NULL) return 0;
+        const int got = stb_vorbis_get_samples_short_interleaved(
+            v->vorbis, (int)st->channels, out, (int)(frames * st->channels));
+        return got > 0 ? (uint32_t)got : 0;
+    }
+
+    const uint8_t *base = st->fileData + st->wavOffset;
+    const uint32_t bytesPerSample = (uint32_t)(st->wavBits / 8);
+    uint32_t produced = 0;
+    while (produced < frames && v->wavPos + st->wavFrameBytes <= st->wavDataSize) {
+        const uint8_t *src = base + v->wavPos;
+        for (uint32_t c = 0; c < st->channels; c++)
+            out[(size_t)produced * st->channels + c] = x360WavSample(st->wavFormat, st->wavBits,
+                src + (size_t)c * bytesPerSample);
+        v->wavPos += st->wavFrameBytes;
+        produced++;
+    }
+    return produced;
+}
+
+// Ensures the window covers at least `need` frames starting at the voice's current position,
+// repositioning the decoder first if the position left the window. Returns false only when no
+// frame at all is available (the end of a non-looping stream).
+static bool x360StreamFill(X360AudioSystem *a, X360Voice *v, uint32_t need) {
+    X360Stream *st = &a->streams[v->stream];
+    if (v->window == NULL || st->channels == 0) return false;
+    if (need > X360_STREAM_WINDOW_FRAMES) need = X360_STREAM_WINDOW_FRAMES;
+
+    const uint32_t want = (uint32_t)v->position;
+    const uint32_t end = v->windowStart + v->windowCount;
+    if (want < v->windowStart || want > end) {
+        // A jump (a seek or a loop wrap): move the decoder, then decode from there.
+        if (!x360StreamSeekDecoder(st, v, want)) return false;
+        v->windowStart = want;
+        v->windowCount = 0;
+    } else if (want > v->windowStart) {
+        // Drop the frames already consumed so the window starts at the play position.
+        const uint32_t drop = want - v->windowStart;
+        memmove(v->window, v->window + (size_t)drop * st->channels,
+            (size_t)(v->windowCount - drop) * st->channels * sizeof(int16_t));
+        v->windowStart = want;
+        v->windowCount -= drop;
+    }
+
+    while (v->windowCount < need) {
+        const uint32_t room = X360_STREAM_WINDOW_FRAMES - v->windowCount;
+        if (room == 0) break;
+        const uint32_t got = x360StreamDecode(st, v, v->window + (size_t)v->windowCount * st->channels, room);
+        if (got == 0) break;
+        v->windowCount += got;
+    }
+    return v->windowCount >= 1;
+}
+
+// Mixes one stream voice. Reads only from the window; decoding happens here, on the feeder thread,
+// in bounded chunks (unlike a whole-asset decode, which is done off the lock on the main thread).
+static void x360MixStreamVoice(X360AudioSystem *a, X360Voice *v, float *out, uint32_t samples) {
+    X360Stream *st = &a->streams[v->stream];
+    if (!st->active || st->totalFrames == 0) {
+        x360ReleaseVoiceStream(a, v);
+        return;
+    }
+
+    const float groupGain = AudioSystem_getGroupGain(&a->base, v->groupIndex);
+    const float gain = v->gain * groupGain * a->masterGain;
+    const float pan = v->pan;
+    const float leftGain = gain * (pan <= 0.0f ? 1.0f : 1.0f - pan);
+    const float rightGain = gain * (pan >= 0.0f ? 1.0f : 1.0f + pan);
+    const double step = v->rateRatio * (double)v->pitch;
+    const uint32_t channels = st->channels;
+
+    for (uint32_t s = 0; s < samples; s++) {
+        uint32_t i0 = (uint32_t)v->position;
+        if (i0 < v->windowStart || i0 >= v->windowStart + v->windowCount) {
+            if (!x360StreamFill(a, v, 2)) {
+                x360ReleaseVoiceStream(a, v);
+                return;
+            }
+            i0 = (uint32_t)v->position;
+        }
+        const uint32_t i0w = i0 - v->windowStart;
+        const bool haveNext = (i0w + 1 < v->windowCount);
+        const uint32_t i1w = haveNext ? i0w + 1 : i0w;
+        const float frac = haveNext ? (float)(v->position - (double)i0) : 0.0f;
+
+        float l, r;
+        if (channels >= 2) {
+            const float a0 = v->window[(size_t)i0w * 2 + 0];
+            const float a1 = v->window[(size_t)i1w * 2 + 0];
+            const float b0 = v->window[(size_t)i0w * 2 + 1];
+            const float b1 = v->window[(size_t)i1w * 2 + 1];
+            l = (a0 + (a1 - a0) * frac) * (1.0f / 32768.0f);
+            r = (b0 + (b1 - b0) * frac) * (1.0f / 32768.0f);
+        } else {
+            const float a0 = v->window[i0w];
+            const float a1 = v->window[i1w];
+            l = r = (a0 + (a1 - a0) * frac) * (1.0f / 32768.0f);
+        }
+
+        out[XSDK_AUDIO_FRONT_LEFT * samples + s] += l * leftGain;
+        out[XSDK_AUDIO_FRONT_RIGHT * samples + s] += r * rightGain;
+
+        v->position += step;
+        if (v->position >= (double)st->totalFrames) {
+            if (v->loop) {
+                // Wrap; the next fill sees the position jump and seeks the decoder back.
+                v->position = fmod(v->position, (double)st->totalFrames);
+            } else {
+                x360ReleaseVoiceStream(a, v);
+                return;
+            }
+        }
+    }
+}
+
 // ===[ Mixing ]===
 
 static void x360MixFrame(X360AudioSystem *a, float *out) {
@@ -433,6 +649,11 @@ static void x360MixFrame(X360AudioSystem *a, float *out) {
     for (uint32_t v = 0; v < X360_AUDIO_MAX_VOICES; v++) {
         X360Voice *voice = &a->voices[v];
         if (!voice->active || voice->paused) continue;
+
+        if (voice->stream >= 0) {
+            x360MixStreamVoice(a, voice, out, samples);
+            continue;
+        }
 
         const X360Decoded *dec = &a->decoded[voice->decoded];
         if (!dec->used || dec->pcm == NULL || dec->frames == 0) continue;
@@ -451,8 +672,7 @@ static void x360MixFrame(X360AudioSystem *a, float *out) {
                     voice->position -= (double)dec->frames;
                 } else {
                     // Ended: drop the decode reference so the cache can evict the entry.
-                    x360ReleaseVoiceDecoded(a, voice);
-                    voice->active = false;
+                    x360ReleaseVoice(a, voice);
                     break;
                 }
             }
@@ -516,6 +736,7 @@ static void x360Init(AudioSystem *audio, DataWin *dataWin, FileSystem *fileSyste
     a->mixRate = XSDK_AUDIO_RATE_HZ;
     a->nextInstanceCounter = 0;
     for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) a->voices[i].decoded = -1;
+    for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) a->voices[i].stream = -1;
     for (uint32_t i = 0; i < X360_AUDIO_CACHE_SLOTS; i++) a->decoded[i].audioFile = -1;
     RtlInitializeCriticalSection(&a->lock);
 
@@ -557,6 +778,15 @@ static void x360Destroy(AudioSystem *audio) {
     for (uint32_t i = 0; i < X360_AUDIO_CACHE_SLOTS; i++) {
         free(a->decoded[i].pcm);
         free(a->decoded[i].pathKey);
+    }
+
+    for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) {
+        if (a->voices[i].vorbis != NULL) stb_vorbis_close(a->voices[i].vorbis);
+        free(a->voices[i].window);
+    }
+    for (uint32_t i = 0; i < X360_AUDIO_MAX_STREAMS; i++) {
+        free(a->streams[i].path);
+        free(a->streams[i].fileData);
     }
 
     Fmod_audioDestroy(audio);
@@ -638,9 +868,77 @@ static const uint8_t *x360SoundBytes(X360AudioSystem *a, int32_t soundIndex, Sou
     return NULL; // the caller reads the file by path
 }
 
+// Starts a stream. The decoder and the window are opened before the lock is taken, because both
+// are slow and the feeder thread must not wait on them; the lock is held only to place the voice.
+static int32_t x360PlayStream(X360AudioSystem *a, int32_t slot, int32_t priority, bool loop) {
+    if (slot < 0 || (uint32_t)slot >= X360_AUDIO_MAX_STREAMS || !a->streams[slot].active) {
+        logWarn("X360 audio: invalid stream %d\n", slot);
+        return -1;
+    }
+    X360Stream *st = &a->streams[slot];
+
+    stb_vorbis *vorbis = NULL;
+    if (st->isOgg) {
+        int error = 0;
+        vorbis = stb_vorbis_open_memory(st->fileData, (int)st->fileBytes, &error, NULL);
+        if (vorbis == NULL) {
+            logWarn("X360 audio: could not open stream %d ('%s') (error %d)\n", slot,
+                st->path != NULL ? st->path : "?", error);
+            return -1;
+        }
+    }
+    int16_t *window = (int16_t *)safeMalloc(
+        (size_t)X360_STREAM_WINDOW_FRAMES * st->channels * sizeof(int16_t));
+
+    RtlEnterCriticalSection(&a->lock);
+    uint32_t streamVoices = 0;
+    for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++)
+        if (a->voices[i].active && a->voices[i].stream >= 0) streamVoices++;
+    X360Voice *voice = (streamVoices >= X360_AUDIO_MAX_STREAM_VOICES) ? NULL : x360AllocVoiceLocked(a);
+    int32_t instanceId = -1;
+    if (voice != NULL) {
+        voice->active = true;
+        voice->stream = slot;
+        voice->decoded = -1;
+        voice->vorbis = vorbis;
+        voice->wavPos = 0;
+        voice->window = window;
+        voice->windowStart = 0;
+        voice->windowCount = 0;
+        voice->soundIndex = X360_AUDIO_STREAM_ID_BASE + slot;
+        voice->groupIndex = 0;
+        voice->position = 0.0;
+        voice->rateRatio = (double)st->sampleRate / (double)a->mixRate;
+        voice->pitch = 1.0f;
+        voice->loop = loop;
+        voice->paused = false;
+        voice->gain = 1.0f;
+        voice->startGain = 1.0f;
+        voice->targetGain = 1.0f;
+        voice->fadeRemaining = 0.0f;
+        voice->fadeTotal = 0.0f;
+        voice->pan = 0.0f;
+        voice->priority = priority;
+        voice->instanceId = X360_AUDIO_INSTANCE_ID_BASE + a->nextInstanceCounter++;
+        instanceId = voice->instanceId;
+    }
+    RtlLeaveCriticalSection(&a->lock);
+
+    if (instanceId < 0) {
+        if (vorbis != NULL) stb_vorbis_close(vorbis);
+        free(window);
+        logWarn("X360 audio: no free voice for stream %d\n", slot);
+    }
+    return instanceId;
+}
+
 static int32_t x360PlaySound(AudioSystem *audio, int32_t soundIndex, int32_t priority, bool loop) {
     X360AudioSystem *a = (X360AudioSystem *)audio;
     if (!a->opened) return -1;
+
+    // A stream id is not a SOND index; it names an audio_create_stream slot.
+    if (soundIndex >= X360_AUDIO_STREAM_ID_BASE && soundIndex < X360_AUDIO_INSTANCE_ID_BASE)
+        return x360PlayStream(a, soundIndex - X360_AUDIO_STREAM_ID_BASE, priority, loop);
 
     DataWin *dw = audio->dw;
     if (dw == NULL || soundIndex < 0 || (uint32_t)soundIndex >= dw->sond.count) return -1;
@@ -805,8 +1103,7 @@ static int32_t x360PlayEncoded(AudioSystem *audio, const uint8_t *data, size_t b
 }
 
 static void x360StopVoice(X360AudioSystem *a, X360Voice *v, MAYBE_UNUSED void *user) {
-    x360ReleaseVoiceDecoded(a, v);
-    v->active = false;
+    x360ReleaseVoice(a, v);
 }
 
 static void x360StopSound(AudioSystem *audio, int32_t soundOrInstance) {
@@ -822,8 +1119,7 @@ static void x360StopAll(AudioSystem *audio) {
     for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) {
         X360Voice *v = &a->voices[i];
         if (!v->active) continue;
-        x360ReleaseVoiceDecoded(a, v);
-        v->active = false;
+        x360ReleaseVoice(a, v);
     }
     RtlLeaveCriticalSection(&a->lock);
 }
@@ -976,6 +1272,26 @@ static float x360GetSoundPitch(AudioSystem *audio, int32_t soundOrInstance) {
     return pitch;
 }
 
+// The sample rate of whatever a voice plays: its stream, or its decoded cache entry.
+static uint32_t x360VoiceRate(X360AudioSystem *a, const X360Voice *v) {
+    if (v->stream >= 0) return a->streams[v->stream].sampleRate;
+    if (v->decoded >= 0) return a->decoded[v->decoded].sampleRate;
+    return 0;
+}
+
+// The total length in seconds of whatever a voice plays.
+static float x360VoiceLengthSeconds(X360AudioSystem *a, const X360Voice *v) {
+    if (v->stream >= 0) {
+        const X360Stream *st = &a->streams[v->stream];
+        return st->sampleRate > 0 ? (float)st->totalFrames / (float)st->sampleRate : 0.0f;
+    }
+    if (v->decoded >= 0) {
+        const X360Decoded *d = &a->decoded[v->decoded];
+        return d->sampleRate > 0 ? (float)d->frames / (float)d->sampleRate : 0.0f;
+    }
+    return 0.0f;
+}
+
 static float x360GetTrackPosition(AudioSystem *audio, int32_t soundOrInstance) {
     X360AudioSystem *a = (X360AudioSystem *)audio;
     float seconds = 0.0f;
@@ -985,8 +1301,8 @@ static float x360GetTrackPosition(AudioSystem *audio, int32_t soundOrInstance) {
         if (!v->active) continue;
         if ((soundOrInstance >= X360_AUDIO_INSTANCE_ID_BASE && v->instanceId == soundOrInstance) ||
             (soundOrInstance < X360_AUDIO_INSTANCE_ID_BASE && v->soundIndex == soundOrInstance)) {
-            const X360Decoded *d = &a->decoded[v->decoded];
-            if (d->sampleRate > 0) seconds = (float)(v->position / (double)d->sampleRate);
+            const uint32_t rate = x360VoiceRate(a, v);
+            if (rate > 0) seconds = (float)(v->position / (double)rate);
             break;
         }
     }
@@ -1002,11 +1318,23 @@ static void x360SetTrackPosition(AudioSystem *audio, int32_t soundOrInstance, fl
         if (!v->active) continue;
         if ((soundOrInstance >= X360_AUDIO_INSTANCE_ID_BASE && v->instanceId == soundOrInstance) ||
             (soundOrInstance < X360_AUDIO_INSTANCE_ID_BASE && v->soundIndex == soundOrInstance)) {
-            const X360Decoded *d = &a->decoded[v->decoded];
-            double frame = (double)positionSeconds * (double)d->sampleRate;
-            if (frame < 0.0) frame = 0.0;
-            if (frame >= (double)d->frames) frame = (double)d->frames;
-            v->position = frame;
+            if (v->stream >= 0) {
+                X360Stream *st = &a->streams[v->stream];
+                double frame = (double)positionSeconds * (double)st->sampleRate;
+                if (frame < 0.0) frame = 0.0;
+                if (st->totalFrames > 0 && frame >= (double)st->totalFrames) frame = (double)st->totalFrames;
+                v->position = frame;
+                // Move the decoder now and empty the window, so the next fill starts at `frame`.
+                x360StreamSeekDecoder(st, v, (uint32_t)frame);
+                v->windowStart = (uint32_t)frame;
+                v->windowCount = 0;
+            } else {
+                const X360Decoded *d = &a->decoded[v->decoded];
+                double frame = (double)positionSeconds * (double)d->sampleRate;
+                if (frame < 0.0) frame = 0.0;
+                if (frame >= (double)d->frames) frame = (double)d->frames;
+                v->position = frame;
+            }
             break;
         }
     }
@@ -1016,6 +1344,14 @@ static void x360SetTrackPosition(AudioSystem *audio, int32_t soundOrInstance, fl
 static float x360GetSoundLength(AudioSystem *audio, int32_t soundOrInstance) {
     X360AudioSystem *a = (X360AudioSystem *)audio;
 
+    // A stream names an audio_create_stream slot, which knows its length without playing.
+    if (soundOrInstance >= X360_AUDIO_STREAM_ID_BASE && soundOrInstance < X360_AUDIO_INSTANCE_ID_BASE) {
+        const int32_t slot = soundOrInstance - X360_AUDIO_STREAM_ID_BASE;
+        if (slot >= 0 && (uint32_t)slot < X360_AUDIO_MAX_STREAMS && a->streams[slot].active)
+            return a->streams[slot].lengthSeconds;
+        return 0.0f;
+    }
+
     // An active voice knows its length exactly.
     RtlEnterCriticalSection(&a->lock);
     for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) {
@@ -1023,8 +1359,7 @@ static float x360GetSoundLength(AudioSystem *audio, int32_t soundOrInstance) {
         if (!v->active) continue;
         if ((soundOrInstance >= X360_AUDIO_INSTANCE_ID_BASE && v->instanceId == soundOrInstance) ||
             (soundOrInstance < X360_AUDIO_INSTANCE_ID_BASE && v->soundIndex == soundOrInstance)) {
-            const X360Decoded *d = &a->decoded[v->decoded];
-            const float seconds = d->sampleRate > 0 ? (float)d->frames / (float)d->sampleRate : 0.0f;
+            const float seconds = x360VoiceLengthSeconds(a, v);
             RtlLeaveCriticalSection(&a->lock);
             return seconds;
         }
@@ -1114,12 +1449,130 @@ static bool x360GroupIsLoaded(AudioSystem *audio, int32_t groupIndex) {
     return groupIndex >= 0 && arrlen(audio->audioGroups) > groupIndex;
 }
 
-static int32_t x360CreateStream(MAYBE_UNUSED AudioSystem *audio, MAYBE_UNUSED const char *filename) {
-    logWarn("X360 audio: createStream is not implemented\n");
-    return -1;
+// audio_create_stream: opens a file as a stream. The encoded bytes are read now (the Vorbis
+// decoder reads them in place) and the header is probed for the format and length; decoding is
+// deferred to playback, one window at a time.
+static int32_t x360CreateStream(AudioSystem *audio, const char *filename) {
+    X360AudioSystem *a = (X360AudioSystem *)audio;
+    if (filename == NULL || filename[0] == '\0' || a->fileSystem == NULL) return -1;
+
+    int32_t slot = -1;
+    for (uint32_t i = 0; i < X360_AUDIO_MAX_STREAMS; i++)
+        if (!a->streams[i].active) { slot = (int32_t)i; break; }
+    if (slot < 0) {
+        logWarn("X360 audio: no free stream slots for '%s'\n", filename);
+        return -1;
+    }
+
+    char *resolved = a->fileSystem->vtable->resolvePath(a->fileSystem, filename);
+    if (resolved == NULL) {
+        logWarn("X360 audio: could not resolve stream '%s'\n", filename);
+        return -1;
+    }
+    uint8_t *data = NULL;
+    int32_t size = 0;
+    if (!a->fileSystem->vtable->readFileBinary(a->fileSystem, resolved, &data, &size) || data == NULL || size < 4) {
+        logWarn("X360 audio: could not read stream '%s'\n", filename);
+        free(resolved);
+        free(data);
+        return -1;
+    }
+
+    X360Stream st;
+    memset(&st, 0, sizeof(st));
+    st.path = resolved;
+    st.fileData = data;
+    st.fileBytes = (size_t)size;
+
+    if (memcmp(data, "OggS", 4) == 0) {
+        int error = 0;
+        stb_vorbis *v = stb_vorbis_open_memory(data, size, &error, NULL);
+        if (v == NULL) {
+            logWarn("X360 audio: stream '%s' is not decodable Ogg Vorbis (error %d)\n", filename, error);
+            free(resolved);
+            free(data);
+            return -1;
+        }
+        const stb_vorbis_info info = stb_vorbis_get_info(v);
+        st.isOgg = true;
+        st.channels = (uint32_t)info.channels;
+        st.sampleRate = (uint32_t)info.sample_rate;
+        st.totalFrames = stb_vorbis_stream_length_in_samples(v);
+        stb_vorbis_close(v);
+        if (st.totalFrames == 0) {
+            // The header had no usable length; count once by decoding. Rare, and only here.
+            int16_t *pcm = NULL;
+            uint32_t frames = 0, ch = 0, rate = 0;
+            if (x360DecodeOgg(data, (size_t)size, &pcm, &frames, &ch, &rate)) {
+                st.totalFrames = frames;
+                free(pcm);
+            }
+        }
+    } else if (memcmp(data, "RIFF", 4) == 0) {
+        uint16_t format = 0, channels = 0, bits = 0;
+        uint32_t rate = 0;
+        size_t dataOffset = 0, dataSize = 0;
+        if (!x360WavHeader(data, (size_t)size, &format, &channels, &rate, &bits, &dataOffset, &dataSize)) {
+            logWarn("X360 audio: stream '%s' is not a readable WAV file\n", filename);
+            free(resolved);
+            free(data);
+            return -1;
+        }
+        st.isOgg = false;
+        st.wavFormat = format;
+        st.wavBits = bits;
+        st.wavOffset = dataOffset;
+        st.wavDataSize = dataSize;
+        st.wavFrameBytes = (uint32_t)(bits / 8) * channels;
+        st.channels = channels;
+        st.sampleRate = rate;
+        st.totalFrames = st.wavFrameBytes > 0 ? (uint32_t)(dataSize / st.wavFrameBytes) : 0;
+    } else {
+        logWarn("X360 audio: stream '%s' is neither Ogg Vorbis nor WAV\n", filename);
+        free(resolved);
+        free(data);
+        return -1;
+    }
+
+    if (st.channels == 0 || st.sampleRate == 0 || st.totalFrames == 0) {
+        logWarn("X360 audio: stream '%s' has no decodable audio\n", filename);
+        free(resolved);
+        free(data);
+        return -1;
+    }
+    st.lengthSeconds = (float)st.totalFrames / (float)st.sampleRate;
+    st.active = true;
+    a->streams[slot] = st;
+
+    const int32_t streamIndex = X360_AUDIO_STREAM_ID_BASE + slot;
+    logInfo("X360 audio: created stream %d for '%s' (%.1fs)\n", streamIndex, filename, st.lengthSeconds);
+    return streamIndex;
 }
 
-static bool x360DestroyStream(MAYBE_UNUSED AudioSystem *audio, MAYBE_UNUSED int32_t streamIndex) { return false; }
+static bool x360DestroyStream(AudioSystem *audio, int32_t streamIndex) {
+    X360AudioSystem *a = (X360AudioSystem *)audio;
+    if (streamIndex < X360_AUDIO_STREAM_ID_BASE || streamIndex >= X360_AUDIO_INSTANCE_ID_BASE) {
+        logWarn("X360 audio: invalid stream index %d for destroy\n", streamIndex);
+        return false;
+    }
+    const int32_t slot = streamIndex - X360_AUDIO_STREAM_ID_BASE;
+    if (slot < 0 || (uint32_t)slot >= X360_AUDIO_MAX_STREAMS || !a->streams[slot].active) return false;
+
+    RtlEnterCriticalSection(&a->lock);
+    // Stop every voice playing this stream, so no decoder is left reading the bytes being freed.
+    for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) {
+        X360Voice *v = &a->voices[i];
+        if (v->active && v->stream == slot) x360ReleaseVoiceStream(a, v);
+    }
+    X360Stream *st = &a->streams[slot];
+    free(st->path);
+    free(st->fileData);
+    memset(st, 0, sizeof(*st));
+    RtlLeaveCriticalSection(&a->lock);
+
+    logInfo("X360 audio: destroyed stream %d\n", streamIndex);
+    return true;
+}
 
 static AudioSystemVtable x360Vtable;
 
