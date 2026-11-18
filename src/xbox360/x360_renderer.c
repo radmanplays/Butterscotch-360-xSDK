@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "data_win.h"
+#include "default_font/default_font.h"
 #include "file_system.h"
 #include "image_decoder.h"
 #include "log.h"
@@ -14,6 +15,7 @@
 #include "platformdefs.h"
 #include "renderer.h"
 #include "runner.h"
+#include "text_utils.h"
 #include "utils.h"
 #include "vm_builtins.h"
 #include "x360_platform.h"
@@ -41,7 +43,7 @@
 // Known gaps, all logged at the call site:
 //   * Surfaces are tracked but have no GPU storage: a user surface cannot be rendered to or
 //     sampled yet, and surface_get_pixels/set_pixels are unsupported.
-//   * Text and the GML shader system are not implemented.
+//   * The GML shader system is not implemented (the Xenos runs one fixed shader pair).
 //   * Mid-frame depth clears are not possible on the Xenos without clearing colour too, so
 //     clearDepth() only changes what the frame-end resolve clears depth to.
 
@@ -71,6 +73,10 @@ enum {
 
     // Texture handles from spriteGetTexture are tpagIndex + 1 so 0 stays "no texture".
     X360_TEXTURE_HANDLE_SURFACE_FLAG = 0x80000000u,
+
+    // A pseudo page index for the embedded default UI font atlas (drawTextUI). It is not a
+    // data.win TXTR page, so it sits below every real page index (-1 is the white texture).
+    X360_PAGE_UI_FONT = -2,
 };
 
 // ===[ Texture pages ]===
@@ -105,6 +111,17 @@ typedef struct {
     XsdkSamplerState samplerState;
     uint32_t samplerFilter;
     uint32_t samplerWrap;
+
+    // The embedded default UI font (drawTextUI, and the fallback font for drawText when the
+    // game set none). Its atlas is its own texture; the synthetic Font/tpag pair give the shared
+    // text path the same shape it sees for a data.win font. The atlas is built lazily because a
+    // title that never draws text should never pay for it.
+    bool uiFontTried;
+    bool uiFontReady;
+    XsdkTexture uiFontTexture;
+    Font uiFont;
+    FontGlyph uiFontGlyphs[DEFAULTFONT_GLYPH_COUNT];
+    TexturePageItem uiFontTpag;
 
     X360Page *pages;
     uint32_t pageCount;
@@ -353,6 +370,23 @@ static X360Page *x360PageAt(X360Renderer *r, int32_t index) {
     return &r->pages[index];
 }
 
+// Resolves a page index to the texture a draw samples and whether that texture is a power of two
+// on both axes (so the sampler may wrap, as GL does). The UI font's atlas is its own texture and
+// is power of two; -1 and any invalid index fall back to the white texture.
+static const XsdkTexture *x360BatchTexture(X360Renderer *r, int32_t index, bool *outPot) {
+    if (index == X360_PAGE_UI_FONT) {
+        *outPot = true;
+        return &r->uiFontTexture;
+    }
+    X360Page *page = x360PageAt(r, index);
+    if (page != NULL) {
+        *outPot = page->pot;
+        return &page->texture;
+    }
+    *outPot = true;
+    return &r->whiteTexture;
+}
+
 // ===[ Batch ]===
 
 static void x360FlushBatch(X360Renderer *r) {
@@ -365,12 +399,12 @@ static void x360FlushBatch(X360Renderer *r) {
     const uint32_t address = x360ArenaAlloc(r, r->batchVertexCount * (uint32_t)sizeof(X360Vertex));
     x360UploadVertices(r, address, r->batchVerts, r->batchVertexCount);
 
-    X360Page *page = x360PageAt(r, r->batchPageIndex);
-    const XsdkTexture *texture = page ? &page->texture : &r->whiteTexture;
+    bool pot = true;
+    const XsdkTexture *texture = x360BatchTexture(r, r->batchPageIndex, &pot);
 
     x360SetMvp(r);
     x360ApplyAlphaTest(r);
-    x360ApplySampler(r, page ? page->pot : true);
+    x360ApplySampler(r, pot);
     x360ApplyBlend(r, false);
     x360ApplyRaster(r);
     x360ApplyDepth(r, false);
@@ -885,6 +919,7 @@ static void x360Destroy(Renderer *renderer) {
 
     // Free whatever init managed to create, even if it failed part-way (shadersReady is only set
     // once everything succeeded).
+    if (r->uiFontReady) xsdk_texture_free(&r->uiFontTexture);
     if (r->whiteTextureReady) xsdk_texture_free(&r->whiteTexture);
     if (r->fragShaderReady) xsdk_shader_free(&r->fragShader);
     if (r->vertShaderReady) xsdk_shader_free(&r->vertShader);
@@ -1073,32 +1108,298 @@ static void x360WarnOnce(bool *flag, const char *feature) {
     logWarn("X360: %s is not implemented yet\n", feature);
 }
 
-// ===[ Text (not implemented) ]===
+// ===[ Text ]===
+//
+// The text path mirrors GLRenderer's drawText: it walks the font's glyphs, honours halign/valign,
+// per-line width, kerning, gradient colours and the font's own scale, and emits one textured quad
+// per glyph through the same batch as every other draw. The only Xenos-specific part is that a
+// glyph's texture is addressed as a page index (a data.win TXTR page, a sprite-font glyph's own
+// page, or the UI font's pseudo page) rather than a GL texture id.
 
-static void x360DrawText(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text,
-    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
-    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED float lineSeparation)
-{
-    static bool warned = false;
-    x360WarnOnce(&warned, "drawText");
+// Builds the default UI font atlas and its synthetic Font/tpag pair the first time it is needed.
+static bool x360EnsureUiFont(X360Renderer *r) {
+    if (r->uiFontReady) return true;
+    if (r->uiFontTried) return false;
+    r->uiFontTried = true;
+
+    const NTSTATUS status = xsdk_texture_create(
+        &r->uiFontTexture, XSDK_FORMAT_R8G8B8A8, DEFAULTFONT_ATLAS_W, DEFAULTFONT_ATLAS_H, 1, true);
+    if (!NT_SUCCESS(status)) {
+        logWarn("X360: default UI font atlas creation failed: 0x%08X\n", (unsigned)status);
+        return false;
+    }
+
+    uint8_t *rgba = (uint8_t *)safeMalloc(DEFAULT_FONT_RGBA_BYTES);
+    if (rgba == NULL) {
+        xsdk_texture_free(&r->uiFontTexture);
+        logWarn("X360: default UI font atlas buffer allocation failed\n");
+        return false;
+    }
+    DefaultFont_writeRGBA(rgba);
+    xsdk_texture_upload(&r->uiFontTexture, 0, rgba, DEFAULTFONT_ATLAS_W * 4u);
+    xsdk_gpu_invalidate(r->uiFontTexture.address, r->uiFontTexture.size_bytes);
+    free(rgba);
+
+    DefaultFont_initialize(&r->uiFont, r->uiFontGlyphs, DEFAULT_FONT_UI);
+    memset(&r->uiFontTpag, 0, sizeof(r->uiFontTpag));
+    r->uiFontTpag.present = true;
+    r->uiFontTpag.sourceWidth = DEFAULTFONT_ATLAS_W;
+    r->uiFontTpag.sourceHeight = DEFAULTFONT_ATLAS_H;
+    r->uiFontTpag.targetWidth = DEFAULTFONT_ATLAS_W;
+    r->uiFontTpag.targetHeight = DEFAULTFONT_ATLAS_H;
+    r->uiFontTpag.texturePageId = -1;
+
+    r->uiFontReady = true;
+    logInfo("X360: default UI font atlas ready (%dx%d)\n", DEFAULTFONT_ATLAS_W, DEFAULTFONT_ATLAS_H);
+    return true;
 }
 
-static void x360DrawTextColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text,
-    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
-    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2,
-    MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation)
-{
-    static bool warned = false;
-    x360WarnOnce(&warned, "drawTextColor");
+// Resolved font state shared by every glyph of one drawText call.
+typedef struct {
+    Font *font;
+    TexturePageItem *fontTpag; // single TPAG for regular fonts (nullptr for sprite fonts)
+    int32_t pageIndex;         // the page a regular font's glyphs live on (X360_PAGE_UI_FONT for the UI font)
+    int32_t texW, texH;
+    Sprite *spriteFontSprite;  // source sprite for sprite fonts (nullptr for regular fonts)
+} X360FontState;
+
+// Resolves a font to its texture state. Returns false if the font cannot be drawn.
+static bool x360ResolveFontState(X360Renderer *r, DataWin *dw, Font *font, X360FontState *state) {
+    state->font = font;
+    state->fontTpag = NULL;
+    state->pageIndex = -1;
+    state->texW = 0;
+    state->texH = 0;
+    state->spriteFontSprite = NULL;
+
+    if (DefaultFont_isDefault(font)) {
+        if (!x360EnsureUiFont(r)) return false;
+        state->fontTpag = &r->uiFontTpag;
+        state->pageIndex = X360_PAGE_UI_FONT;
+        state->texW = DEFAULTFONT_ATLAS_W;
+        state->texH = DEFAULTFONT_ATLAS_H;
+        return true;
+    }
+
+    if (!font->isSpriteFont) {
+        const int32_t fontTpagIndex = font->tpagIndex;
+        if (fontTpagIndex < 0 || (uint32_t)fontTpagIndex >= dw->tpag.count) return false;
+        state->fontTpag = &dw->tpag.items[fontTpagIndex];
+        const int32_t pageIndex = x360LoadPage(r, state->fontTpag->texturePageId);
+        if (pageIndex < 0) return false;
+        X360Page *page = x360PageAt(r, pageIndex);
+        if (page == NULL) return false;
+        state->pageIndex = pageIndex;
+        state->texW = page->width;
+        state->texH = page->height;
+    } else if (font->spriteIndex >= 0 && dw->sprt.count > (uint32_t)font->spriteIndex) {
+        state->spriteFontSprite = &dw->sprt.sprites[font->spriteIndex];
+    }
+    return true;
 }
 
-static void x360DrawTextUI(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED const char *text,
-    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
-    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED int32_t c1, MAYBE_UNUSED int32_t c2,
-    MAYBE_UNUSED int32_t c3, MAYBE_UNUSED int32_t c4, MAYBE_UNUSED float alpha, MAYBE_UNUSED float lineSeparation)
+// Resolves one glyph's page, UVs and local position. Returns false if the glyph cannot be drawn.
+static bool x360ResolveGlyph(X360Renderer *r, DataWin *dw, X360FontState *state, FontGlyph *glyph,
+    float cursorX, float cursorY, int32_t *outPageIndex, float *outU0, float *outV0, float *outU1,
+    float *outV1, float *outLocalX0, float *outLocalY0)
 {
-    static bool warned = false;
-    x360WarnOnce(&warned, "drawTextUI");
+    Font *font = state->font;
+    if (font->isSpriteFont && state->spriteFontSprite != NULL) {
+        Sprite *sprite = state->spriteFontSprite;
+        const int32_t glyphIndex = (int32_t)(glyph - font->glyphs);
+        if (glyphIndex < 0 || glyphIndex >= (int32_t)sprite->textureCount) return false;
+
+        const int32_t tpagIdx = sprite->tpagIndices[glyphIndex];
+        if (tpagIdx < 0 || (uint32_t)tpagIdx >= dw->tpag.count) return false;
+        TexturePageItem *glyphTpag = &dw->tpag.items[tpagIdx];
+        const int32_t pageIndex = x360LoadPage(r, glyphTpag->texturePageId);
+        if (pageIndex < 0) return false;
+        X360Page *page = x360PageAt(r, pageIndex);
+        if (page == NULL || page->width <= 0 || page->height <= 0) return false;
+
+        const float tw = (float)page->width;
+        const float th = (float)page->height;
+        *outPageIndex = pageIndex;
+        *outU0 = (float)glyphTpag->sourceX / tw;
+        *outV0 = (float)glyphTpag->sourceY / th;
+        *outU1 = (float)(glyphTpag->sourceX + glyphTpag->sourceWidth) / tw;
+        *outV1 = (float)(glyphTpag->sourceY + glyphTpag->sourceHeight) / th;
+
+        // Sprite-font glyphs sit at the cell offset. GM 2023.2+ subtracts the sprite origin,
+        // pre-2023.2 it cancels (see GameMaker-HTML5 commit a7c5b90).
+        *outLocalX0 = cursorX + (float)glyph->offset;
+        *outLocalY0 = cursorY + (float)(int32_t)glyphTpag->targetY - (float)font->spriteOriginYAdjust;
+    } else {
+        *outPageIndex = state->pageIndex;
+        *outU0 = (float)(state->fontTpag->sourceX + glyph->sourceX) / (float)state->texW;
+        *outV0 = (float)(state->fontTpag->sourceY + glyph->sourceY) / (float)state->texH;
+        *outU1 = (float)(state->fontTpag->sourceX + glyph->sourceX + glyph->sourceWidth) / (float)state->texW;
+        *outV1 = (float)(state->fontTpag->sourceY + glyph->sourceY + glyph->sourceHeight) / (float)state->texH;
+
+        *outLocalX0 = cursorX + glyph->offset;
+        *outLocalY0 = cursorY + DefaultFont_glyphYOffset(font, glyph->character);
+    }
+    return true;
+}
+
+// The shared body of drawText/drawTextColor/drawTextUI.
+static void x360DrawTextInternal(Renderer *renderer, const char *text, float x, float y,
+    float xscale, float yscale, float angleDeg, uint32_t _c1, uint32_t _c2, uint32_t _c3, uint32_t _c4,
+    float alpha, float lineSeparation, bool useUiFont)
+{
+    if (text == NULL) return;
+    X360Renderer *r = (X360Renderer *)renderer;
+    DataWin *dw = renderer->dataWin;
+
+    Font *font = NULL;
+    if (useUiFont) {
+        if (!x360EnsureUiFont(r)) return;
+        font = &r->uiFont;
+    } else {
+        const int32_t fontIndex = renderer->drawFont;
+        if (dw != NULL && fontIndex >= 0 && dw->font.count > (uint32_t)fontIndex) {
+            font = &dw->font.fonts[fontIndex];
+        } else {
+            // No font was set (or it is out of range): fall back to the embedded default, which
+            // the shared code makes the renderer's current font so measurements agree.
+            const int32_t defaultFontIndex = DefaultFont_ensureLoaded(dw);
+            if (defaultFontIndex >= 0 && dw != NULL && dw->font.count > (uint32_t)defaultFontIndex) {
+                renderer->drawFont = defaultFontIndex;
+                font = &dw->font.fonts[defaultFontIndex];
+            }
+        }
+    }
+    if (font == NULL) return;
+
+    X360FontState fontState;
+    if (!x360ResolveFontState(r, dw, font, &fontState)) return;
+
+    const int32_t textLen = (int32_t)strlen(text);
+    if (textLen == 0) return;
+
+    const int32_t lineCount = TextUtils_countLines(text, textLen);
+    const float lineStride = (0.0f > lineSeparation)
+        ? TextUtils_lineStride(font)
+        : (lineSeparation / (font->scaleY != 0.0f ? font->scaleY : 1.0f));
+
+    // Vertical alignment offset.
+    const float totalHeight = (float)lineCount * lineStride;
+    float valignOffset = 0.0f;
+    if (renderer->drawValign == 1) valignOffset = -totalHeight / 2.0f;
+    else if (renderer->drawValign == 2) valignOffset = -totalHeight;
+
+    const float angleRad = -angleDeg * ((float)M_PI / 180.0f);
+    Matrix4f transform;
+    Matrix4f_setTransform2D(&transform, x, y, xscale * font->scaleX, yscale * font->scaleY, angleRad);
+
+    // HTML5 subtracts ascenderOffset from the per-line y offset.
+    float cursorY = valignOffset - (float)font->ascenderOffset;
+    int32_t lineStart = 0;
+
+    uint32_t c1 = _c1, c2 = _c2, c3 = _c3, c4 = _c4;
+    const bool needsLerpingOnTheFly = c1 != c2 || c2 != c3 || c3 != c4;
+
+    for (int32_t lineIdx = 0; lineIdx < lineCount; lineIdx++) {
+        int32_t lineEnd = lineStart;
+        while (textLen > lineEnd && !TextUtils_isNewlineChar(text[lineEnd])) lineEnd++;
+        const int32_t lineLen = lineEnd - lineStart;
+
+        const float lineWidth = TextUtils_measureLineWidth(font, text + lineStart, lineLen);
+        float halignOffset = 0.0f;
+        if (renderer->drawHalign == 1) halignOffset = -lineWidth / 2.0f;
+        else if (renderer->drawHalign == 2) halignOffset = -lineWidth;
+
+        float cursorX = halignOffset;
+        float gradientX = 0.0f;
+
+        int32_t pos = 0;
+        uint16_t ch = 0;
+        bool hasCh = false;
+        if (lineLen > pos) {
+            ch = TextUtils_decodeUtf8(text + lineStart, lineLen, &pos);
+            hasCh = true;
+        }
+
+        while (hasCh) {
+            FontGlyph *glyph = TextUtils_findGlyph(font, ch);
+
+            uint16_t nextCh = 0;
+            const bool hasNext = lineLen > pos;
+            if (hasNext) nextCh = TextUtils_decodeUtf8(text + lineStart, lineLen, &pos);
+
+            if (glyph != NULL) {
+                const float advance = (float)glyph->shift;
+                const float leftFrac = (lineWidth > 0.0f) ? (gradientX / lineWidth) : 0.0f;
+                const float rightFrac = (lineWidth > 0.0f) ? ((gradientX + advance) / lineWidth) : 1.0f;
+                if (needsLerpingOnTheFly) {
+                    c1 = (uint32_t)Color_lerp((int32_t)_c1, (int32_t)_c2, leftFrac);
+                    c2 = (uint32_t)Color_lerp((int32_t)_c1, (int32_t)_c2, rightFrac);
+                    c3 = (uint32_t)Color_lerp((int32_t)_c4, (int32_t)_c3, rightFrac);
+                    c4 = (uint32_t)Color_lerp((int32_t)_c4, (int32_t)_c3, leftFrac);
+                }
+
+                bool drewSuccessfully = false;
+                if (ch == ' ') {
+                    drewSuccessfully = true;
+                } else if (glyph->sourceWidth != 0 && glyph->sourceHeight != 0) {
+                    int32_t glyphPage;
+                    float u0, v0, u1, v1, localX0, localY0;
+                    if (x360ResolveGlyph(r, dw, &fontState, glyph, cursorX, cursorY, &glyphPage,
+                            &u0, &v0, &u1, &v1, &localX0, &localY0)) {
+                        const float localX1 = localX0 + (float)glyph->sourceWidth;
+                        const float localY1 = localY0 + (float)glyph->sourceHeight;
+                        float x0, y0, x1, y1, x2, y2, x3, y3;
+                        Matrix4f_transformPoint(&transform, localX0, localY0, &x0, &y0);
+                        Matrix4f_transformPoint(&transform, localX1, localY0, &x1, &y1);
+                        Matrix4f_transformPoint(&transform, localX1, localY1, &x2, &y2);
+                        Matrix4f_transformPoint(&transform, localX0, localY1, &x3, &y3);
+                        x360EmitQuad(r, glyphPage, x0, y0, x1, y1, x2, y2, x3, y3, u0, v0, u1, v1,
+                            c1, c2, c3, c4, alpha);
+                        drewSuccessfully = true;
+                    }
+                }
+
+                cursorX += glyph->shift;
+                gradientX += glyph->shift;
+                if (drewSuccessfully && hasNext) {
+                    const float kern = TextUtils_getKerningOffset(glyph, nextCh);
+                    cursorX += kern;
+                    gradientX += kern;
+                }
+            }
+
+            ch = nextCh;
+            hasCh = hasNext;
+        }
+
+        cursorY += lineStride;
+        if (textLen > lineEnd) lineStart = TextUtils_skipNewline(text, lineEnd, textLen);
+        else lineStart = lineEnd;
+    }
+}
+
+static void x360DrawText(Renderer *renderer, const char *text, float x, float y,
+    float xscale, float yscale, float angleDeg, float lineSeparation)
+{
+    const uint32_t color = renderer->drawColor;
+    x360DrawTextInternal(renderer, text, x, y, xscale, yscale, angleDeg,
+        color, color, color, color, renderer->drawAlpha, lineSeparation, false);
+}
+
+static void x360DrawTextColor(Renderer *renderer, const char *text, float x, float y,
+    float xscale, float yscale, float angleDeg, int32_t c1, int32_t c2, int32_t c3, int32_t c4,
+    float alpha, float lineSeparation)
+{
+    x360DrawTextInternal(renderer, text, x, y, xscale, yscale, angleDeg,
+        (uint32_t)c1, (uint32_t)c2, (uint32_t)c3, (uint32_t)c4, alpha, lineSeparation, false);
+}
+
+static void x360DrawTextUI(Renderer *renderer, const char *text, float x, float y,
+    float xscale, float yscale, float angleDeg, int32_t c1, int32_t c2, int32_t c3, int32_t c4,
+    float alpha, float lineSeparation)
+{
+    x360DrawTextInternal(renderer, text, x, y, xscale, yscale, angleDeg,
+        (uint32_t)c1, (uint32_t)c2, (uint32_t)c3, (uint32_t)c4, alpha, lineSeparation, true);
 }
 
 // ===[ Clear and flush ]===
