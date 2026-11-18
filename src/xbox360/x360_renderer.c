@@ -493,23 +493,29 @@ static void x360ApplyRaster(X360Renderer *r) {
     xsdk_gpu_set_raster(&r->rasterState);
 }
 
+// Builds a sampler state from a filter and an address mode. The default shaders sample only the base
+// level, so the mip fields are fixed.
+static void x360BuildSamplerState(XsdkSamplerState *out, uint32_t filter, uint32_t wrap) {
+    XsdkSampler sampler;
+    memset(&sampler, 0, sizeof(sampler));
+    sampler.mag_filter = filter;
+    sampler.min_filter = filter;
+    sampler.mip_filter = XSDK_FILTER_POINT;
+    sampler.address_u = wrap;
+    sampler.address_v = wrap;
+    sampler.address_w = wrap;
+    sampler.max_anisotropy = 0;
+    sampler.min_level = 0;
+    sampler.level_count = 1;
+    sampler.border = XSDK_BORDER_BLACK;
+    xsdk_texture_sampler_state(out, &sampler);
+}
+
 static void x360ApplySampler(X360Renderer *r, bool pot) {
     uint32_t filter = r->base.texFilter ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
     uint32_t wrap = pot ? XSDK_ADDRESS_WRAP : XSDK_ADDRESS_CLAMP;
     if (filter != r->samplerFilter || wrap != r->samplerWrap) {
-        XsdkSampler sampler;
-        memset(&sampler, 0, sizeof(sampler));
-        sampler.mag_filter = filter;
-        sampler.min_filter = filter;
-        sampler.mip_filter = XSDK_FILTER_POINT;
-        sampler.address_u = wrap;
-        sampler.address_v = wrap;
-        sampler.address_w = wrap;
-        sampler.max_anisotropy = 0;
-        sampler.min_level = 0;
-        sampler.level_count = 1;
-        sampler.border = XSDK_BORDER_BLACK;
-        xsdk_texture_sampler_state(&r->samplerState, &sampler);
+        x360BuildSamplerState(&r->samplerState, filter, wrap);
         r->samplerFilter = filter;
         r->samplerWrap = wrap;
     }
@@ -2135,8 +2141,12 @@ static void x360BlitApplicationSurface(X360Renderer *r) {
     if (r->boundShader != -1) x360ProgramShader(r, -1);
     x360SetVertexConstants(r, &identity, &identity);
     x360SetPixelConstants(r, false, 0.0f, false);
-    x360ApplySampler(r, s->pot);
-    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &s->texture, &r->samplerState);
+    // GL's application-surface blit is GL_NEAREST, so the scale is a crisp point sample rather than
+    // the game's texture filter (which a surface's own 1:1 blit uses). The state is built locally so
+    // the cached default sampler is not disturbed.
+    XsdkSamplerState blitSampler;
+    x360BuildSamplerState(&blitSampler, XSDK_FILTER_POINT, XSDK_ADDRESS_CLAMP);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &s->texture, &blitSampler);
     x360ApplyBlend(r, true);
     x360ApplyRaster(r);
     x360ApplyDepth(r, true);
