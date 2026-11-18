@@ -770,7 +770,10 @@ elseif(PLATFORM STREQUAL "xbox360")
     set(VM_GML_PROFILER_DEFAULT OFF)
     set(VM_TRACING_DEFAULT OFF)
     set(VM_OPCODE_PROFILER_DEFAULT OFF)
-    set(VM_STUB_LOGS_DEFAULT OFF)
+    # A function the engine does not implement would otherwise be a silent undefined; log it once
+    # per call site to <title>.log beside the .xex, so unsupported features show up instead of
+    # quietly doing nothing.
+    set(VM_STUB_LOGS_DEFAULT ON)
     set(ENABLE_FILE_PICKER OFF)
 
     # Texture decoding only; gl_common and gl/ are deliberately absent.
