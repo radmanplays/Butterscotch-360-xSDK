@@ -77,6 +77,9 @@ enum {
     // A pseudo page index for the embedded default UI font atlas (drawTextUI). It is not a
     // data.win TXTR page, so it sits below every real page index (-1 is the white texture).
     X360_PAGE_UI_FONT = -2,
+    // Surfaces are sampled through pseudo page indexes too, encoded as
+    // X360_PAGE_SURFACE_BASE - surfaceID so they never collide with a real page or the two above.
+    X360_PAGE_SURFACE_BASE = -1000,
 };
 
 // ===[ Texture pages ]===
@@ -89,6 +92,32 @@ typedef struct {
     int32_t height;
     bool pot; // power of two on both axes, so the sampler may wrap (as GL does)
 } X360Page;
+
+// ===[ Surfaces ]===
+//
+// A surface owns three things: a tiled texture (what a draw_surface samples, and what a resolve
+// writes), a region of eDRAM it renders into, and nothing else. The region is a run of eDRAM tiles
+// after the host framebuffer's, so rendering to a surface never disturbs the frame on screen.
+//
+// The eDRAM region is deliberately not cleared by the resolve that copies it into the texture: a
+// GML surface keeps its contents across surface_set_target/surface_reset_target, so clearing on
+// every unbind would lose them. It is cleared once, to transparent black, the first time it is
+// bound; after that the region holds the surface's pixels.
+typedef struct {
+    bool exists;
+    int32_t width, height; // the size GML sees
+    // The target and texture are padded up to a multiple of 32 because a resolve works in whole
+    // 8x8 blocks and the eDRAM target is laid out in 80x16 tiles. Sampling uses the padded size
+    // for its UVs, so the padding is never visible.
+    uint32_t targetWidth, targetHeight;
+    XsdkTexture texture;
+    bool textureReady;
+    bool pot;
+    uint32_t colorTile; // first eDRAM tile of the region, 0 when there is none
+    uint32_t tiles;     // tiles reserved for the region
+    bool hasRegion;
+    bool regionCleared;
+} X360Surface;
 
 // ===[ Renderer ]===
 
@@ -144,12 +173,18 @@ typedef struct {
     int32_t primPageIndex; // -1 means the white texture
     bool primActive;
 
-    // Surfaces: ids and sizes only (no GPU storage yet).
-    int32_t *surfaceWidths;
-    int32_t *surfaceHeights;
-    bool *surfaceExistsFlag;
+    // Surfaces: a texture, an eDRAM region to render into, and the bookkeeping for both.
+    X360Surface *surfaces;
     uint32_t surfaceCount;
     uint32_t surfaceCapacity;
+    // The surface currently bound as the render target, or -1 for the host framebuffer. It is a
+    // surface *id*, so the array may reallocate while one is bound.
+    int32_t boundSurface;
+    // The first eDRAM tile the host framebuffer does not use; surface regions are allocated from
+    // here up. Derived from the frame size in beginFrame.
+    uint32_t hostTileEnd;
+    // Which eDRAM tiles are spoken for, one bit a tile.
+    uint8_t surfaceTileBits[XSDK_EDRAM_TILES / 8];
 
     // Tracked draw state, applied to the GPU at every flush.
     bool blendEnable;
@@ -173,6 +208,10 @@ typedef struct {
 // ===[ Forward declarations ]===
 
 static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, const Matrix4f *projectionMatrix);
+static X360Surface *x360SurfaceAt(X360Renderer *r, int32_t surfaceID);
+static void x360ReleaseSurfaceStorage(X360Renderer *r, X360Surface *s);
+static void x360BindHostTarget(X360Renderer *r);
+static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH);
 
 // ===[ Small helpers ]===
 
@@ -372,11 +411,21 @@ static X360Page *x360PageAt(X360Renderer *r, int32_t index) {
 
 // Resolves a page index to the texture a draw samples and whether that texture is a power of two
 // on both axes (so the sampler may wrap, as GL does). The UI font's atlas is its own texture and
-// is power of two; -1 and any invalid index fall back to the white texture.
+// is power of two; a surface's texture is addressed through a pseudo page index too. -1 and any
+// invalid index fall back to the white texture.
 static const XsdkTexture *x360BatchTexture(X360Renderer *r, int32_t index, bool *outPot) {
     if (index == X360_PAGE_UI_FONT) {
         *outPot = true;
         return &r->uiFontTexture;
+    }
+    if (index <= X360_PAGE_SURFACE_BASE) {
+        X360Surface *s = x360SurfaceAt(r, X360_PAGE_SURFACE_BASE - index);
+        if (s != NULL && s->textureReady) {
+            *outPot = s->pot;
+            return &s->texture;
+        }
+        *outPot = true;
+        return &r->whiteTexture;
     }
     X360Page *page = x360PageAt(r, index);
     if (page != NULL) {
@@ -857,6 +906,12 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
     X360Renderer *r = (X360Renderer *)renderer;
     renderer->dataWin = dataWin;
 
+    r->boundSurface = -1;
+    // The host framebuffer is 1280x720 (see x360_platform.h) and its depth sits before its colour,
+    // so it takes twice the colour tiles. Until beginFrame knows the real size, keep surface
+    // regions above those tiles.
+    r->hostTileEnd = xsdk_gpu_target_tiles(1280, 720) * 2;
+
     Matrix4f world;
     Matrix4f_identity(&world);
     renderer->gmlMatrices[MATRIX_WORLD] = world;
@@ -934,9 +989,12 @@ static void x360Destroy(Renderer *renderer) {
 
     free(r->batchVerts);
     free(r->primVerts);
-    free(r->surfaceWidths);
-    free(r->surfaceHeights);
-    free(r->surfaceExistsFlag);
+    if (r->surfaces) {
+        for (uint32_t i = 0; i < r->surfaceCount; i++)
+            if (r->surfaces[i].exists)
+                x360ReleaseSurfaceStorage(r, &r->surfaces[i]);
+        free(r->surfaces);
+    }
     free(r);
 }
 
@@ -949,6 +1007,8 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     r->batchPageIndex = -1;
     r->vertexArenaOffset = 0;
     r->guiActive = false;
+    // A new frame always starts on the host framebuffer.
+    r->boundSurface = -1;
 
     int32_t width = windowW;
     int32_t height = windowH;
@@ -968,6 +1028,8 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     xsdk_gpu_set_depth_clear(1.0f, 0);
     xsdk_gpu_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
     xsdk_gpu_set_scissor(0, 0, (uint32_t)width, (uint32_t)height);
+    // The host framebuffer's depth and colour tiles; surface regions are allocated above them.
+    r->hostTileEnd = xsdk_gpu_target_tiles((uint32_t)width, (uint32_t)height) * 2;
 
     // The previous frame's resolve dropped the shaders and texture slot 0; load the pair for
     // this frame (every draw after shares it, and a flush only updates constants).
@@ -985,7 +1047,11 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
 
 static void x360EndFrameInit(MAYBE_UNUSED Renderer *renderer) {}
 
-static void x360EndFrameEnd(MAYBE_UNUSED Renderer *renderer) {
+static void x360EndFrameEnd(Renderer *renderer) {
+    // A surface left bound by a room-pass surface_set_target would make the frame-end resolve write
+    // the wrong region; put the host framebuffer back. (Well-behaved GML resets its target.)
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (r->boundSurface >= 0) x360BindHostTarget(r);
     // Resolve/present happens in platformSwapBuffers() after GUI drawing.
 }
 
@@ -1029,6 +1095,10 @@ static void x360BeginGUI(Renderer *renderer, int32_t guiW, int32_t guiH,
     int32_t portX, int32_t portY, int32_t portW, int32_t portH, MAYBE_UNUSED int32_t targetSurfaceId)
 {
     X360Renderer *r = (X360Renderer *)renderer;
+
+    // Every GUI pass on this port targets the host framebuffer (the application surface is the
+    // screen), so a surface left bound by a room pass must not receive the GUI.
+    if (r->boundSurface >= 0) x360BindHostTarget(r);
 
     if (!r->guiActive) {
         r->savedDepthTest = r->depthTest;
@@ -1408,17 +1478,12 @@ static void x360Flush(Renderer *renderer) {
     x360FlushBatch((X360Renderer *)renderer);
 }
 
-static void x360ClearScreen(Renderer *renderer, uint32_t color, float alpha) {
-    X360Renderer *r = (X360Renderer *)renderer;
-
-    // The frame-end resolve clears eDRAM to this colour, preparing the next frame.
-    X360_setResolveClear(x360PackArgb(color, alpha));
+// A full-target clip-space quad, drawn with an identity transform so it covers the target whatever
+// the current view projection is. Blending and depth testing are forced off. Used to clear the
+// screen and to clear a freshly bound surface's eDRAM region.
+static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha) {
     if (!r->frameActive || !r->shadersReady) return;
 
-    x360FlushBatch(r);
-
-    // A full-target clip-space quad, drawn with an identity transform so it covers the target
-    // whatever the current view projection is. Blending and depth testing are forced off.
     const float ca = x360Clamp01(alpha);
     X360Vertex verts[6];
     x360SetVert(&verts[0], -1.0f, -1.0f, 0.0f, color, ca, 0.0f, 0.0f);
@@ -1446,22 +1511,274 @@ static void x360ClearScreen(Renderer *renderer, uint32_t color, float alpha) {
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
 }
 
-// ===[ Surfaces (tracked, no GPU storage yet) ]===
+static void x360ClearScreen(Renderer *renderer, uint32_t color, float alpha) {
+    X360Renderer *r = (X360Renderer *)renderer;
+
+    // The frame-end resolve clears eDRAM to this colour, preparing the next frame.
+    X360_setResolveClear(x360PackArgb(color, alpha));
+    if (!r->frameActive || !r->shadersReady) return;
+
+    x360FlushBatch(r);
+    x360DrawFullTargetQuad(r, color, alpha);
+}
+
+// ===[ Surfaces ]===
+//
+// A surface is a tiled texture plus a region of eDRAM to draw into. The region is a run of eDRAM
+// tiles above the host framebuffer's, so drawing to a surface never disturbs the frame on screen:
+// binding a surface moves the target to its region, and resetting resolves that region into the
+// surface's texture and makes the host framebuffer the target again.
+//
+// The region is not cleared by that resolve - a GML surface keeps its contents across
+// surface_set_target/surface_reset_target - so it is cleared once, to transparent black, the first
+// time it is bound. Depth is shared with the host framebuffer (eDRAM is not big enough for a depth
+// buffer per surface); a surface drawn with depth testing on tests against the host's depth, which
+// a 2D title does not do.
+
+static X360Surface *x360SurfaceAt(X360Renderer *r, int32_t surfaceID) {
+    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount) return NULL;
+    X360Surface *s = &r->surfaces[surfaceID];
+    return s->exists ? s : NULL;
+}
+
+// The pseudo page index a surface is sampled through (see x360BatchTexture).
+static int32_t x360SurfacePageIndex(int32_t surfaceID) {
+    return X360_PAGE_SURFACE_BASE - surfaceID;
+}
 
 static void x360EnsureSurfaceCapacity(X360Renderer *r, uint32_t needed) {
     if (needed <= r->surfaceCapacity) return;
-    uint32_t newCap = r->surfaceCapacity ? r->surfaceCapacity * 2 : 16;
+    uint32_t newCap = r->surfaceCapacity ? r->surfaceCapacity * 2 : 8;
     while (newCap < needed) newCap *= 2;
-    r->surfaceWidths = (int32_t *)safeRealloc(r->surfaceWidths, newCap * sizeof(int32_t));
-    r->surfaceHeights = (int32_t *)safeRealloc(r->surfaceHeights, newCap * sizeof(int32_t));
-    r->surfaceExistsFlag = (bool *)safeRealloc(r->surfaceExistsFlag, newCap * sizeof(bool));
-    for (uint32_t i = r->surfaceCapacity; i < newCap; i++) {
-        r->surfaceWidths[i] = 0;
-        r->surfaceHeights[i] = 0;
-        r->surfaceExistsFlag[i] = false;
-    }
+    r->surfaces = (X360Surface *)safeRealloc(r->surfaces, newCap * sizeof(X360Surface));
+    memset(&r->surfaces[r->surfaceCapacity], 0, (newCap - r->surfaceCapacity) * sizeof(X360Surface));
     r->surfaceCapacity = newCap;
-    if (needed > r->surfaceCount) r->surfaceCount = needed;
+}
+
+// Allocates `count` consecutive eDRAM tiles from above the host framebuffer, or returns
+// XSDK_EDRAM_TILES when no run that long is free.
+static uint32_t x360AllocTiles(X360Renderer *r, uint32_t count) {
+    if (count == 0 || count > XSDK_EDRAM_TILES) return XSDK_EDRAM_TILES;
+    uint32_t start = 0;
+    uint32_t run = 0;
+    for (uint32_t tile = r->hostTileEnd; tile < XSDK_EDRAM_TILES; tile++) {
+        const bool used = ((r->surfaceTileBits[tile >> 3] >> (tile & 7)) & 1u) != 0;
+        if (used) { run = 0; continue; }
+        if (run == 0) start = tile;
+        run++;
+        if (run == count) {
+            for (uint32_t t = start; t < start + count; t++)
+                r->surfaceTileBits[t >> 3] |= (uint8_t)(1u << (t & 7));
+            return start;
+        }
+    }
+    return XSDK_EDRAM_TILES;
+}
+
+static void x360FreeTiles(X360Renderer *r, uint32_t start, uint32_t count) {
+    for (uint32_t t = start; t < start + count && t < XSDK_EDRAM_TILES; t++)
+        r->surfaceTileBits[t >> 3] &= (uint8_t)~(1u << (t & 7));
+}
+
+// Creates (or, after a release, recreates) a surface's texture and eDRAM region.
+static void x360InitSurfaceStorage(X360Renderer *r, X360Surface *s) {
+    // A resolve works in whole 8x8 blocks and the target is laid out in 80x16 tiles, so round both
+    // sides up to a multiple of 32. Sampling divides by the padded size, so the padding is hidden.
+    s->targetWidth = (uint32_t)((s->width + 31) & ~31);
+    s->targetHeight = (uint32_t)((s->height + 31) & ~31);
+    if (s->targetWidth == 0) s->targetWidth = 32;
+    if (s->targetHeight == 0) s->targetHeight = 32;
+    s->pot = ((s->targetWidth & (s->targetWidth - 1)) == 0) && ((s->targetHeight & (s->targetHeight - 1)) == 0);
+
+    const NTSTATUS status = xsdk_texture_create(
+        &s->texture, XSDK_FORMAT_R8G8B8A8, s->targetWidth, s->targetHeight, 1, true);
+    s->textureReady = NT_SUCCESS(status);
+    if (!s->textureReady)
+        logWarn("X360: surface texture %ux%u creation failed: 0x%08X\n",
+            (unsigned)s->targetWidth, (unsigned)s->targetHeight, (unsigned)status);
+
+    const uint32_t tiles = xsdk_gpu_target_tiles(s->targetWidth, s->targetHeight);
+    const uint32_t tile = x360AllocTiles(r, tiles);
+    if (tile == XSDK_EDRAM_TILES) {
+        s->hasRegion = false;
+        s->colorTile = 0;
+        s->tiles = 0;
+        logWarn("X360: no eDRAM region left for a %dx%d surface (%u tiles); it can be sampled, read "
+            "and written but not drawn into\n", s->width, s->height, (unsigned)tiles);
+    } else {
+        s->hasRegion = true;
+        s->colorTile = tile;
+        s->tiles = tiles;
+    }
+    s->regionCleared = false;
+}
+
+static void x360ReleaseSurfaceStorage(X360Renderer *r, X360Surface *s) {
+    if (s->textureReady) {
+        xsdk_texture_free(&s->texture);
+        s->textureReady = false;
+    }
+    if (s->hasRegion) {
+        x360FreeTiles(r, s->colorTile, s->tiles);
+        s->hasRegion = false;
+    }
+    s->regionCleared = false;
+}
+
+// Restores the viewport and scissor to the current pass's port, which a target switch clobbers.
+static void x360ReapplyPort(X360Renderer *r) {
+    Renderer *renderer = (Renderer *)r;
+    xsdk_gpu_set_viewport((float)renderer->CPortX, (float)renderer->CPortY,
+        (float)renderer->CPortW, (float)renderer->CPortH, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor((uint32_t)renderer->CPortX, (uint32_t)renderer->CPortY,
+        (uint32_t)renderer->CPortW, (uint32_t)renderer->CPortH);
+}
+
+// Resolves the bound surface's region into its texture and leaves no surface bound. The resolve
+// drops the shaders and texture slot 0 and undoes the target, so the caller must set them again
+// before drawing.
+static void x360ResolveBoundSurface(X360Renderer *r) {
+    if (r->boundSurface < 0) return;
+    X360Surface *s = x360SurfaceAt(r, r->boundSurface);
+    r->boundSurface = -1;
+    if (s == NULL || !s->hasRegion || !s->textureReady) return;
+    if (!r->frameActive || !r->shadersReady) return;
+
+    // Clear neither colour (the surface keeps its contents) nor depth (it is the host's).
+    const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    xsdk_gpu_set_resolve_clears(false, false);
+    xsdk_gpu_resolve_target(0, &s->texture, zero);
+    xsdk_gpu_set_resolve_clears(true, true);
+}
+
+// Makes the host framebuffer the target again, resolving any bound surface first.
+static void x360BindHostTarget(X360Renderer *r) {
+    x360FlushBatch(r);
+    if (r->boundSurface < 0) return;
+    x360ResolveBoundSurface(r);
+    if (!r->frameActive || !r->shadersReady) return;
+    xsdk_gpu_set_target((uint32_t)r->frameW, (uint32_t)r->frameH);
+    xsdk_gpu_set_depth_clear(1.0f, 0);
+    x360LoadShaders(r);
+    x360ReapplyPort(r);
+}
+
+// Binds a user surface as the target, resolving whatever was bound before it.
+static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surface *s) {
+    if (r->boundSurface == surfaceID) return true;
+    x360FlushBatch(r);
+    if (r->boundSurface >= 0) x360ResolveBoundSurface(r);
+
+    r->boundSurface = surfaceID;
+    if (!r->frameActive || !r->shadersReady) return true;
+
+    // Colour from the surface's region, depth from the host framebuffer's (shared; see above).
+    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, 0);
+    x360LoadShaders(r);
+
+    if (!s->regionCleared) {
+        x360DrawFullTargetQuad(r, 0x000000, 0.0f);
+        s->regionCleared = true;
+    }
+
+    // A surface's own projection: an orthographic view over it with (0,0) at its top-left, as
+    // GLRenderer sets up its surface camera.
+    Renderer *renderer = (Renderer *)r;
+    renderer->cameraCurrent = SURFACE_CAMERA;
+    GMLCamera *camera = &renderer->runner->surfaceCamera;
+    camera->allocated = true;
+    camera->viewX = 0.0; camera->viewY = 0.0;
+    camera->viewWidth = s->width; camera->viewHeight = s->height;
+    camera->borderX = 0; camera->borderY = 0;
+    camera->speedX = 0; camera->speedY = 0;
+    camera->objectId = -1;
+    camera->viewAngle = 0;
+    Matrix4f_Orthographic(&camera->projectionMatrix, (float)s->width, (float)s->height, 32000.0f, 0.0f);
+    const float cx = (float)s->width * 0.5f;
+    const float cy = (float)s->height * 0.5f;
+    Matrix4f_identity(&camera->viewMatrix);
+    Matrix4f_LookAt(&camera->viewMatrix, cx, cy, -16000.0f, cx, cy, 16000.0f, 0.0f, 1.0f, 0.0f);
+    x360ApplyProjection(renderer, &camera->viewMatrix, &camera->projectionMatrix);
+
+    xsdk_gpu_set_viewport(0.0f, 0.0f, (float)s->targetWidth, (float)s->targetHeight, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor(0, 0, s->targetWidth, s->targetHeight);
+    renderer->CPortX = 0; renderer->CPortY = 0;
+    renderer->CPortW = (int32_t)s->targetWidth; renderer->CPortH = (int32_t)s->targetHeight;
+    return true;
+}
+
+// Makes the surface's texture hold the latest drawn content: if it is bound, resolve it and set
+// the target back so drawing can continue.
+static void x360EnsureSurfaceTextureCurrent(X360Renderer *r, int32_t surfaceID, X360Surface *s) {
+    if (r->boundSurface != surfaceID || !s->hasRegion || !s->textureReady) return;
+    if (!r->frameActive || !r->shadersReady) return;
+    x360FlushBatch(r);
+    const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    xsdk_gpu_set_resolve_clears(false, false);
+    xsdk_gpu_resolve_target(0, &s->texture, zero);
+    xsdk_gpu_set_resolve_clears(true, true);
+    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, 0);
+    x360LoadShaders(r);
+    x360ReapplyPort(r);
+}
+
+// Draws the surface's texture over its whole eDRAM region, so a CPU upload while the surface is
+// bound is not overwritten by the region's older contents on the next unbind.
+static void x360BlitTextureToTarget(X360Renderer *r, X360Surface *s) {
+    if (!r->frameActive || !r->shadersReady || !s->hasRegion || !s->textureReady) return;
+
+    // The logical region in clip space. The Xenos clip space is Y-down, so clip y = -1 is the
+    // target's top row, which is the texture's first row (v = 0).
+    const float uw = (float)s->width / (float)s->targetWidth;
+    const float uh = (float)s->height / (float)s->targetHeight;
+    const float xL = -1.0f, xR = -1.0f + 2.0f * uw;
+    const float yT = -1.0f, yB = -1.0f + 2.0f * uh;
+
+    X360Vertex verts[6];
+    x360SetVert(&verts[0], xL, yT, 0.0f, 0xFFFFFF, 1.0f, 0.0f, 0.0f);
+    x360SetVert(&verts[1], xR, yT, 0.0f, 0xFFFFFF, 1.0f, uw, 0.0f);
+    x360SetVert(&verts[2], xR, yB, 0.0f, 0xFFFFFF, 1.0f, uw, uh);
+    x360SetVert(&verts[3], xL, yB, 0.0f, 0xFFFFFF, 1.0f, 0.0f, uh);
+    verts[4] = verts[0];
+    verts[5] = verts[2];
+
+    const uint32_t address = x360ArenaAlloc(r, sizeof(verts));
+    x360UploadVertices(r, address, verts, 6);
+
+    Matrix4f identity;
+    Matrix4f_identity(&identity);
+    xsdk_gpu_set_vertex_constants(X360_VERT_PUSH, identity.m, X360_VERT_PUSH_REGISTERS);
+    const float noAlphaTest[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    xsdk_gpu_set_pixel_constants(X360_FRAG_PUSH, noAlphaTest, X360_FRAG_PUSH_REGISTERS);
+    x360ApplySampler(r, s->pot);
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &s->texture, &r->samplerState);
+    x360ApplyBlend(r, true);
+    x360ApplyRaster(r);
+    x360ApplyDepth(r, true);
+    xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
+}
+
+// The padded dimensions behind a page index that addresses a surface, the UI font or a data.win
+// page, for the texture_get_* entry points.
+static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH) {
+    if (index == X360_PAGE_UI_FONT) {
+        *outW = DEFAULTFONT_ATLAS_W;
+        *outH = DEFAULTFONT_ATLAS_H;
+        return true;
+    }
+    if (index <= X360_PAGE_SURFACE_BASE) {
+        X360Surface *s = x360SurfaceAt(r, X360_PAGE_SURFACE_BASE - index);
+        if (s == NULL || !s->textureReady) return false;
+        *outW = (int32_t)s->targetWidth;
+        *outH = (int32_t)s->targetHeight;
+        return true;
+    }
+    X360Page *page = x360PageAt(r, index);
+    if (page == NULL || page->width <= 0 || page->height <= 0) return false;
+    *outW = page->width;
+    *outH = page->height;
+    return true;
 }
 
 static int32_t x360CreateSpriteFromSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
@@ -1480,116 +1797,281 @@ static void x360DeleteSprite(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32
 
 static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t height) {
     X360Renderer *r = (X360Renderer *)renderer;
-    const uint32_t id = r->surfaceCount;
-    x360EnsureSurfaceCapacity(r, id + 1);
-    r->surfaceWidths[id] = width;
-    r->surfaceHeights[id] = height;
-    r->surfaceExistsFlag[id] = true;
-    static bool warned = false;
-    x360WarnOnce(&warned, "surfaces (tracked without GPU storage)");
+    if (width <= 0 || height <= 0) {
+        logWarn("X360: surface_create with a non-positive size %dx%d\n", width, height);
+        return -1;
+    }
+
+    // Reuse the lowest free slot, as GLRenderer does, so a title that creates and frees surfaces
+    // in a loop does not grow the array without bound.
+    uint32_t id = 0;
+    while (id < r->surfaceCount && r->surfaces[id].exists) id++;
+    if (id == r->surfaceCount) {
+        x360EnsureSurfaceCapacity(r, id + 1);
+        r->surfaceCount = id + 1;
+    }
+
+    X360Surface *s = &r->surfaces[id];
+    memset(s, 0, sizeof(*s));
+    s->exists = true;
+    s->width = width;
+    s->height = height;
+    x360InitSurfaceStorage(r, s);
+    logInfo("X360: created surface %u (%dx%d, %ux%u target, %u tiles%s)\n",
+        id, width, height, (unsigned)s->targetWidth, (unsigned)s->targetHeight, (unsigned)s->tiles,
+        s->hasRegion ? "" : ", no region");
     return (int32_t)id;
 }
 
 static bool x360SurfaceExists(Renderer *renderer, int32_t surfaceID) {
-    X360Renderer *r = (X360Renderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount) return false;
-    return r->surfaceExistsFlag[surfaceID];
+    return x360SurfaceAt((X360Renderer *)renderer, surfaceID) != NULL;
 }
 
-static bool x360SetRenderTarget(MAYBE_UNUSED Renderer *renderer, int32_t surfaceID, MAYBE_UNUSED bool implicitApplicationSurface) {
-    // The main pass draws straight into eDRAM; only the application surface and the host
-    // framebuffer are accepted, and both mean "the eDRAM target". A user surface has no GPU
-    // storage, so binding it is refused rather than silently drawing to eDRAM.
-    if (surfaceID == APPLICATION_SURFACE_ID || surfaceID == RENDER_TARGET_HOST_FRAMEBUFFER) return true;
-    static bool warned = false;
-    x360WarnOnce(&warned, "set_render_target to a user surface");
-    return false;
+static bool x360SetRenderTarget(Renderer *renderer, int32_t surfaceID, MAYBE_UNUSED bool implicitApplicationSurface) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID == APPLICATION_SURFACE_ID || surfaceID == RENDER_TARGET_HOST_FRAMEBUFFER) {
+        x360BindHostTarget(r);
+        return true;
+    }
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL) return false;
+    if (!s->hasRegion) {
+        static bool warned = false;
+        x360WarnOnce(&warned, "set_render_target to a surface with no eDRAM region (out of tiles)");
+        return false;
+    }
+    return x360BindSurfaceTarget(r, surfaceID, s);
 }
 
 static int32_t x360EnsureApplicationSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t width, MAYBE_UNUSED int32_t height) {
+    // The application surface is the screen itself: the room draws straight into eDRAM and is
+    // never blitted, so there is no separate surface to hand back.
     return APPLICATION_SURFACE_ID;
 }
 
 static float x360GetSurfaceWidth(Renderer *renderer, int32_t surfaceID) {
-    X360Renderer *r = (X360Renderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return 0.0f;
-    return (float)r->surfaceWidths[surfaceID];
+    X360Surface *s = x360SurfaceAt((X360Renderer *)renderer, surfaceID);
+    return s ? (float)s->width : 0.0f;
 }
 
 static float x360GetSurfaceHeight(Renderer *renderer, int32_t surfaceID) {
+    X360Surface *s = x360SurfaceAt((X360Renderer *)renderer, surfaceID);
+    return s ? (float)s->height : 0.0f;
+}
+
+// The source rectangle in UVs over the padded texture, and the local quad size. A negative
+// srcWidth means "the whole surface", as GLRenderer treats it.
+static bool x360SurfaceQuadUV(X360Surface *s, int32_t *srcLeft, int32_t *srcTop, int32_t *srcWidth,
+    int32_t *srcHeight, float *u0, float *v0, float *u1, float *v1)
+{
+    if (*srcWidth < 0) { *srcLeft = 0; *srcTop = 0; *srcWidth = s->width; *srcHeight = s->height; }
+    if (*srcWidth <= 0 || *srcHeight <= 0) return false;
+    const float tw = (float)s->targetWidth;
+    const float th = (float)s->targetHeight;
+    *u0 = (float)*srcLeft / tw;
+    *v0 = (float)*srcTop / th;
+    *u1 = (float)(*srcLeft + *srcWidth) / tw;
+    *v1 = (float)(*srcTop + *srcHeight) / th;
+    return true;
+}
+
+static void x360DrawSurfaceColor(Renderer *renderer, int32_t surfaceID,
+    int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight,
+    float x, float y, float xscale, float yscale, float angleDeg,
+    uint32_t color1, uint32_t color2, uint32_t color3, uint32_t color4, float alpha)
+{
     X360Renderer *r = (X360Renderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return 0.0f;
-    return (float)r->surfaceHeights[surfaceID];
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady) {
+        if (surfaceID == APPLICATION_SURFACE_ID) {
+            static bool warned = false;
+            x360WarnOnce(&warned, "draw_surface(application_surface) (the screen is not a texture)");
+        }
+        return;
+    }
+    float u0, v0, u1, v1;
+    if (!x360SurfaceQuadUV(s, &srcLeft, &srcTop, &srcWidth, &srcHeight, &u0, &v0, &u1, &v1)) return;
+
+    Matrix4f transform;
+    Matrix4f_setTransform2D(&transform, x, y, xscale, yscale, -angleDeg * ((float)M_PI / 180.0f));
+    float x0, y0, x1, y1, x2, y2, x3, y3;
+    Matrix4f_transformPoint(&transform, 0.0f, 0.0f, &x0, &y0);
+    Matrix4f_transformPoint(&transform, (float)srcWidth, 0.0f, &x1, &y1);
+    Matrix4f_transformPoint(&transform, (float)srcWidth, (float)srcHeight, &x2, &y2);
+    Matrix4f_transformPoint(&transform, 0.0f, (float)srcHeight, &x3, &y3);
+    x360EmitQuad(r, x360SurfacePageIndex(surfaceID), x0, y0, x1, y1, x2, y2, x3, y3,
+        u0, v0, u1, v1, color1, color2, color3, color4, alpha);
 }
 
-static void x360DrawSurface(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
-    MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight,
-    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
-    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha)
+static void x360DrawSurface(Renderer *renderer, int32_t surfaceID,
+    int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight,
+    float x, float y, float xscale, float yscale, float angleDeg, uint32_t color, float alpha)
 {
-    static bool warned = false;
-    x360WarnOnce(&warned, "draw_surface");
+    x360DrawSurfaceColor(renderer, surfaceID, srcLeft, srcTop, srcWidth, srcHeight, x, y,
+        xscale, yscale, angleDeg, color, color, color, color, alpha);
 }
 
-static void x360DrawSurfaceColor(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
-    MAYBE_UNUSED int32_t srcLeft, MAYBE_UNUSED int32_t srcTop, MAYBE_UNUSED int32_t srcWidth, MAYBE_UNUSED int32_t srcHeight,
-    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
-    MAYBE_UNUSED float angleDeg, MAYBE_UNUSED uint32_t color1, MAYBE_UNUSED uint32_t color2,
-    MAYBE_UNUSED uint32_t color3, MAYBE_UNUSED uint32_t color4, MAYBE_UNUSED float alpha)
+static void x360DrawSurfaceTiled(Renderer *renderer, int32_t surfaceID, float x, float y,
+    float xscale, float yscale, float roomW, float roomH, uint32_t color, float alpha)
 {
-    static bool warned = false;
-    x360WarnOnce(&warned, "draw_surface_ext");
-}
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady) return;
 
-static void x360DrawSurfaceTiled(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
-    MAYBE_UNUSED float x, MAYBE_UNUSED float y, MAYBE_UNUSED float xscale, MAYBE_UNUSED float yscale,
-    MAYBE_UNUSED float roomW, MAYBE_UNUSED float roomH, MAYBE_UNUSED uint32_t color, MAYBE_UNUSED float alpha)
-{
-    static bool warned = false;
-    x360WarnOnce(&warned, "draw_surface_tiled");
+    const float axScale = fabsf(xscale);
+    const float ayScale = fabsf(yscale);
+    const float tileW = (float)s->width * axScale;
+    const float tileH = (float)s->height * ayScale;
+    const float u1 = (float)s->width / (float)s->targetWidth;
+    const float v1 = (float)s->height / (float)s->targetHeight;
+
+    x360DrawTiled(r, x360SurfacePageIndex(surfaceID), x, y, tileW, tileH, true, true,
+        roomW, roomH, 0.0f, xscale * (float)s->width, 0.0f, yscale * (float)s->height,
+        0.0f, 0.0f, u1, v1, color, alpha);
 }
 
 static void x360SurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height) {
     X360Renderer *r = (X360Renderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount || !r->surfaceExistsFlag[surfaceID]) return;
-    r->surfaceWidths[surfaceID] = width;
-    r->surfaceHeights[surfaceID] = height;
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || width <= 0 || height <= 0) return;
+    const bool wasBound = (r->boundSurface == surfaceID);
+    if (wasBound) {
+        x360FlushBatch(r);
+        x360ResolveBoundSurface(r);
+    }
+    x360ReleaseSurfaceStorage(r, s);
+    s->width = width;
+    s->height = height;
+    x360InitSurfaceStorage(r, s);
+    if (wasBound) x360BindSurfaceTarget(r, surfaceID, s);
+    logInfo("X360: resized surface %d to %dx%d (%u tiles)\n", surfaceID, width, height, (unsigned)s->tiles);
 }
 
 static void x360SurfaceFree(Renderer *renderer, int32_t surfaceID) {
     X360Renderer *r = (X360Renderer *)renderer;
-    if (surfaceID < 0 || (uint32_t)surfaceID >= r->surfaceCount) return;
-    r->surfaceExistsFlag[surfaceID] = false;
-    r->surfaceWidths[surfaceID] = 0;
-    r->surfaceHeights[surfaceID] = 0;
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL) return;
+    // Put the host framebuffer back before the region goes away, so later draws do not land in
+    // tiles another surface may take.
+    if (r->boundSurface == surfaceID) x360BindHostTarget(r);
+    x360ReleaseSurfaceStorage(r, s);
+    memset(s, 0, sizeof(*s));
 }
 
-static void x360SurfaceCopy(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t destSurfaceID,
-    MAYBE_UNUSED int32_t destX, MAYBE_UNUSED int32_t destY, MAYBE_UNUSED int32_t srcSurfaceID,
-    MAYBE_UNUSED int32_t srcX, MAYBE_UNUSED int32_t srcY, MAYBE_UNUSED int32_t srcW,
-    MAYBE_UNUSED int32_t srcH, MAYBE_UNUSED bool part)
+static void x360SurfaceCopy(Renderer *renderer, int32_t destSurfaceID, int32_t destX, int32_t destY,
+    int32_t srcSurfaceID, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part)
 {
-    static bool warned = false;
-    x360WarnOnce(&warned, "surface_copy");
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360Surface *src = x360SurfaceAt(r, srcSurfaceID);
+    X360Surface *dst = x360SurfaceAt(r, destSurfaceID);
+    if (src == NULL || dst == NULL || !src->textureReady || !dst->textureReady) return;
+
+    if (!part || srcW < 0) { srcX = 0; srcY = 0; srcW = src->width; srcH = src->height; }
+    if (srcW <= 0 || srcH <= 0) return;
+
+    // Make both textures current, read the source, blit the region into the destination's pixels
+    // and write them back. Exact and simple; surface_copy is not a hot path.
+    x360EnsureSurfaceTextureCurrent(r, srcSurfaceID, src);
+    x360EnsureSurfaceTextureCurrent(r, destSurfaceID, dst);
+
+    const uint32_t srcPitch = src->targetWidth * 4u;
+    const uint32_t dstPitch = dst->targetWidth * 4u;
+    uint8_t *srcBuf = (uint8_t *)safeMalloc((size_t)srcPitch * src->targetHeight);
+    uint8_t *dstBuf = (uint8_t *)safeMalloc((size_t)dstPitch * dst->targetHeight);
+    if (srcBuf == NULL || dstBuf == NULL) { free(srcBuf); free(dstBuf); return; }
+
+    // Any resolve that produced these textures must have finished before the CPU reads them.
+    const uint32_t fence = xsdk_gpu_fence();
+    xsdk_gpu_wait(fence, 1000);
+    xsdk_texture_download_rows(&src->texture, 0, 0, src->targetHeight, srcBuf, srcPitch);
+    xsdk_texture_download_rows(&dst->texture, 0, 0, dst->targetHeight, dstBuf, dstPitch);
+
+    for (int32_t row = 0; row < srcH; row++) {
+        const int32_t sy = srcY + row;
+        const int32_t dy = destY + row;
+        if (sy < 0 || sy >= src->height || dy < 0 || dy >= dst->height) continue;
+        int32_t sx = srcX;
+        int32_t dx = destX;
+        int32_t count = srcW;
+        if (sx < 0) { dx -= sx; count += sx; sx = 0; }
+        if (dx < 0) { sx -= dx; count += dx; dx = 0; }
+        if (sx + count > src->width) count = src->width - sx;
+        if (dx + count > dst->width) count = dst->width - dx;
+        if (count <= 0) continue;
+        memcpy(dstBuf + (size_t)dy * dstPitch + (size_t)dx * 4u,
+            srcBuf + (size_t)sy * srcPitch + (size_t)sx * 4u, (size_t)count * 4u);
+    }
+
+    free(srcBuf);
+    xsdk_texture_upload(&dst->texture, 0, dstBuf, dstPitch);
+    xsdk_gpu_invalidate(dst->texture.address, dst->texture.size_bytes);
+    free(dstBuf);
+
+    if (r->boundSurface == destSurfaceID) x360BlitTextureToTarget(r, dst);
 }
 
-static bool x360SurfaceGetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED uint8_t *outRGBA) {
-    static bool warned = false;
-    x360WarnOnce(&warned, "surface_get_pixels");
-    return false;
+static bool x360SurfaceGetPixels(Renderer *renderer, int32_t surfaceID, uint8_t *outRGBA) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady || outRGBA == NULL) return false;
+    x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
+
+    const uint32_t pitch = s->targetWidth * 4u;
+    uint8_t *tmp = (uint8_t *)safeMalloc((size_t)pitch * s->targetHeight);
+    if (tmp == NULL) return false;
+
+    // The resolve that produced the texture must have finished before the CPU reads it.
+    const uint32_t fence = xsdk_gpu_fence();
+    xsdk_gpu_wait(fence, 1000);
+    xsdk_texture_download_rows(&s->texture, 0, 0, s->targetHeight, tmp, pitch);
+
+    // The texture is R8G8B8A8, so its rows are already RGBA bytes; only the padding is dropped.
+    for (int32_t y = 0; y < s->height; y++)
+        memcpy(outRGBA + (size_t)y * (size_t)s->width * 4u, tmp + (size_t)y * pitch, (size_t)s->width * 4u);
+    free(tmp);
+    return true;
 }
 
-static bool x360SurfaceSetPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID, MAYBE_UNUSED const uint8_t *rgba) {
-    static bool warned = false;
-    x360WarnOnce(&warned, "surface_set_pixels");
-    return false;
+static bool x360SurfaceSetPixels(Renderer *renderer, int32_t surfaceID, const uint8_t *rgba) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady || rgba == NULL) return false;
+
+    const bool bound = (r->boundSurface == surfaceID);
+    if (bound) x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
+
+    // The GPU may still be reading the texture; wait before overwriting it.
+    const uint32_t fence = xsdk_gpu_fence();
+    xsdk_gpu_wait(fence, 1000);
+    for (int32_t y = 0; y < s->height; y++)
+        xsdk_texture_upload_rows(&s->texture, 0, (uint32_t)y, 1,
+            rgba + (size_t)y * (size_t)s->width * 4u, (uint32_t)s->width * 4u);
+    xsdk_gpu_invalidate(s->texture.address, s->texture.size_bytes);
+
+    if (bound) x360BlitTextureToTarget(r, s);
+    return true;
 }
 
-static void x360SurfaceUploadPixels(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID,
-    MAYBE_UNUSED int32_t w, MAYBE_UNUSED int32_t h, MAYBE_UNUSED const uint8_t *rgba)
+static void x360SurfaceUploadPixels(Renderer *renderer, int32_t surfaceID,
+    int32_t w, int32_t h, const uint8_t *rgba)
 {
-    static bool warned = false;
-    x360WarnOnce(&warned, "surface_upload_pixels");
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady || rgba == NULL || w <= 0 || h <= 0) return;
+    if (w > s->width) w = s->width;
+    if (h > s->height) h = s->height;
+
+    const bool bound = (r->boundSurface == surfaceID);
+    if (bound) x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
+
+    const uint32_t fence = xsdk_gpu_fence();
+    xsdk_gpu_wait(fence, 1000);
+    for (int32_t y = 0; y < h; y++)
+        xsdk_texture_upload_rows(&s->texture, 0, (uint32_t)y, 1,
+            rgba + (size_t)y * (size_t)w * 4u, (uint32_t)w * 4u);
+    xsdk_gpu_invalidate(s->texture.address, s->texture.size_bytes);
+
+    if (bound) x360BlitTextureToTarget(r, s);
 }
 
 // ===[ Blend, filter and fog state ]===
@@ -1779,7 +2261,14 @@ static bool x360ShadersSupported(void) { return false; }
 
 static bool x360ResolveTextureHandle(X360Renderer *r, uint32_t handle, TexturePageItem **outTpag, int32_t *outPageIndex) {
     if (handle == 0) return false;
-    if (handle & X360_TEXTURE_HANDLE_SURFACE_FLAG) return false; // surfaces have no texture yet
+    if (handle & X360_TEXTURE_HANDLE_SURFACE_FLAG) {
+        const int32_t surfaceID = (int32_t)(handle & ~X360_TEXTURE_HANDLE_SURFACE_FLAG);
+        X360Surface *s = x360SurfaceAt(r, surfaceID);
+        if (s == NULL || !s->textureReady) return false;
+        if (outTpag != NULL) *outTpag = NULL;
+        *outPageIndex = x360SurfacePageIndex(surfaceID);
+        return true;
+    }
     return x360ResolveSprite(r, (int32_t)handle - 1, outTpag, outPageIndex);
 }
 
@@ -1791,38 +2280,44 @@ static uint32_t x360SpriteGetTexture(Renderer *renderer, int32_t tpagIndex) {
     return (uint32_t)(tpagIndex + 1);
 }
 
-static uint32_t x360SurfaceGetTexture(MAYBE_UNUSED Renderer *renderer, MAYBE_UNUSED int32_t surfaceID) {
-    static bool warned = false;
-    x360WarnOnce(&warned, "surface_get_texture");
-    return 0;
+static uint32_t x360SurfaceGetTexture(Renderer *renderer, int32_t surfaceID) {
+    X360Renderer *r = (X360Renderer *)renderer;
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady) return 0;
+    return X360_TEXTURE_HANDLE_SURFACE_FLAG | (uint32_t)surfaceID;
 }
 
 static float x360TextureGetTexelWidth(Renderer *renderer, uint32_t texID) {
     TexturePageItem *tpag;
     int32_t pageIndex;
     if (!x360ResolveTextureHandle((X360Renderer *)renderer, texID, &tpag, &pageIndex)) return 1.0f;
-    X360Page *page = x360PageAt((X360Renderer *)renderer, pageIndex);
-    if (page == NULL || page->width <= 0) return 1.0f;
-    return 1.0f / (float)page->width;
+    int32_t w, h;
+    if (!x360TextureSizeForPage((X360Renderer *)renderer, pageIndex, &w, &h) || w <= 0) return 1.0f;
+    return 1.0f / (float)w;
 }
 
 static float x360TextureGetTexelHeight(Renderer *renderer, uint32_t texID) {
     TexturePageItem *tpag;
     int32_t pageIndex;
     if (!x360ResolveTextureHandle((X360Renderer *)renderer, texID, &tpag, &pageIndex)) return 1.0f;
-    X360Page *page = x360PageAt((X360Renderer *)renderer, pageIndex);
-    if (page == NULL || page->height <= 0) return 1.0f;
-    return 1.0f / (float)page->height;
+    int32_t w, h;
+    if (!x360TextureSizeForPage((X360Renderer *)renderer, pageIndex, &w, &h) || h <= 0) return 1.0f;
+    return 1.0f / (float)h;
 }
 
 static bool x360TextureGetUVs(Renderer *renderer, uint32_t texID, float *outUVs) {
     TexturePageItem *tpag;
     int32_t pageIndex;
     if (!x360ResolveTextureHandle((X360Renderer *)renderer, texID, &tpag, &pageIndex)) return false;
-    X360Page *page = x360PageAt((X360Renderer *)renderer, pageIndex);
-    if (page == NULL || page->width <= 0 || page->height <= 0) return false;
-    const float divW = 1.0f / (float)page->width;
-    const float divH = 1.0f / (float)page->height;
+    int32_t width, height;
+    if (!x360TextureSizeForPage((X360Renderer *)renderer, pageIndex, &width, &height)) return false;
+    if (tpag == NULL) {
+        // A surface handle covers the whole texture (no tpag sub-region).
+        outUVs[0] = 0.0f; outUVs[1] = 0.0f; outUVs[2] = 1.0f; outUVs[3] = 1.0f;
+        return true;
+    }
+    const float divW = 1.0f / (float)width;
+    const float divH = 1.0f / (float)height;
     outUVs[0] = (float)tpag->sourceX * divW;                              // left
     outUVs[1] = (float)tpag->sourceY * divH;                              // top
     outUVs[2] = outUVs[0] + (float)tpag->sourceWidth * divW;             // right
