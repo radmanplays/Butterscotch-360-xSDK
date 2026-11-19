@@ -46,9 +46,17 @@ typedef struct {
     float axisValue[GP_AXIS_COUNT];
     float deadzone;
     float triggerThreshold;
+    // Requested rumble strength per motor, 0..1, set by gamepad_set_vibration. The values persist
+    // until changed; a platform whose backend drives rumble reads them every frame and pushes them
+    // to the hardware. Platforms without rumble leave rumbleSupported false and the GML builtin
+    // reports the request as unsupported instead of pretending it took effect.
+    float vibrationLeft;
+    float vibrationRight;
 } GamepadSlot;
 
 typedef struct {
+    // True when the active platform backend can actually drive the controller's rumble motors.
+    bool rumbleSupported;
     GamepadSlot slots[MAX_GAMEPADS];
     int connectedCount;
 } RunnerGamepadState;
@@ -76,5 +84,9 @@ int RunnerGamepad_getAxisCount(RunnerGamepadState* gp, int device);
 int RunnerGamepad_getButtonCount(RunnerGamepadState* gp, int device);
 int RunnerGamepad_getHatCount(RunnerGamepadState* gp, int device);
 int RunnerGamepad_getHatValue(RunnerGamepadState* gp, int device, int hat);
+
+// gamepad_set_vibration: stores the requested motor strengths (0..1, clamped). The active backend
+// pushes them to the hardware; on a backend without rumble this only records the request.
+void RunnerGamepad_setVibration(RunnerGamepadState* gp, int device, float left, float right);
 
 #endif /* _BS_RUNNER_GAMEPAD_H_ */

@@ -213,3 +213,13 @@ int RunnerGamepad_getHatValue(RunnerGamepadState* gp, int device, int hat) {
     if (slot->buttonDown[14]) mask |= 8;
     return mask;
 }
+
+void RunnerGamepad_setVibration(RunnerGamepadState* gp, int device, float left, float right) {
+    if (device < 0 || device >= MAX_GAMEPADS) return;
+    if (left < 0.0f) left = 0.0f;
+    if (left > 1.0f) left = 1.0f;
+    if (right < 0.0f) right = 0.0f;
+    if (right > 1.0f) right = 1.0f;
+    gp->slots[device].vibrationLeft = left;
+    gp->slots[device].vibrationRight = right;
+}

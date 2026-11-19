@@ -8834,6 +8834,30 @@ static RValue builtin_gamepad_hat_value(VMContext* ctx, RValue* args, MAYBE_UNUS
     return RValue_makeReal(RunnerGamepad_getHatValue(runner->gamepads, device, hat));
 }
 
+static RValue builtin_gamepad_set_vibration(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("gamepad_set_vibration", 3, RValue_makeUndefined());
+
+    Runner* runner = ctx->runner;
+    if (runner == NULL || runner->gamepads == NULL) return RValue_makeUndefined();
+
+    int32_t device = RValue_toInt32(args[0]);
+    float left = (float) RValue_toReal(args[1]);
+    float right = (float) RValue_toReal(args[2]);
+    RunnerGamepad_setVibration(runner->gamepads, device, left, right);
+
+    // The request is recorded either way, but a backend that cannot drive the motors says so once
+    // rather than letting the game believe a controller is vibrating.
+    if (!runner->gamepads->rumbleSupported) {
+        static bool warned = false;
+        if (!warned) {
+            logWarn("gamepad_set_vibration: this gamepad backend has no rumble support; "
+                    "the request is recorded but no controller will vibrate\n");
+            warned = true;
+        }
+    }
+    return RValue_makeUndefined();
+}
+
 // ===[ INI Functions ]===
 
 static void discardIniCache(Runner* runner) {
@@ -25049,6 +25073,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "gamepad_button_count", builtin_gamepad_button_count);
     VM_registerBuiltin(ctx, "gamepad_hat_count", builtin_gamepad_hat_count);
     VM_registerBuiltin(ctx, "gamepad_hat_value", builtin_gamepad_hat_value);
+    VM_registerBuiltin(ctx, "gamepad_set_vibration", builtin_gamepad_set_vibration);
 
     // INI
     VM_registerBuiltin(ctx, "ini_open", builtin_ini_open);

@@ -184,9 +184,9 @@ bool platformHandleEvents(void) {
 }
 
 void platformGetMousePos(double *xPos, double *yPos) {
-    // There is no mouse. Report a fixed position rather than inventing movement.
-    if (xPos != NULL) *xPos = 0.0;
-    if (yPos != NULL) *yPos = 0.0;
+    // There is no mouse hardware. The controller->mouse mapping (CONFIG.JSN) may drive a virtual
+    // cursor; otherwise this reports a fixed position rather than inventing movement.
+    X360Input_getMousePos(xPos, yPos);
 }
 
 bool platformGetWindowSize(int32_t *outW, int32_t *outH) {
