@@ -228,6 +228,40 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
       (Windows) or copies it to a console over FTP, with every path configurable.
 - [x] `.gitignore` covers `build-xbox360/`, `dist/`, `*.xex` and `*.elf` so build/package output
       never lands in the source repository.
+- [x] Milestone 5 — **audio streaming** (D-030): `audio_create_stream`/`audio_destroy_stream` are
+      implemented with a per-voice incremental decoder and a bounded source-frame window refilled on
+      the feeder thread; stream ids live below the instance-id base so existing voice selectors read
+      a stream as a sound. `sprite_create_from_surface` and multi-sampler shaders
+      (`texture_set_stage` + `shader_get_sampler_index`, sampler bindings assigned in GLSL
+      declaration order) are implemented.
+- [x] Milestone 5 — **application surface** (D-029): the application surface is a real X360 surface
+      created/resized through the shared surface path, with the host-target GUI pass letterboxed
+      exactly as `GLCommon_beginGUI`; when eDRAM cannot hold it the renderer falls back to the
+      direct-to-host path with a one-time warning (never silently). The blit uses a point sampler
+      to match the desktop `glBlitFramebuffer(..., GL_NEAREST)`.
+- [x] Milestone 5 — **controller → keyboard/mouse mapping** (D-033): `src/xbox360/x360_input.c`
+      translates controller 1 into the GML keyboard/mouse inputs many 2D titles read, with a
+      compiled-in default (d-pad/left stick → arrows, A → `Z`/Enter, B → `X`/Shift, X → `C`/Ctrl,
+      Start → Enter, Back → Escape) overridden per source by an optional `CONFIG.JSN` beside the
+      `.xex`. Controller → keyboard is on by default; controller → mouse (right stick cursor,
+      configurable buttons/wheel) is opt-in. The effective mapping is logged at startup.
+      `platformGetMousePos` returns the mapped cursor only when mouse mapping is enabled.
+- [x] Milestone 5 — **rumble** (D-034): `gamepad_set_vibration(device, left, right)` is a real GML
+      builtin (previously absent) storing clamped motor strengths in the `GamepadSlot`;
+      `RunnerGamepadState.rumbleSupported` lets a backend report it cannot vibrate (the builtin logs
+      once instead of silently no-op'ing). The Xbox 360 input layer pushes changed values with
+      `XamInputSetState` and zeroes the motors on disconnect.
+- [x] Milestone 5 — **MPEG-1 video playback** (D-035): `VIDEO_BACKEND=mpeg1` is the Xbox 360
+      default and `src/video/mpeg1/mpeg1_video.c` implements the `VideoDecoder` vtable on the
+      vendored, MIT-licensed `vendor/pl_mpeg` decoder (compiled with `-fno-fast-math`). It plays
+      MPEG-1 program streams, uploads frames through `surfaceUploadPixels`, extracts the audio track
+      to `butterscotch_video_extract.wav` for the audio system to stream (audio is the master
+      clock), and falls back to a `.mpg`/`.mpeg` sibling produced by `tools/xbox360/gm_video.sh`,
+      logging the substitution. A non-MPEG-1 file with no sibling fails the open with a clear
+      warning, exactly as the old null backend did.
+- [x] Milestone 5 — docs and tools: `docs/ARCHITECTURE.md` §4.8 and §6 describe video and input;
+      `docs/COMPATIBILITY.md`, `docs/BUILDING.md` §2.2 and `docs/TESTING.md` cover the new
+      features; `tools/xbox360/gm_video.sh` transcodes a video to MPEG-1.
 
 ---
 
@@ -547,6 +581,44 @@ The `.xex` is a XEX2 image whose execution info carries title id `0x42535443` (`
 leaves `BUTTERSCOTCH_COMMIT_HASH`/`BUTTERSCOTCH_COMMIT_DATE` at their `unknown` default, because the
 canonical configure command does not pass them; pass `-DBUTTERSCOTCH_COMMIT_HASH=$(git rev-parse HEAD)`
 to stamp a build with its commit (which then also changes its bytes).
+
+### 5.15 Clean reproducible engine build — VERIFIED (2026-11-19, input mapping + rumble + MPEG-1 video)
+
+The build was repeated from a **fresh directory** after the controller→keyboard/mouse mapping
+(D-033), rumble (D-034) and the MPEG-1 video backend (D-035, compiled with `-fno-fast-math`), to
+confirm the current source reproduces and that the package holds the exact new `.xex`.
+
+**Configure (fresh directory):**
+
+```sh
+rm -rf /tmp/opencode/engine-video
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-video -G Ninja \
+  -DPLATFORM=xbox360 \
+  -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/opencode/engine-video
+```
+
+Result: **success, no warnings or errors** (104/104 targets). A second, independent clean build in
+`/tmp/opencode/engine-video-b` produced a **byte-identical** `.xex` and ELF (`cmp` reported no
+difference), confirming reproducibility.
+
+| Artifact | Size | sha256 |
+|---|---|---|
+| `butterscotch` (ELF) | 5,423,288 bytes | `92f2f569a980b11113277055139e4fca0f0fb7625a3b8e21863733a6c1e182e3` |
+| `butterscotch.xex` | 3,485,696 bytes | `6a0f071ab3e80e19f820f9cefb2b738ab380bd8e45cbf56a90b2f70fe09ca788` |
+
+`tools/xbox360/package.sh /tmp/opencode/engine-video /tmp/opencode/dist-video` was run against this
+build, and `dist-video/butterscotch.xex` hashes to `6a0f071a…` — the package holds exactly this
+`.xex` (`cmp` reported no difference). The `.xex` still carries title id `0x42535443` (`BSTC`).
+
+The `mpeg1_video.c` object is the only one that gets `-fno-fast-math -ffp-contract=off` (a decoder
+must use ordinary IEEE arithmetic); every other object keeps the engine flags. This is the only
+binary-affecting change in this milestone beyond the new sources, and it is confirmed to be applied
+after `-ffast-math` on the compile line.
 
 ## 6. Blockers
 

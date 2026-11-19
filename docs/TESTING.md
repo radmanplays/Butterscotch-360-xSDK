@@ -42,6 +42,10 @@ The port is therefore a **test-ready build that needs runtime verification**, no
 - If the title uses shaders, also generate `data.x360shaders` beside it:
   `python3 tools/xbox360/gm_shaders.py <data.win> --xsdk-root <xsdk>` (needs `glslang` and
   `build/host/libxsc.so`). Without it, `shader_set` draws drop.
+- If the title plays video, transcode each video to MPEG-1 beside the `.xex` with
+  `tools/xbox360/gm_video.sh` (`BUILDING.md` §2.2). The port plays MPEG-1 only.
+- Optionally, a `CONFIG.JSN` beside the `.xex` to change the controller→keyboard/mouse mapping
+  (`BUILDING.md` §3.2). Without it the compiled-in default applies.
 - Either an RGH/JTAG Xbox 360 with an FTP dashboard, or Xenia Canary on Windows.
 
 ## Known environment limits
@@ -104,6 +108,9 @@ still confirms the `.xex` and platform layer load.
 | Triggers / shoulders | As the game defines |
 | Start / Back | Pause; Back may also exit the probe |
 | Controllers 2–4 | Recognised in slots 1–3 |
+| Controller → keyboard (default on) | In a title whose menus read `keyboard_check*` (Undertale), the d-pad/stick move the selection and A/Start confirm, B/Back cancel. The log lists the effective map (`xbox360: controller->keyboard mapping enabled`) |
+| Controller → mouse (opt-in) | With `mouseMapping.enabled` in `CONFIG.JSN`, the right stick moves the cursor and the configured buttons click. With it off, `mouse_x`/`mouse_y` stay fixed |
+| Rumble | A room that calls `gamepad_set_vibration(0, l, r)` runs both motors; they stop when it is called with 0, and on controller disconnect. The log must not show `gamepad_set_vibration: ... no rumble support` |
 
 ### 4. Gameplay
 
@@ -128,7 +135,18 @@ still confirms the `.xex` and platform layer load.
 | Streaming (if used) | `audio_create_stream`/`audio_play_sound` on a stream plays and stops; `audio_destroy_stream` frees it (D-030) |
 | Title exit | The feeder thread stops; no hang at exit |
 
-### 6. Stability
+### 6. Video playback (only if the title calls `video_open`)
+
+| Check | Expected |
+|---|---|
+| Transcode | `tools/xbox360/gm_video.sh intro.mp4 intro.mpg` produces a playable `.mpg` |
+| Playback | `video_open`/`video_draw` show the picture, right side up and correctly scaled |
+| Substitution | The log shows `video: '<file>' is not MPEG-1; using the MPEG-1 file '<file>.mpg' instead` |
+| Audio sync | The extracted track stays in sync (audio is the master clock) |
+| Events | `video_start`/`video_end` async events fire; the title continues after the video |
+| Not MPEG-1 | A title video with no `.mpg`/`.mpeg` sibling logs a clear warning and the title continues (no crash, no hang) |
+
+### 7. Stability
 
 | Check | Expected |
 |---|---|
@@ -151,12 +169,18 @@ without that feature. Seeing the warning is expected; a crash is not.
   (D-032). Only a title that depth-tests through the legacy `d3d_*` layer is affected.
 - Any GameMaker function the engine does not implement — `VM: [<code>] Unknown function "<name>"!`
   once per call site (D-031). This is the expected way to discover a missing feature.
+- Video that is not MPEG-1 and has no `.mpg`/`.mpeg` sibling — `video: '<file>' is not an MPEG-1
+  program stream and no .mpg/.mpeg sibling exists`. The title skips the video and continues. See
+  `docs/BUILDING.md` §2.2 to transcode it.
+- A backend without rumble — `gamepad_set_vibration: this gamepad backend has no rumble support`.
+  The Xbox 360 backend *does* support rumble, so seeing this there is a bug, not the expected path.
 
 Text/fonts, surfaces (create/use/free/resize/draw/copy/readback/write), textured primitives,
 `draw_vertex_buffer` (D-024–D-026), GameMaker shaders through the sidecar (D-027), fog (D-028), the
 application surface (D-029), `sprite_create_from_surface`, multi-sampler shaders
-(`texture_set_stage` + `shader_get_sampler_index`) and audio streaming (D-030) are **implemented**
-and must be exercised, not expected to warn. Verify the shader pipeline first with
+(`texture_set_stage` + `shader_get_sampler_index`), audio streaming (D-030), controller →
+keyboard/mouse (D-033) and rumble (D-034) are **implemented** and must be exercised, not expected to
+warn. Verify the shader pipeline first with
 `python3 tools/xbox360/gm_shaders.py --selftest --xsdk-root <xsdk>`, which needs no game.
 
 If any warning appears and the game misbehaves in exactly that area, that is the documented

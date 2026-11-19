@@ -6,10 +6,12 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-18 (the full engine with the native Xenos renderer cross-compiles to a valid
+Last updated: 2026-11-19 (the full engine with the native Xenos renderer cross-compiles to a valid
 `.xex`; the audio backend is a real mixer; GameMaker shaders compile offline into a
-`data.x360shaders` sidecar and fog is implemented in the default shaders. Nothing has been run on
-an emulator or console, so every "implemented" row below is **cross-compiled but unrun**.)
+`data.x360shaders` sidecar and fog is implemented in the default shaders; the controller can drive
+GML keyboard/mouse input, rumble is wired to `XamInputSetState`, and video plays MPEG-1 through the
+vendored pl_mpeg decoder. Nothing has been run on an emulator or console, so every "implemented"
+row below is **cross-compiled but unrun**.)
 
 ---
 
@@ -21,8 +23,9 @@ an emulator or console, so every "implemented" row below is **cross-compiled but
 | Platform startup / display | implemented; exercised by the cross-compiled probe; engine `.xex` not yet run |
 | Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI, text/fonts (D-024), surfaces (D-025), textured primitives and `draw_vertex_buffer` (D-026), fog, and GameMaker shaders through an offline-compiled sidecar (D-027); **never run** on emulator/console |
 | Audio backend | real mixer implemented (`src/audio/xbox360/`): Ogg Vorbis + WAV decode, resampling, gain/pitch/pan/fades, 6-channel 48 kHz output on an xSDK feeder thread (D-020); **cross-compiled, never run** |
-| Input | four-controller mapping implemented; not console-tested |
+| Input | four-controller mapping implemented, plus controller→keyboard/mouse translation and rumble (D-033, D-034); not console-tested |
 | Game loading / VM | upstream code retained; not yet run on console |
+| Video playback | MPEG-1 via the vendored pl_mpeg decoder (D-035); a title's own non-MPEG-1 video is transcoded with `tools/xbox360/gm_video.sh`; cross-compiled, never run |
 | Physical console testing | not available in this environment |
 
 ## 2. Engine and data
@@ -41,7 +44,7 @@ therefore applies, subject to the platform pieces below.
 | Data structures, arrays, maps | upstream | |
 | Views and cameras | upstream + renderer | renderer side pending |
 | Physics (Box2D) | build-enabled | cross-compiled; box2d linked into the engine `.xex` |
-| Video playback | disabled | `VIDEO_BACKEND=none`; documented limitation |
+| Video playback | MPEG-1 only | `VIDEO_BACKEND=mpeg1`; H.264/MP4, WMV/VC-1 and the other codecs GMS titles ship cannot be decoded here, so a title's video must be transcoded with `tools/xbox360/gm_video.sh`. A non-MPEG-1 file logs a clear warning and the title continues |
 | File picker | disabled | console has no desktop picker |
 
 ## 3. Renderer
@@ -123,9 +126,11 @@ below is verified on an emulator or console.
 | Feature | Status | Notes |
 |---|---|---|
 | Buttons, sticks, triggers | implemented (cross-compiled; unrun) | `XamInputGetState` mapping in `src/xbox360/x360_input.c`; no console test |
-| Rumble | not implemented | upstream GML has no rumble entry point; no fake support added |
+| Rumble | implemented (cross-compiled; unrun) | `gamepad_set_vibration` (new GML builtin) records per-controller motor strengths; the platform pushes them through `XamInputSetState` when they change (D-034). A backend without rumble logs once that the request is recorded but no controller will vibrate |
 | Four controllers | implemented (cross-compiled; unrun) | slots 0–3 map to XAM users 0–3 |
-| Keyboard / mouse | unsupported | console has no keyboard/mouse path in xSDK; position is fixed, events are not fabricated |
+| Controller → keyboard | implemented, on by default (cross-compiled; unrun) | controller 1 is translated into GML key events (`RunnerKeyboard_onKeyDown/onKeyUp`) so titles that read `keyboard_check*` (Undertale's menus) respond. Compiled-in default (d-pad/stick → arrows, A → Z/Enter, B → X/Shift, X → C/Ctrl, Start → Enter, Back → Escape), overridable per button by `CONFIG.JSN` beside the `.xex`; the effective map is logged (D-033) |
+| Controller → mouse | implemented, off by default (cross-compiled; unrun) | opt-in through `CONFIG.JSN` (`mouseMapping`): the right stick moves the cursor, RT/LT/RB/LB drive the buttons and wheel. Off by default because inventing clicks changes how a title behaves (D-033) |
+| Keyboard / mouse hardware | unsupported | the console has none and xSDK exposes none; the port only fabricates input through the explicit mapping above, and never otherwise |
 | Chatpad, wheel, guitar | unsupported | xSDK lacks capabilities query |
 
 ## 6. Filesystem and saves
@@ -153,8 +158,20 @@ below is verified on an emulator or console.
   data-dependent array indexing; `gm_shaders.py` works around the first with float lowering and
   skips shaders it cannot lower. A skipped shader is dropped at draw time (never silently drawn
   with the default pair), so a game relying on one renders visibly wrong and diagnosably.
-- Video playback is disabled.
-- Keyboard/mouse-dependent games are unsupported.
+- Video playback is MPEG-1 only. The console has no H.264/WMV decoder and xSDK exposes no video
+  codec, so the port ships the MIT-licensed `pl_mpeg` MPEG-1/MP2 decoder (`VIDEO_BACKEND=mpeg1`,
+  D-035). A title's own video (usually H.264/MP4 or WMV/VC-1) must be transcoded with
+  `tools/xbox360/gm_video.sh` and placed beside the `.xex`; `video_open("intro.mp4")` then plays
+  `intro.mpg` and logs the substitution. A file that is not MPEG-1 and has no `.mpg`/`.mpeg`
+  sibling logs a clear warning and the title continues exactly as the old null backend did. Video
+  is unrun, so sync (audio is the master clock) and decode throughput are unverified.
+- Games that read `keyboard_check*`/`mouse_*` work through the controller mapping (D-033), not
+  through real keyboard/mouse hardware, which the console does not have. The default map targets
+  Undertale-style 2D titles; anything else is configured in `CONFIG.JSN`. The mapping is logged, so
+  it is never silent.
+- Rumble needs `gamepad_set_vibration`, which is now a real GML builtin (D-034). A title that never
+  calls it (the target title does not) will never vibrate; a title that calls it on a backend
+  without rumble logs once that the request is recorded but nothing will vibrate.
 - GameMaker shaders (GLSL) cannot run on the Xenos as source: it needs precompiled microcode and
   has no runtime GLSL compiler. The port compiles them offline (`tools/xbox360/gm_shaders.py`,
   glslang + `xsc`) into `data.x360shaders` beside `data.win`; the sidecar is derived from the
@@ -219,6 +236,10 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-18 | Host syntax check of the platform layer + renderer | the corrected command in `BUILDING.md` §3.1 (`cc -fsyntax-only -std=c17 -Wall -Wextra -Werror -D_GNU_SOURCE -D__XSDK__ … -I<build-dir>`) | **success**, no warnings or errors (`platform.c`, `x360_input.c`, `log.c`, `main.c`, `x360_renderer.c`) |
 | 2026-11-18 | GML shader pipeline (sidecar) | `python3 tools/xbox360/gm_shaders.py --selftest --xsdk-root /tmp/opencode/ref/xsdk` | **success**: all four synthetic GM-style shaders compile (passthrough, grayscale, arrays, built-ins); `gm_shaders_dump.py` reads the sidecar back (uniform offsets match std430: `gm_Matrices[5]` at float 0, `u_colours[2]` at float 80, `u_values[4]` at float 88). A real title's shaders cannot be tested here: no local `data.win` has a non-empty `SHDR` chunk |
 | 2026-11-18 | Engine build after shader runtime + fog | `cmake --build /tmp/opencode/engine-final2` | **success**, no warnings; `butterscotch_shaders.h` regenerates with the fog push blocks (`X360_VERT_PUSH_REGISTERS = 9`, `X360_FRAG_PUSH_REGISTERS = 2`) and the static assertions match |
+| 2026-11-19 | Input mapping + rumble syntax check | the exact flags from `engine-final5/build.ninja` plus `-fsyntax-only`, on `src/xbox360/x360_input.c`, `src/xbox360/platform.c`, `src/runner_gamepad.c`, `src/vm_builtins.c` | **success**, no warnings |
+| 2026-11-19 | MPEG-1 video backend syntax check | the same flags plus `-isystem vendor/pl_mpeg`, on `src/video/mpeg1/mpeg1_video.c` | **success** after adding `(void) decoder;` to the empty `quit`; pl_mpeg itself compiles clean under `-Wall -Wextra -Wvla` |
+| 2026-11-19 | Clean reproducible engine build (input mapping, rumble, MPEG-1 video) | `rm -rf /tmp/opencode/engine-video` then the exact configure/build in `PORTING_STATUS.md` §5.15 | **success**, 104/104 targets, no warnings; `butterscotch.xex` sha256 `6a0f071a…` (3,485,696 B), `butterscotch` ELF 5,423,288 B sha256 `92f2f569…`; a second clean build (`engine-video-b`) is byte-identical; `xenia_scan` still reports the same 694 skipped instructions (no new Xenia gaps) |
+| 2026-11-19 | `gm_video.sh` | `sh -n tools/xbox360/gm_video.sh` | **success** (syntax). It shells out to ffmpeg, which is not installed here, so a real transcode is not exercised in this environment |
 
 ## 9. Regression targets
 
@@ -231,3 +252,10 @@ regression set. None has run yet.
 4. Audio pitch/duration comparison against desktop for 22.05/44.1/48 kHz sources.
 5. 4:3 output with a 1280x720 logical game.
 6. Surface create/copy/readback test scene.
+7. Controller → keyboard: a room that reads `keyboard_check_pressed(vk_left/right/up/down)` and
+   `keyboard_check_pressed(ord("Z"))`, driven by controller 1, with and without a `CONFIG.JSN`.
+8. Controller → mouse (opt-in): `mouse_x`/`mouse_y` follow the right stick; `mouse_check_button`
+   responds to the configured buttons.
+9. Rumble: a room calling `gamepad_set_vibration(0, 1, 1)`; confirm both motors run and stop.
+10. Video: `gm_video.sh` a short clip to MPEG-1, `video_open`/`video_draw`/`video_close` it; check
+    picture, aspect, sync against the extracted audio, and the `video_start`/`video_end` events.

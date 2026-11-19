@@ -662,3 +662,70 @@ title never uses. Depth testing in this engine is reachable only through the leg
 (`setDepthState` is called only from `d3dApplyState`), and `GLRenderer` itself clears a surface's
 depth only at creation, so depth persistence is already the reference behaviour. The limit is
 therefore documented (`COMPATIBILITY.md`, `TESTING.md`) rather than paid for by every title.
+
+## D-033 — The controller can drive GML keyboard and mouse input, configured by CONFIG.JSN
+
+**Status:** Accepted (Milestone 5)
+
+**Decision:** The Xbox 360 has no keyboard or mouse, but many 2D GameMaker titles read
+`keyboard_check*` and `mouse_*` instead of the gamepad API (Undertale's menus are the common case).
+`src/xbox360/x360_input.c` therefore translates controller 1 into those GML inputs. The mapping has
+a compiled-in default — d-pad and left stick → arrow keys, A → `Z`/Enter, B → `X`/Shift, X →
+`C`/Ctrl, Start → Enter, Back → Escape — which an optional `CONFIG.JSN` beside the `.xex` overrides
+per source (`keyboardMapping.map`, names or numeric key codes; a source mapped to `null` is
+cleared; `stickThreshold` tunes the stick→direction threshold). A button may map to several keys
+because titles differ on whether "confirm" is `Z` or Enter. Controller → keyboard is **on by
+default**. Controller → mouse is **off by default** and enabled through `mouseMapping`
+(`stick`, `speed`, `deadzone`, and `left`/`right`/`middle`/`wheelUp`/`wheelDown` sources): it moves
+a virtual cursor from the right stick and feeds button/wheel events, and `platformGetMousePos`
+returns that cursor only when it is enabled. The effective mapping is logged once at startup, so
+the translation is never silent, and with mouse mapping off the port reports a fixed position rather
+than inventing movement.
+
+**Why:** the PS2 port of this engine does exactly this, config-driven, through
+`RunnerKeyboard_onKeyDown/onKeyUp`; the Xbox 360 port needed the same capability for its target
+title, whose menus are keyboard-driven. A compiled-in default makes it work out of the box while
+`CONFIG.JSN` keeps it fully controllable. Mouse emulation is opt-in because fabricating clicks
+changes how a title behaves in ways its author did not ask for.
+
+## D-034 — Rumble: a real `gamepad_set_vibration` builtin feeding `XamInputSetState`
+
+**Status:** Accepted (Milestone 5)
+
+**Decision:** `gamepad_set_vibration(device, left, right)` is registered as a GML builtin (it was
+not, before). It stores the clamped 0..1 motor strengths in the device's `GamepadSlot`
+(`vibrationLeft`/`vibrationRight`). `RunnerGamepadState` gains a `rumbleSupported` flag; the Xbox
+360 input layer sets it and, once per frame, pushes changed values to the hardware with
+`XamInputSetState(slot, 0, &INPUT_VIBRATION)`, sending a zero vibration when a controller
+disconnects. On a backend that does not set `rumbleSupported`, the builtin logs once that the
+request is recorded but no controller will vibrate.
+
+**Why:** the engine had no rumble anywhere — not even a desktop backend — and `docs/ARCHITECTURE.md`
+incorrectly claimed rumble was already sent. `XamInputSetState` is verified working on hardware
+(xSDK `docs/HARDWARE.md`), so this is a genuine, small addition rather than a fabricated feature.
+The `rumbleSupported` flag keeps the "never a silent no-op" rule: a platform without rumble says so
+instead of letting a game believe a controller is vibrating.
+
+## D-035 — Video playback is MPEG-1 through the vendored pl_mpeg decoder
+
+**Status:** Accepted (Milestone 5)
+
+**Decision:** `VIDEO_BACKEND` gains an `mpeg1` option, which is the Xbox 360 default, and the
+single-file MIT-licensed `pl_mpeg` decoder is vendored under `vendor/pl_mpeg` (with its license).
+`src/video/mpeg1/mpeg1_video.c` implements the `VideoDecoder` vtable on top of it: it opens an
+MPEG-1 program stream, decodes video into an RGBA buffer and uploads it with
+`surfaceUploadPixels` (the same path the FFmpeg backend uses), and extracts the MP2 audio track
+once into `butterscotch_video_extract.wav`, which the audio system streams, so the existing
+audio-driven master clock keeps picture and sound together. Because a title's own video is almost
+never MPEG-1, `open()` falls back to a `.mpg`/`.mpeg` sibling produced by
+`tools/xbox360/gm_video.sh` (the host-side sidecar approach the shader pipeline uses) and logs the
+substitution; if nothing MPEG-1 exists it logs a clear warning and the open fails, so the title
+skips the video exactly as the old null backend did. The backend is compiled with
+`-fno-fast-math` so the IDCT and synthesis window use ordinary IEEE arithmetic.
+
+**Why:** the console has no H.264/WMV decoder and xSDK exposes no video codec; there is no small,
+testable decoder for the containers GMS titles ship. MPEG-1 is the one real format a dependency-free
+decoder can handle on the PowerPC cores, and pl_mpeg is small, permissively licensed and auditable.
+Refusing to implement video at all would leave a documented gap the port could actually close;
+faking it, or silently substituting the null backend, is forbidden by the port's rules. The
+conversion step is explicit and logged, and a non-MPEG-1 file still fails loudly and diagnosably.

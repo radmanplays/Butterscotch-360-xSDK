@@ -119,7 +119,24 @@ the tool against a real `data.win` to see which shaders compile; `tools/xbox360/
 prints a sidecar's contents. `--selftest` compiles synthetic GM-style shaders (writes to the temp
 directory) so the pipeline can be checked without a game.
 
-### 2.2 Diagnosing unsupported functions
+### 2.2 Video playback (MPEG-1)
+
+The console has no H.264/WMV decoder and xSDK exposes no video codec, so the Xbox 360 build
+(`VIDEO_BACKEND=mpeg1`) plays **MPEG-1 program streams** through the vendored
+`vendor/pl_mpeg` decoder. A title's own videos are almost never MPEG-1, so transcode them to
+`.mpg` with the bundled tool and place the result beside `butterscotch.xex`, next to `data.win`:
+
+```sh
+tools/xbox360/gm_video.sh /path/to/intro.mp4 /path/to/intro.mpg
+```
+
+It needs `ffmpeg` on `PATH`. MPEG-1 only accepts standard frame sizes, so the default scales and
+pads to 640x480 keeping the aspect ratio; pass a `-vf scale=...` argument to choose another size.
+`video_open("intro.mp4")` then plays `intro.mpg` automatically and logs the substitution. If no
+MPEG-1 file exists the open fails, the reason is logged, and the title continues exactly as the old
+null backend did. Pass `-DVIDEO_BACKEND=none` to a configure to build without any decoder.
+
+### 2.3 Diagnosing unsupported functions
 
 The `xbox360` platform branch sets `VM_STUB_LOGS_DEFAULT ON`, so `ENABLE_VM_STUB_LOGS` is defined
 and a GameMaker function the engine does not implement logs once per call site to `<title>.log`
@@ -167,6 +184,12 @@ CONSOLE=192.168.0.50 FTP_USER=user FTP_PASS=pass dist/xbox360/run.sh console
 
 `run.sh` reads `XENIA`, `XENIA_ARGS`, `CONSOLE`, `FTP_USER`, `FTP_PASS` and `FTP_DIR` from the
 environment; no machine-specific path is baked in. The full test checklist is in `docs/TESTING.md`.
+
+`CONFIG.JSN` (optional, beside the `.xex`) configures the controller→keyboard/mouse mapping. Without
+it the compiled-in default applies: controller 1 drives the arrow keys and confirm/cancel, so titles
+whose menus read `keyboard_check*` (Undertale is the common case) work out of the box. The effective
+mapping is logged at startup. See `docs/COMPATIBILITY.md` §5 and `docs/DECISIONS.md` D-033 for the
+accepted keys and an example.
 
 ## 4. Host sanity build (no console toolchain)
 

@@ -192,11 +192,11 @@ levels and the ordered smoke test, and `docs/COMPATIBILITY.md` for what is imple
 | Fog | implemented in the default shaders (D-028); not run |
 | Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); not run |
 | Audio streaming (`audio_create_stream`) | implemented with a per-voice incremental decoder (D-030); not run |
-| Input | four controllers mapped; not run |
+| Input | four controllers mapped, plus controller→keyboard/mouse translation and rumble (D-033, D-034); not run |
 | Unimplemented GML functions | logged once per call site to `<title>.log` (D-031); never a silent undefined |
 | Depth/stencil surfaces, full-screen surfaces as render targets | unsupported; logged (D-029) |
 | MRT | not applicable to GMS 1.4 |
-| Video playback, keyboard/mouse | unsupported |
+| Video playback | MPEG-1 through the vendored pl_mpeg decoder (D-035); a title's own non-MPEG-1 video is transcoded with `tools/xbox360/gm_video.sh`; not run |
 
 ### Building
 
@@ -249,11 +249,28 @@ hard-coded.
 The `.xex` is not self-contained. It needs `data.win` (and any files the game reads) in the same
 directory on `game:\`. The PS Vita `textures.bin` bundle is not used on Xbox 360.
 
+Two optional sidecars sit beside the `.xex`:
+
+- `data.x360shaders` — the offline-compiled GameMaker shaders (`tools/xbox360/gm_shaders.py`); without
+  it, `shader_set` draws are dropped (never silently drawn with the default pair).
+- `intro.mpg` (and friends) — a title's video, transcoded to MPEG-1 (`tools/xbox360/gm_video.sh`);
+  `video_open("intro.mp4")` plays the `.mpg` sibling automatically.
+
+An optional `CONFIG.JSN` beside the `.xex` overrides the controller→keyboard/mouse mapping (see
+Controls).
+
 ### Controls
 
 The standard Xbox 360 controller, four players, mapped to Butterscotch's gamepad state: D-pad and
-both sticks, A/B/X/Y, Start/Back, both shoulders and both analog triggers. Rumble, keyboard and
-mouse are not implemented.
+both sticks, A/B/X/Y, Start/Back, both shoulders and both analog triggers.
+
+The console has no keyboard or mouse, but many 2D titles (Undertale's menus) read `keyboard_check*`
+and `mouse_*` instead of the gamepad API, so controller 1 is also translated into those inputs. The
+compiled-in default — d-pad/left stick → arrows, A → `Z`/Enter, B → `X`/Shift, X → `C`/Ctrl,
+Start → Enter, Back → Escape — makes those titles playable out of the box; a `CONFIG.JSN` beside the
+`.xex` overrides it per source, and the effective mapping is logged at startup. Controller → mouse
+is opt-in through `CONFIG.JSN` (off by default, because fabricating clicks changes how a title
+behaves). `gamepad_set_vibration(device, left, right)` drives the rumble motors.
 
 ### Known issues
 
@@ -262,13 +279,16 @@ mouse are not implemented.
   (see `docs/DECISIONS.md` D-022).
 - Surfaces, text/fonts, GameMaker shaders and fog are implemented but have never run on hardware;
   a GameMaker shader the offline tool could not compile drops its draw rather than falling back.
-- Audio is whole-asset (not streaming): a large track is decoded to PCM at first play.
+- Video is **MPEG-1 only**: the console has no H.264/WMV decoder, so a title's own video must be
+  transcoded with `tools/xbox360/gm_video.sh`. A non-MPEG-1 file with no `.mpg`/`.mpeg` sibling logs
+  a clear warning and the title skips the video.
+- Audio is decoded whole-asset except for `audio_create_stream`, which decodes incrementally.
 
 ### License and attribution
 
 Butterscotch's license is in [`LICENSE`](LICENSE). The port links xSDK (see its own license) and
-the vendored `stb_vorbis` (public domain / MIT). It ships **no** Microsoft SDK material and **no**
-game data.
+vendors `stb_vorbis` (public domain / MIT) and `pl_mpeg` (MIT, for MPEG-1 video on Xbox 360). It
+ships **no** Microsoft SDK material and **no** game data.
 
 ## CLI parameters
 

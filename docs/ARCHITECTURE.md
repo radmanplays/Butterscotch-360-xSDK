@@ -81,8 +81,9 @@ files patched are listed in section 9.
 Per frame, `src/loop.c` calls `platformHandleEvents`, updates the VM and Runner, calls
 `platformSwapBuffers` at the end, then `platformSleepUntil`.
 
-- `platformHandleEvents` polls all four `XamInputGetState` slots. Keyboard and mouse are
-  never fabricated.
+- `platformHandleEvents` polls all four `XamInputGetState` slots and translates controller 1 into
+  the GML keyboard/mouse inputs described in §6. Real keyboard and mouse hardware is never
+  fabricated; only the explicit, logged controller mapping produces those events.
 - The renderer's `beginFrame` calls `X360_presentBegin()`, which calls
   `xsdk_present_begin()` and records the front-buffer address. The renderer then binds
   eDRAM with `xsdk_gpu_set_target` and draws the room, GUI and overlay into it.
@@ -241,6 +242,26 @@ used only for developer diagnostics, never for game text.
 This is the highest-risk area and is isolated so the rest of the renderer works with the
 built-in shaders even when a game shader is unsupported.
 
+### 4.8 Video playback
+
+The console has no H.264/WMV decoder and xSDK exposes no video codec, so `VIDEO_BACKEND=mpeg1`
+(the Xbox 360 default) plays **MPEG-1 program streams** through the vendored, MIT-licensed
+`vendor/pl_mpeg` decoder (D-035). `src/video/mpeg1/mpeg1_video.c` implements the shared
+`VideoDecoder` vtable:
+
+- `open` probes the file with `plm_probe`; if it is not an MPEG-1 program stream it tries a
+  `.mpg`/`.mpeg` sibling produced by `tools/xbox360/gm_video.sh` and logs the substitution. With no
+  MPEG-1 file the open fails and the title skips the video, exactly as the old null backend did —
+  the failure is logged, never silent.
+- `update` decodes the frames due for the current clock, converts the last one to RGBA and keeps it;
+  `draw` uploads it with `surfaceUploadPixels`, the same renderer entry point the FFmpeg backend
+  uses, so video shares the surface path.
+- The extracted audio track (`extractAudio`) is written to `butterscotch_video_extract.wav`, which
+  the audio system streams; the audio position is the master clock (`setMasterClock`), so picture and
+  sound stay together.
+- The decoder is compiled with `-fno-fast-math` so the IDCT and synthesis window use ordinary IEEE
+  arithmetic.
+
 ## 5. Audio
 
 `src/audio/xbox360/x360_audio_system.c` implements `src/audio_system.h` as a **real mixer**
@@ -278,10 +299,17 @@ call, debounces nothing, and fills the upstream gamepad state:
 - Buttons map to `runner_gamepad.h` constants.
 - Sticks are passed through with the deadzone policy documented in
   `docs/COMPATIBILITY.md`; triggers map to the engine's trigger fields.
-- Rumble is sent with `XamInputSetState` only when the requested value changes.
-- Keyboard and mouse are absent on the console. `platformGetMousePos` reports a fixed
-  position, and keyboard events are never fabricated; games that require them are listed
-  as unsupported rather than given fake input.
+- Rumble: `gamepad_set_vibration` (a GML builtin, D-034) stores the requested motor strengths in the
+  `GamepadSlot`; the input layer pushes changed values with `XamInputSetState` (and a zero vibration
+  when a controller disconnects). A backend that cannot drive the motors sets `rumbleSupported`
+  false and the builtin reports the request as unsupported instead of pretending it took effect.
+- Keyboard and mouse hardware is absent on the console, but controller 1 is translated into the GML
+  keyboard/mouse inputs many 2D titles read (D-033). The mapping is a compiled-in default —
+  d-pad/left stick → arrows, A → `Z`/Enter, B → `X`/Shift, X → `C`/Ctrl, Start → Enter, Back →
+  Escape — overridden per source by an optional `CONFIG.JSN` beside the `.xex`, and the effective
+  mapping is logged once at startup. Controller → keyboard is on by default; controller → mouse is
+  opt-in (`mouseMapping`), because fabricating clicks changes how a title behaves. With mouse
+  mapping off, `platformGetMousePos` reports a fixed position rather than inventing movement.
 
 ## 7. Filesystem
 

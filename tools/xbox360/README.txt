@@ -16,6 +16,16 @@ Not included
   data.x360shaders  optional. GML shaders are compiled offline (tools/xbox360/gm_shaders.py)
                      into this sidecar. Without it the title runs, but any draw that sets a
                      shader is dropped rather than silently drawn with the default shader.
+  CONFIG.JSN         optional. Overrides the controller->keyboard/mouse mapping (see Controls).
+  *.mpg / *.mpeg     optional. Video is MPEG-1 only (tools/xbox360/gm_video.sh); video_open()
+                     plays the MPEG-1 sibling of the file the title names.
+
+Controls
+--------
+  Controller 1 also drives GML keyboard/mouse input, because the console has no keyboard and many
+  2D titles read keyboard_check* (Undertale's menus). The default is: d-pad/left stick -> arrows,
+  A -> Z/Enter, B -> X/Shift, X -> C/Ctrl, Start -> Enter, Back -> Escape. Edit CONFIG.JSN to change
+  it; the effective mapping is written to the log. gamepad_set_vibration() drives the rumble motors.
 
 How to run
 ----------
@@ -41,4 +51,5 @@ What to expect
   text/fonts, surfaces, textured primitives, vertex buffers and fog are implemented. GML shaders
   run when data.x360shaders is present (see above); a shader that is missing or could not be
   compiled is reported in the log and its draws are dropped, never replaced with the default
-  shader.
+  shader. Video is MPEG-1 only; a non-MPEG-1 file with no .mpg/.mpeg sibling logs a warning and the
+  title skips it.
