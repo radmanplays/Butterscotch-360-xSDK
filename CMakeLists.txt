@@ -244,18 +244,29 @@ else()
 endif()
 
 # Video playback backend
+#  ffmpeg - desktop: any container/codec FFmpeg supports.
+#  mpeg1  - Xbox 360: MPEG-1 program streams through the vendored pl_mpeg decoder (no SDK codec).
+#  none   - no playback; video_open() logs and the title continues.
 if(PLATFORM STREQUAL "xbox360")
-    set(VIDEO_BACKEND "none" CACHE STRING "Video playback backend (ffmpeg or none)")
+    set(VIDEO_BACKEND "mpeg1" CACHE STRING "Video playback backend (ffmpeg, mpeg1 or none)")
 else()
-    set(VIDEO_BACKEND "ffmpeg" CACHE STRING "Video playback backend (ffmpeg or none)")
+    set(VIDEO_BACKEND "ffmpeg" CACHE STRING "Video playback backend (ffmpeg, mpeg1 or none)")
 endif()
 set(BUTTERSCOTCH_FFMPEG_STATIC_LIBS "")
 
-if(NOT VIDEO_BACKEND STREQUAL "ffmpeg" AND NOT VIDEO_BACKEND STREQUAL "none")
+if(NOT VIDEO_BACKEND STREQUAL "ffmpeg" AND NOT VIDEO_BACKEND STREQUAL "mpeg1"
+   AND NOT VIDEO_BACKEND STREQUAL "none")
     message(FATAL_ERROR "Invalid VIDEO_BACKEND: ${VIDEO_BACKEND}")
 endif()
 
-if(VIDEO_BACKEND STREQUAL "ffmpeg")
+if(VIDEO_BACKEND STREQUAL "mpeg1")
+    # pl_mpeg: a single-file, MIT-licensed MPEG-1/MP2 decoder with no dependencies beyond the C
+    # library. The implementation is compiled into the one backend source that defines
+    # PL_MPEG_IMPLEMENTATION.
+    add_compile_definitions(BUTTERSCOTCH_VIDEO_MPEG1)
+    set(BUTTERSCOTCH_VIDEO_MPEG1 1)
+    target_include_directories(butterscotch SYSTEM PUBLIC ${CMAKE_SOURCE_DIR}/vendor/pl_mpeg)
+elseif(VIDEO_BACKEND STREQUAL "ffmpeg")
     find_package(PkgConfig)
     if(PKG_CONFIG_FOUND)
         if(PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch")
@@ -442,6 +453,14 @@ endif()
 # Video playback source
 if(BUTTERSCOTCH_FFMPEG)
     target_sources(butterscotch PRIVATE src/video/ffmpeg/ffmpeg.c)
+elseif(BUTTERSCOTCH_VIDEO_MPEG1)
+    target_sources(butterscotch PRIVATE src/video/mpeg1/mpeg1_video.c)
+    if(NOT MSVC)
+        # A video decoder must not be compiled with the engine's -ffast-math: the MPEG-1 IDCT and the
+        # MP2 synthesis window rely on ordinary IEEE arithmetic, and reassociation can change output.
+        set_source_files_properties(src/video/mpeg1/mpeg1_video.c
+            PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+    endif()
 elseif(BUTTERSCOTCH_VIDEO_NULL)
     target_sources(butterscotch PRIVATE src/video/null_video.c)
 endif()
