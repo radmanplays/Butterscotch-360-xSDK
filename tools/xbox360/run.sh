@@ -49,9 +49,17 @@ case "$mode" in
         : "${FTP_PASS:?set FTP_PASS}"
         dir=${FTP_DIR:-Hdd1/xsdk/butterscotch}
         curl -T "$xex" --ftp-create-dirs "ftp://$CONSOLE/$dir/" --user "$FTP_USER:$FTP_PASS"
-        if [ -f "$here/data.win" ]; then
-            curl -T "$here/data.win" "ftp://$CONSOLE/$dir/" --user "$FTP_USER:$FTP_PASS"
-        fi
+        # data.win plus every optional sidecar the title can load from beside the .xex:
+        #   *.ogg               streamed audio (games that keep music outside data.win)
+        #   credits.txt         text some games read at runtime
+        #   *.mpg / *.mpeg      video files opened by video_open
+        #   data.x360shaders    translated shader sidecar (only if the game has shaders)
+        #   CONFIG.JSN          optional controller mapping override
+        for f in "$here/data.win" "$here"/*.ogg "$here"/*.mpg "$here"/*.mpeg \
+                 "$here/data.x360shaders" "$here/CONFIG.JSN" "$here/credits.txt"; do
+            [ -f "$f" ] || continue
+            curl -T "$f" "ftp://$CONSOLE/$dir/" --user "$FTP_USER:$FTP_PASS"
+        done
         echo "run: launch $dir/butterscotch.xex from the console's dashboard"
         ;;
     *)
