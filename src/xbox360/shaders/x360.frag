@@ -2,7 +2,6 @@
 // A vertex colour and texture coordinate, interpolated across the triangle.
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec2 v_uv;
-layout(location = 2) in float v_fog;
 
 layout(location = 0) out vec4 o_color;
 
@@ -18,7 +17,5 @@ void main()
 	vec4 colour = texture(u_texture, v_uv) * v_color;
 	// Xenos has no fixed-function alpha test; GameMaker's is a hard cutoff on the sampled alpha.
 	if (pc.u_alpha_test.y > 0.5 && colour.a < pc.u_alpha_test.x) discard;
-	// Fog replaces the RGB with the fog colour by the vertex stage's factor, keeping alpha.
-	colour.rgb = mix(colour.rgb, pc.u_fog_color.rgb, clamp(v_fog, 0.0, 1.0) * pc.u_fog_color.a);
 	o_color = colour;
 }

@@ -824,10 +824,21 @@ elseif(PLATFORM STREQUAL "xbox360")
     set(PLATFORM_LIBRARIES bzip2 stb_ds sha1 stb_vorbis)
     target_link_libraries(butterscotch PRIVATE ${PLATFORM_LIBRARIES})
 
-    # The native renderer's GLSL, compiled into butterscotch_shaders.h for x360_renderer.c. Generated
-    # for every xbox360 build: the renderer source is globbed into the platform sources whether or not
+    # The native renderer's default shaders, generated into butterscotch_shaders.h for x360_renderer.c.
+    # The pixel shader is compiled from GLSL; the vertex shader is hand-assembled by the same xSDK encoders
+    # its own samples use, because xsc-compiled vertex microcode drew nothing on Xenos. Generated for every
+    # xbox360 build: the renderer source is globbed into the platform sources whether or not
     # ENABLE_XBOX360_RENDERER is on, so the header has to exist either way.
-    xsdk_add_shaders(butterscotch src/xbox360/shaders/x360.vert src/xbox360/shaders/x360.frag)
+    set(X360_SHADER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/butterscotch_shaders.h")
+    set(X360_SHADER_GENERATOR "${CMAKE_CURRENT_SOURCE_DIR}/tools/xbox360/gen_default_shaders.py")
+    set(X360_FRAG_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/xbox360/shaders/x360.frag")
+    add_custom_command(OUTPUT "${X360_SHADER_HEADER}"
+        COMMAND python3 "${X360_SHADER_GENERATOR}" --output "${X360_SHADER_HEADER}"
+            --xsdk-root "${XSDK_ROOT}" "${X360_FRAG_SOURCE}"
+        DEPENDS "${X360_SHADER_GENERATOR}" "${X360_FRAG_SOURCE}"
+        VERBATIM)
+    target_sources(butterscotch PRIVATE "${X360_SHADER_HEADER}")
+    target_include_directories(butterscotch PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
     # Packs build/butterscotch.elf into butterscotch.xex beside it.
     xsdk_add_xex(butterscotch TITLE_ID 0x42535443 NAME "Butterscotch")
