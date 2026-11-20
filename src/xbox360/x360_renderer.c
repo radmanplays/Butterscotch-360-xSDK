@@ -1192,6 +1192,7 @@ static void x360DrawSpriteTiled(Renderer *renderer, int32_t tpagIndex,
 static void x360Init(Renderer *renderer, DataWin *dataWin) {
     X360Renderer *r = (X360Renderer *)renderer;
     renderer->dataWin = dataWin;
+    logInfo("X360: init: entering renderer init\n");
 
     // Freeze the data.win asset counts so a dynamic sprite (sprite_create_from_surface) can be
     // told apart from the title's own pages, TPAG items and sprites.
@@ -1222,6 +1223,7 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
         return;
     }
     r->vertexArenaAddress = xsdk_gpu_address(r->vertexArena);
+    logInfo("X360: init: vertex arena ready\n");
 
     // The shaders: one pair for every draw, with the vertex layout x360.vert declares.
     NTSTATUS status = xsdk_shader_load(&r->vertShader, x360_vert.container, x360_vert.container_bytes);
@@ -1244,6 +1246,8 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
         return;
     }
 
+    logInfo("X360: init: shaders ready\n");
+
     // A 1x1 white texture for untextured draws.
     status = xsdk_texture_create(&r->whiteTexture, XSDK_FORMAT_R8G8B8A8, 1, 1, 1, true);
     if (!NT_SUCCESS(status)) {
@@ -1251,6 +1255,7 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
         return;
     }
     r->whiteTextureReady = true;
+    logInfo("X360: init: white texture created\n");
     static const uint32_t white = 0xFFFFFFFFu;
     xsdk_texture_upload(&r->whiteTexture, 0, &white, 4);
     xsdk_gpu_invalidate(r->whiteTexture.address, r->whiteTexture.size_bytes);
@@ -1258,10 +1263,12 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
     r->samplerFilter = 0xFFFFFFFFu; // force the first applySampler to build the state
     r->samplerWrap = 0xFFFFFFFFu;
     x360ApplySampler(r, true);
+    logInfo("X360: init: sampler state ready\n");
 
     r->shadersReady = true;
     // Load the GameMaker shaders from the sidecar, if the title has any. This needs the file
     // system, which the runner sets before init.
+    logInfo("X360: init: loading GameMaker shaders\n");
     x360GmShadersLoad(r);
     logInfo("X360: native Xenos renderer initialized\n");
 }

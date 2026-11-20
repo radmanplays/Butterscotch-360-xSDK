@@ -738,7 +738,6 @@ static void x360Init(AudioSystem *audio, DataWin *dataWin, FileSystem *fileSyste
     for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) a->voices[i].decoded = -1;
     for (uint32_t i = 0; i < X360_AUDIO_MAX_VOICES; i++) a->voices[i].stream = -1;
     for (uint32_t i = 0; i < X360_AUDIO_CACHE_SLOTS; i++) a->decoded[i].audioFile = -1;
-    RtlInitializeCriticalSection(&a->lock);
 
     const NTSTATUS status = xsdk_audio_open(0);
     if (!NT_SUCCESS(status)) {
@@ -1578,6 +1577,10 @@ static AudioSystemVtable x360Vtable;
 
 X360AudioSystem *X360AudioSystem_create(void) {
     X360AudioSystem *a = (X360AudioSystem *)safeCalloc(1, sizeof(X360AudioSystem));
+    // Runner_reset() calls stopAll() before audio init, so the lock must be
+    // valid as soon as the object exists — entering a calloc-zeroed critical
+    // section hangs forever on Xenon.
+    RtlInitializeCriticalSection(&a->lock);
     x360Vtable.init = x360Init;
     x360Vtable.destroy = x360Destroy;
     x360Vtable.update = x360Update;

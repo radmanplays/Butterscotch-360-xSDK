@@ -2313,6 +2313,7 @@ void Runner_reset(Runner* runner) {
 
     // Reset VM state
     VM_reset(runner->vmContext);
+    logInfo("Runner: reset: after VM_reset\n");
 
     runner->pendingRoom = -1;
     runner->asyncLoadMapId = -1;
@@ -2334,8 +2335,11 @@ void Runner_reset(Runner* runner) {
     runner->currentRoomOrderPosition = -1;
     runner->nextInstanceId = runner->dataWin->gen8.lastObj + 1;
     runner->savedRoomStates = (SavedRoomState *)safeCalloc(runner->dataWin->room.count, sizeof(SavedRoomState));
+    logInfo("Runner: reset: savedRoomStates ready\n");
     runner->nextLayerId = 1;
+    logInfo("Runner: reset: calling audio stopAll\n");
     runner->audioSystem->vtable->stopAll(runner->audioSystem);
+    logInfo("Runner: reset: audio stopAll done\n");
 
     // Allocate the per-object instance list array once.
     // We don't need to reinitialize the list because the objt.count is fixed for this data.win.
@@ -2361,6 +2365,7 @@ void Runner_reset(Runner* runner) {
     arrsetlen(runner->cachedDrawables, 0);
     runner->drawableListStructureDirty = true;
     runner->drawableListSortDirty = false;
+    logInfo("Runner: reset: complete\n");
 }
 
 static int compareTargetObjectIndexAscending(const void *a, const void *b) {
@@ -2702,8 +2707,11 @@ Runner* Runner_create(DataWin* dataWin, VMContext* vm, Renderer* renderer, FileS
     vm->runner = (struct Runner*) runner;
 
     renderer->texFilter = (dataWin->optn.info & 0x2) != 0;
+    logInfo("Runner: initializing renderer\n");
     renderer->vtable->init(renderer, dataWin);
+    logInfo("Runner: initializing audio\n");
     audioSystem->vtable->init(audioSystem, dataWin, fileSystem);
+    logInfo("Runner: initialization complete\n");
 
     return runner;
 }

@@ -1060,7 +1060,9 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
 
         // Initialize the first room and fire Game Start / Room Start events
+        logInfo("loop: initializing first room\n");
         Runner_initFirstRoom(runner);
+        logInfo("loop: entering main loop\n");
 
         // Main loop
         bool debugShowCollisionMasks = false;
