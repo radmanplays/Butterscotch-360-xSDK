@@ -25,14 +25,16 @@ Each level is a real, observable step. A claim must name the highest level it re
 |---|---|
 | cross-compiled | **yes** — engine `.xex`, byte-identical on a clean rebuild |
 | packaged | **yes** — `tools/xbox360/package.sh` produces `.xex` + launcher + README |
-| emulator launched | **no** — no Xenia build for this host (Linux aarch64) |
-| title menu reached | **no** |
-| gameplay reached | **no** |
-| input tested | **no** |
-| audio tested | **no** |
+| emulator launched | **yes** — native AArch64 Xenia Edge, guest reaches `data.win` load and xSDK display open |
+| title menu reached | **partly** — first room loads and the main loop runs, including a room transition and texture-page uploads (Undertale has no separate title screen) |
+| gameplay reached | **yes (emulator only)** — room 0 → room 1 transition, instances run, ~2000 guest frames observed |
+| input tested | **no** — key injection could not be correlated with in-game state under software Vulkan |
+| audio tested | **no** — mixer starts in one emulator run, but audible output cannot be validated headlessly |
 | console tested | **no** |
 
-The port is therefore a **test-ready build that needs runtime verification**, not a verified one.
+The port is **runtime-verified in an emulator up to the main loop**, but not on hardware, and
+rendering, audio, and input remain visually/audibly unverified. See §"Emulator verification
+(2026-11-20)" below and `COMPATIBILITY.md` §1.
 
 ## What you need
 
@@ -50,14 +52,52 @@ The port is therefore a **test-ready build that needs runtime verification**, no
 
 ## Known environment limits
 
-- **Xenia cannot get past display init.** Xenia has no display controller, so
-  `xsdk_present_open` fails with `0xC00000BB` and the title ends there (xSDK
-  `docs/GETTING_STARTED.md` §9). Xenia proves only that the `.xex` loads, the C runtime runs and
-  the platform layer reaches the display call. Use it as a crash/start-up smoke check; the console
-  is the real test.
+- **Xenia Canary cannot run on this host.** Its official Quickstart requires an x86 CPU with
+  AVX/AVX2 and its Linux AppImage is x86-64. x86 emulation with box64 fails at GTK startup.
+- **Xenia Edge (native AArch64 source build) runs the title**, but only with two local emulator
+  changes: `allow_game_relative_writes = true` (otherwise the guest log is silently downgraded to
+  read-only), and an emulated `DC_LUT_AUTOFILL` done bit (register `0x1928`, otherwise
+  `fill_lut()` times out). With those, the guest reaches the main loop. No GPU is available: only
+  Mesa `llvmpipe` (software Vulkan) and a dummy X display, so **no visual output was validated**.
+- **Xenia Edge is unstable here.** Repeated runs stop at different points (some at
+  `XAudioRegisterRenderDriverClient` during audio init) and some end in an emulator SIGSEGV.
+  Treat emulator results as smoke evidence only; the console is the real test.
 - **`xenia_scan` reports 694 skipped instructions** (692 `rldic` + 2 `mcrf`; wuffs, box2d, newlib
   `_dtoa_r`, ~299 engine/VM functions). These are a Xenia limitation, not a port defect: the
   console executes them correctly (D-022). Under Xenia the affected functions are unreliable.
+
+## Emulator verification (2026-11-20)
+
+A native AArch64 Xenia Edge build (source commit `e49f15f59`, Clang 21, LTO off) was used to
+reproduce and debug the real-hardware startup freeze. Guest log from the fixed XEX:
+
+```
+VM: Reset complete
+VM: Reset complete
+Runner: reset: after VM_reset
+Runner: reset: savedRoomStates ready
+Runner: reset: calling audio stopAll
+Runner: reset: audio stopAll done
+Runner: reset: complete
+Runner: initializing renderer
+X360: native Xenos renderer initialized
+Runner: initializing audio
+X360 audio: mixer started (48000 Hz, 6 channels, 32 voices)
+Runner: initialization complete
+loop: entering main loop
+Runner: Room loaded: room_start (room 0) with 2 instances
+Room changed: room_start (room 0) -> room_introstory (room 1)
+X360: loaded TXTR page 22 (1024x2048), 19 (1024x1024), 6 (1024x2048)
+```
+
+The pre-fix XEX stopped immediately after `Runner: reset: calling audio stopAll`, pinpointing a
+calloc-zeroed critical section entered by `x360StopAll()` before `x360Init()` — fixed by
+initializing the lock in `X360AudioSystem_create()` (commit `11cfbba`).
+
+Shader translation succeeded for four guest shader permutations; Xenia reported a 1280x720
+swapchain and the guest dispatch loop ran ~2000 frames. **Visual correctness, audible audio, and
+input mapping remain unverified** because the host has no GPU and input injection could not be
+correlated to game state.
 
 ## Logs
 

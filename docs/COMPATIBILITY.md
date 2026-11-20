@@ -6,12 +6,12 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-19 (the full engine with the native Xenos renderer cross-compiles to a valid
-`.xex`; the audio backend is a real mixer; GameMaker shaders compile offline into a
-`data.x360shaders` sidecar and fog is implemented in the default shaders; the controller can drive
-GML keyboard/mouse input, rumble is wired to `XamInputSetState`, and video plays MPEG-1 through the
-vendored pl_mpeg decoder. Nothing has been run on an emulator or console, so every "implemented"
-row below is **cross-compiled but unrun**.)
+Last updated: 2026-11-20 (a native AArch64 Xenia Edge build now runs the fixed engine `.xex` into
+the main loop: renderer and audio initialize, the first two rooms load, texture pages upload and
+guest frames are dispatched. A real-hardware startup freeze was reproduced in the emulator and
+fixed in commit `11cfbba`: `Runner_reset()` called `stopAll()` before audio init, entering a
+zeroed critical section. Visual output, audible audio and input are still unverified — the test
+host has no GPU or display; nothing has been run on a physical console.)
 
 ---
 
@@ -19,13 +19,13 @@ row below is **cross-compiled but unrun**.)
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | probe `.xex` and the full engine `.xex` **cross-compiled** (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) |
-| Platform startup / display | implemented; exercised by the cross-compiled probe; engine `.xex` not yet run |
-| Xenos renderer | implemented and **cross-compiled** (links into the engine `.xex`): drawing, texture upload/sampling, blending, alpha test, colour-write/depth/cull, views, GUI, text/fonts (D-024), surfaces (D-025), textured primitives and `draw_vertex_buffer` (D-026), fog, and GameMaker shaders through an offline-compiled sidecar (D-027); **never run** on emulator/console |
-| Audio backend | real mixer implemented (`src/audio/xbox360/`): Ogg Vorbis + WAV decode, resampling, gain/pitch/pan/fades, 6-channel 48 kHz output on an xSDK feeder thread (D-020); **cross-compiled, never run** |
-| Input | four-controller mapping implemented, plus controller→keyboard/mouse translation and rumble (D-033, D-034); not console-tested |
-| Game loading / VM | upstream code retained; not yet run on console |
-| Video playback | MPEG-1 via the vendored pl_mpeg decoder (D-035); a title's own non-MPEG-1 video is transcoded with `tools/xbox360/gm_video.sh`; cross-compiled, never run |
+| Build system (`PLATFORM=xbox360`) | probe `.xex` and full engine `.xex` **cross-compiled**; clean rebuild byte-identical (SHA-256 `ffdb44eb97eb8b6c9ab9ba3f980f85edc20ac2aebcea7a443462950a9937b408`) |
+| Platform startup / display | **emulator-verified**: `data.win` loads, xSDK display opens at 1280x720, line counter advances, title name logged |
+| Xenos renderer | **emulator-launched**: initialization completes (vertex arena, shaders, white texture, sampler state, GameMaker shader sidecar load); texture pages upload and four shader permutations are translated by Xenia. Drawing correctness not visually verified |
+| Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
+| Input | four-controller mapping plus controller→keyboard/mouse translation and rumble (D-033, D-034) compiled; key injection under software Vulkan could not be correlated to in-game state — **unverified** |
+| Game loading / VM | **emulator-verified**: Undertale WAD16 loads, VM maps 6509 functions, two rooms load, instances run, main loop advances ~2000 frames |
+| Video playback | MPEG-1 via vendored pl_mpeg (D-035) cross-compiled, **never run**; Undertale uses no video |
 | Physical console testing | not available in this environment |
 
 ## 2. Engine and data

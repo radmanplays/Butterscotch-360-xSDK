@@ -1,15 +1,17 @@
 # Porting Status
 
-**Last updated:** 2026-11-17 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, the
-**audio backend is a real mixer**, and a **clean rebuild is byte-identical**; nothing has run on
-hardware)
+**Last updated:** 2026-11-20 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, a
+**clean rebuild is byte-identical**, and a native AArch64 Xenia Edge build now runs it into the
+main loop. A real-hardware startup freeze was reproduced in the emulator and fixed in `11cfbba`.
+No physical console test has been possible.)
 **Branch:** `xbox360`
-**HEAD:** `5085508 docs(xbox360): record audio backend, renderer fixes, packaging and test plan` (local only; the four code/docs commits below it are `55d4450`, `7856414`, `cb79746`, `8912f37`)
-**Current milestone:** 4 — real audio backend, renderer defect fixes, and a test package. The
-probe `.xex` and the full engine `.xex` (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`,
-`ENABLE_XBOX360_RENDERER=ON`) both build, and a fresh configure/build reproduces the engine `.xex`
-byte for byte. The engine has **not** been run on an emulator or console, so no rendering or audio
-behaviour is verified (sections 6–7).
+**HEAD:** `11cfbba xbox360: fix startup hang in audio stopAll before audio init` (pushed to `origin/xbox360`)
+**Current milestone:** 5 — first runtime verification. The engine `.xex`
+(`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
+reproducibly (SHA-256 `ffdb44eb97eb8b6c9ab9ba3f980f85edc20ac2aebcea7a443462950a9937b408`). On a
+native AArch64 Xenia Edge build it loads Undertale, opens the display, initializes the renderer and
+audio mixer, loads two rooms and dispatches ~2000 frames. Visual output, audible audio and input
+remain unverified (sections 6–7; see `TESTING.md` §"Emulator verification").
 
 ---
 
