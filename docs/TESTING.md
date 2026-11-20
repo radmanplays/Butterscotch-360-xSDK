@@ -57,8 +57,10 @@ rendering, audio, and input remain visually/audibly unverified. See §"Emulator 
 - **Xenia Edge (native AArch64 source build) runs the title**, but only with two local emulator
   changes: `allow_game_relative_writes = true` (otherwise the guest log is silently downgraded to
   read-only), and an emulated `DC_LUT_AUTOFILL` done bit (register `0x1928`, otherwise
-  `fill_lut()` times out). With those, the guest reaches the main loop. No GPU is available: only
-  Mesa `llvmpipe` (software Vulkan) and a dummy X display, so **no visual output was validated**.
+  `fill_lut()` times out). With those, the guest reaches the main loop. No hardware GPU is
+  available: rendering runs through Mesa `llvmpipe` (software Vulkan) on a dummy X display. This
+  is enough to capture real guest frames and check them pixel-by-pixel (see below), but it is not
+  a substitute for a physical console.
 - **Xenia Edge is unstable here.** Repeated runs stop at different points (some at
   `XAudioRegisterRenderDriverClient` during audio init) and some end in an emulator SIGSEGV.
   Treat emulator results as smoke evidence only; the console is the real test.
@@ -95,9 +97,43 @@ calloc-zeroed critical section entered by `x360StopAll()` before `x360Init()` �
 initializing the lock in `X360AudioSystem_create()` (commit `11cfbba`).
 
 Shader translation succeeded for four guest shader permutations; Xenia reported a 1280x720
-swapchain and the guest dispatch loop ran ~2000 frames. **Visual correctness, audible audio, and
-input mapping remain unverified** because the host has no GPU and input injection could not be
-correlated to game state.
+swapchain and the guest dispatch loop ran ~2000 frames. **Audible audio and input mapping remain
+unverified** because the host has no audio device and input injection could not be correlated to
+game state. Visual output has since been checked in Xenia Edge (see the next section); physical
+console rendering of this build is still unverified.
+
+## Black-screen diagnosis and fix (2026-11-20)
+
+The first fixed XEX (SHA-256 `ffdb44eb97eb8b6c9ab9ba3f980f85edc20ac2aebcea7a443462950a9937b408`)
+booted into Undertale with working audio, but the screen stayed black. Isolating the stages:
+
+1. Every GLSL vertex shader compiled by `xsc` produced no visible geometry on Xenos, even with
+   `gl_Position` hardcoded. The alternative prototype in `gen_default_vs.py` failed for a
+   concrete reason: each instruction in a Xenos `kExec` block consumes **two** bits of the
+   `sequence` field (bit `2*i` marks fetch `i`), but the prototype used `0b0111` instead of
+   `0b010101`. Slot 5 was decoded as an ALU instruction that clobbered the vertex-index register.
+2. `tools/xbox360/gen_default_shaders.py` now hand-assembles the default vertex shader with the
+   xSDK encoders (`xasm.encode`, `xdis.container_emit`) using `sequence = 0b010101`. The build
+   fails if its disassembly is not exactly three `vfetch_full` instructions with no `serialize`
+   or ALU operations. The shader is a pass-through: the renderer transforms each vertex into
+   clip space on the CPU (`x360TransformToClip`) and uploads the result.
+3. The application surface itself was correct (a 640x480 texture dump contained real Undertale
+   pixels), and the blit draw executed at the expected letterboxed rectangle, but its standalone
+   upload-and-draw produced black. Routing the presentation quad through `x360EmitQuad`/
+   `x360FlushBatch` — the same batch every other textured quad uses — fixed it. The quad is drawn
+   with the default shader pair and alpha testing forced off, then the previous shader and alpha
+   state are restored.
+
+Verification: a CPU-side framebuffer dump (temporary diagnostic, since removed) went from a
+histogram containing only `921600: #000000FF` plus the 20,480 transparent padding pixels to real
+frame content (`727974: #000000FF`, `150111: #C08226FF`, `22482: #4A290BFF`, `1989: #FFFFFFFF`).
+An Xvfb/Xenia Edge screenshot of the same build confirms the Undertale intro frame visually; a
+copy is at `undertale-x360-xenia-frame.png` in the workspace. Fog is currently disabled in the
+default shader (the pass-through vertex stage has no fog factor); a GameMaker shader still gets
+`gm_FogColour`.
+
+The final XEX was built twice from clean directories with identical SHA-256:
+`42b86a91422daaabc855955ba01fdb0a166b809ef5199ecbe1ec2e151f113fd0` (commit `1da0d50`).
 
 ## Logs
 

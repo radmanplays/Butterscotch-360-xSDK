@@ -6,12 +6,13 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-20 (a native AArch64 Xenia Edge build now runs the fixed engine `.xex` into
+Last updated: 2026-11-20 (a native AArch64 Xenia Edge build runs the fixed engine `.xex` into
 the main loop: renderer and audio initialize, the first two rooms load, texture pages upload and
 guest frames are dispatched. A real-hardware startup freeze was reproduced in the emulator and
-fixed in commit `11cfbba`: `Runner_reset()` called `stopAll()` before audio init, entering a
-zeroed critical section. Visual output, audible audio and input are still unverified — the test
-host has no GPU or display; nothing has been run on a physical console.)
+fixed in commit `11cfbba`. The Xenos black screen was then traced to the default vertex shader's
+fetch sequence and the application-surface blit; commit `1da0d50` fixes both, and Xenia Edge now
+renders real Undertale frames. Audible audio and input remain unverified, and nothing has been run
+on a physical console.)
 
 ---
 
@@ -19,9 +20,9 @@ host has no GPU or display; nothing has been run on a physical console.)
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | probe `.xex` and full engine `.xex` **cross-compiled**; clean rebuild byte-identical (SHA-256 `ffdb44eb97eb8b6c9ab9ba3f980f85edc20ac2aebcea7a443462950a9937b408`) |
+| Build system (`PLATFORM=xbox360`) | probe `.xex` and full engine `.xex` **cross-compiled**; two clean rebuilds byte-identical (SHA-256 `42b86a91422daaabc855955ba01fdb0a166b809ef5199ecbe1ec2e151f113fd0`) |
 | Platform startup / display | **emulator-verified**: `data.win` loads, xSDK display opens at 1280x720, line counter advances, title name logged |
-| Xenos renderer | **emulator-launched**: initialization completes (vertex arena, shaders, white texture, sampler state, GameMaker shader sidecar load); texture pages upload and four shader permutations are translated by Xenia. Drawing correctness not visually verified |
+| Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale frames (room text, sprites and the letterboxed application surface) are drawn in Xenia Edge. Physical console rendering is still unverified |
 | Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
 | Input | four-controller mapping plus controller→keyboard/mouse translation and rumble (D-033, D-034) compiled; key injection under software Vulkan could not be correlated to in-game state — **unverified** |
 | Game loading / VM | **emulator-verified**: Undertale WAD16 loads, VM maps 6509 functions, two rooms load, instances run, main loop advances ~2000 frames |
@@ -49,9 +50,10 @@ therefore applies, subject to the platform pieces below.
 
 ## 3. Renderer
 
-The renderer is **cross-compiled** into the engine `.xex` (Milestone 3), but it has never
-been executed. Every "implemented" row below is code-complete and compiles for PowerPC, yet
-**unverified on an emulator or console**.
+The renderer is **cross-compiled** into the engine `.xex` (Milestone 3). Every "implemented" row
+below is code-complete and compiles for PowerPC. The base draw, texture and application-surface
+paths are now **emulator-verified** in Xenia Edge (software Vulkan); rows marked "unrun" have not
+been exercised, and nothing in this table has been verified on a physical console.
 
 | Feature | Status | Milestone |
 |---|---|---|
@@ -72,7 +74,7 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 | Primitives (points/lines/triangles) | implemented, textured handles resolved, legacy UVs remapped (D-026) | 4 |
 | Vertex buffers (`drawVertexBuffer`) | implemented (D-026) | 4 |
 | Surfaces (create/use/free/resize) | implemented as eDRAM regions above the host framebuffer (D-025) | 4 |
-| Application surface | a real eDRAM surface at the game's logical resolution; `endFrameEnd` letterbox-blits it to the host at the frame's aspect ratio (D-029); falls back to the host framebuffer, logged once, when no region fits | 4 |
+| Application surface | a real eDRAM surface at the game's logical resolution; `endFrameEnd` letterbox-blits it to the host through the normal batch path (D-029); falls back to the host framebuffer, logged once, when no region fits. Blit verified in Xenia Edge | 4 |
 | `surface_get_pixels` / `set_pixels` | implemented via texture download/upload (D-025) | 4 |
 | `drawSurface` / `surfaceCopy` | implemented (D-025) | 4 |
 | `draw_surface(application_surface)` | implemented: `application_surface` is a real sampleable surface (D-029); warns only on the eDRAM fallback | 4 |
@@ -82,7 +84,7 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 | Depth state / 3D | depth test/write/cull implemented; **depth/stencil surfaces not implemented** (a surface shares one depth region with every other; depth testing is reachable only via the legacy `d3d_*` layer) and logged; the shared depth is cleared each frame by the present resolve | 4 |
 | GameMaker shaders | supported for the subset the pinned xsc compiles: `tools/xbox360/gm_shaders.py` compiles a user's `data.win` SHDR into a `data.x360shaders` sidecar the renderer loads; a shader the tool skipped is dropped at draw time, never silently replaced (D-027) | 4 |
 | Multi-sampler shaders (`texture_set_stage`) | implemented: samplers are bound in GLSL declaration order and `shader_get_sampler_index` returns that index (D-027) | 4 |
-| Fog | implemented in the default shaders (`x360.vert`/`x360.frag`); a GameMaker shader receives `gm_FogColour` as on GL (D-027) | 4 |
+| Fog | **currently disabled in the default shader**: the hand-assembled pass-through vertex stage has no fog factor (see `TESTING.md`); a GameMaker shader still receives `gm_FogColour` as on GL (D-027) | 4 |
 | MRT | not applicable: GMS 1.4 exposes no multiple-render-target API (`xsdk_gpu_set_targets` supports up to four, but no GML reaches it) | 4 |
 | Render-to-texture chains (`surface_set_target` A → draw → reset → draw A into B) | work: surfaces are real textures | 4 |
 | Unimplemented GameMaker functions | log once per call site to `<title>.log` (`ENABLE_VM_STUB_LOGS`, D-031); never a silent undefined | 4 |
@@ -91,7 +93,7 @@ been executed. Every "implemented" row below is code-complete and compiles for P
 
 | Case | Status |
 |---|---|
-| Present chain (eDRAM resolve to front buffer, vblank pacing) | implemented in `platform.c`; syntax-checked only |
+| Present chain (eDRAM resolve to front buffer, vblank pacing) | implemented in `platform.c`; emulator-verified in Xenia Edge |
 | 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it (cross-compiled; unrun) |
 | 4:3 letterboxing (xSDK behaviour) | handled by xSDK; not console-tested |
 | Game logical resolutions other than 1280x720 | the room draws into a real application surface at the game resolution and is letterbox-blitted to the 1280x720 host (D-029); cross-compiled, unrun |

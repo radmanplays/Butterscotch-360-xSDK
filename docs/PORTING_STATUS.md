@@ -1,17 +1,19 @@
 # Porting Status
 
-**Last updated:** 2026-11-20 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, a
-**clean rebuild is byte-identical**, and a native AArch64 Xenia Edge build now runs it into the
-main loop. A real-hardware startup freeze was reproduced in the emulator and fixed in `11cfbba`.
-No physical console test has been possible.)
+**Last updated:** 2026-11-20 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, two
+**clean rebuilds are byte-identical**, and a native AArch64 Xenia Edge build runs it into the main
+loop and renders real Undertale frames. A real-hardware startup freeze was reproduced in the
+emulator and fixed in `11cfbba`; the Xenos black screen was fixed in `1da0d50`. No physical
+console test of these builds has been possible.)
 **Branch:** `xbox360`
-**HEAD:** `11cfbba xbox360: fix startup hang in audio stopAll before audio init` (pushed to `origin/xbox360`)
+**HEAD:** branch tip; the renderer fix is `1da0d50 xbox360: fix black screen in Xenos default shader and surface blit`
 **Current milestone:** 5 — first runtime verification. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-reproducibly (SHA-256 `ffdb44eb97eb8b6c9ab9ba3f980f85edc20ac2aebcea7a443462950a9937b408`). On a
+reproducibly (SHA-256 `42b86a91422daaabc855955ba01fdb0a166b809ef5199ecbe1ec2e151f113fd0`). On a
 native AArch64 Xenia Edge build it loads Undertale, opens the display, initializes the renderer and
-audio mixer, loads two rooms and dispatches ~2000 frames. Visual output, audible audio and input
-remain unverified (sections 6–7; see `TESTING.md` §"Emulator verification").
+audio mixer, loads two rooms and dispatches ~2000 frames. Real Undertale frames are now rendered
+and captured in Xenia Edge; audible audio, input mapping and physical-console rendering remain
+unverified (sections 6–7; see `TESTING.md` §"Emulator verification" and §"Black-screen diagnosis").
 
 ---
 
@@ -624,13 +626,14 @@ after `-ffast-math` on the compile line.
 
 ## 6. Blockers
 
-1. **No emulator or console (current blocker).** There is no Xenia (Linux aarch64) and no
-   physical Xbox 360 here, so the engine `.xex` **cannot be run**. Cross-compilation is
-   verified; every runtime behaviour is not. The incremental rendering tests (clear/present,
-   textured quad, filtering, blending, alpha test, depth, culling) are **pending an emulator
-   or console** and must not be reported as passing until they have actually run.
-2. **Renderer compiles but is unverified.** It links into the engine `.xex` but has never
-   executed. Surfaces / render-target switching, `surface_get_pixels`/`set_pixels`, text/fonts,
+1. **No physical console (current blocker).** A native AArch64 Xenia Edge build with software
+   Vulkan is available here, but there is no Xbox 360. Cross-compilation, boot, room loading and
+   the basic rendering path are verified in the emulator; **physical-console behaviour is not**.
+   The incremental rendering tests (filtering, blending, alpha test, depth, culling) are still
+   **pending a console** and must not be reported as passing until they have actually run there.
+2. **Renderer is emulator-verified, not console-verified.** It links into the engine `.xex` and
+   now draws real Undertale frames in Xenia Edge, including the application-surface blit.
+   Surfaces / render-target switching, `surface_get_pixels`/`set_pixels`, text/fonts,
    `draw_vertex_buffer` (D-024..D-026), GameMaker shaders through the offline sidecar (D-027), fog
    (D-028), the application surface (D-029), `sprite_create_from_surface` and multi-sampler shaders
    are now **implemented**; a GameMaker shader the sidecar could not compile is dropped at draw time
