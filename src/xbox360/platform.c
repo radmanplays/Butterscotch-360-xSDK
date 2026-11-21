@@ -168,6 +168,10 @@ void platformSwapBuffers(void) {
     if (!s_frame_begun && !X360_presentBegin())
         return;
 
+    // Be explicit about the clear here: a surface resolve earlier in the frame toggles the copy
+    // control bits, and if those were left off the host eDRAM would keep last frame's GUI and the
+    // next frame would draw over stale pixels.
+    xsdk_gpu_set_resolve_clears(true, true);
     xsdk_gpu_resolve(s_frame_address, (uint32_t) s_width, (uint32_t) s_height, s_resolve_clear);
 
     // Queue the frame; the vblank callback shows it once the GPU has finished it. The display stays

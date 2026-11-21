@@ -1365,7 +1365,21 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     // blits it to the screen; otherwise the host framebuffer just set is the target, as before.
     if (r->appSurfaceId >= 0) {
         X360Surface *app = x360SurfaceAt(r, r->appSurfaceId);
-        if (app != NULL && app->hasRegion) x360BindSurfaceTarget(r, r->appSurfaceId, app);
+        if (app != NULL && app->hasRegion) {
+            x360BindSurfaceTarget(r, r->appSurfaceId, app);
+
+            // Clear the surface's eDRAM region through the copy engine, not through a draw. The
+            // game's draw_clear can be skipped on some frames (menu transitions), and a quad-based
+            // clear is sensitive to whatever raster/scissor state was left behind. Resolving with
+            // colour clears on overwrites the region with black directly. The texture this writes
+            // is only a scratch copy: the end-of-frame resolve puts the new content back.
+            const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            xsdk_gpu_set_resolve_clears(true, true);
+            xsdk_gpu_resolve_target(0, &app->texture, black);
+            xsdk_gpu_set_resolve_clears(true, true);
+            // The resolve invalidates the bound shader pair.
+            r->boundShader = -2;
+        }
     }
 }
 
