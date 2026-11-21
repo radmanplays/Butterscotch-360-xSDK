@@ -6,13 +6,15 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-20 (a native AArch64 Xenia Edge build runs the fixed engine `.xex` into
+Last updated: 2026-11-21 (a native AArch64 Xenia Edge build runs the fixed engine `.xex` into
 the main loop: renderer and audio initialize, the first two rooms load, texture pages upload and
 guest frames are dispatched. A real-hardware startup freeze was reproduced in the emulator and
 fixed in commit `11cfbba`. The Xenos black screen was then traced to the default vertex shader's
 fetch sequence and the application-surface blit; commit `1da0d50` fixes both, and Xenia Edge now
-renders real Undertale frames. Audible audio and input remain unverified, and nothing has been run
-on a physical console.)
+renders real Undertale frames. A first physical-console test then found upside-down text/sprites and
+an intermittent uncleared screen; clip-space Y and full-target culling were corrected and Xenia
+Edge shows upright frames. A blue/cyan first frame is still unexplained. Audible audio and input
+remain unverified, and the corrected build has not yet been tested on a physical console.)
 
 ---
 
@@ -20,7 +22,7 @@ on a physical console.)
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | probe `.xex` and full engine `.xex` **cross-compiled**; two clean rebuilds byte-identical (SHA-256 `42b86a91422daaabc855955ba01fdb0a166b809ef5199ecbe1ec2e151f113fd0`) |
+| Build system (`PLATFORM=xbox360`) | probe `.xex` and full engine `.xex` **cross-compiled**; two clean rebuilds byte-identical (SHA-256 `a8dfeb8046ec0337eca2a00995e927cd07a2b81db3464d9b54b255334b35d929`) |
 | Platform startup / display | **emulator-verified**: `data.win` loads, xSDK display opens at 1280x720, line counter advances, title name logged |
 | Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale frames (room text, sprites and the letterboxed application surface) are drawn in Xenia Edge. Physical console rendering is still unverified |
 | Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
@@ -194,8 +196,9 @@ below is verified on an emulator or console.
 - There is no MRT in GMS 1.4 (no GML reaches `xsdk_gpu_set_targets`); render-to-texture chains work
   because surfaces are real textures.
 - The application surface is a real surface letterbox-blitted to the host (D-029), so a game whose
-  room is smaller than 1280x720 fills the screen. It is unrun, and the blit's orientation and
-  letterbox geometry are unverified on hardware.
+  room is smaller than 1280x720 fills the screen. The blit's orientation is corrected for Xenos's
+  Y-up clip space and verified in Xenia Edge; letterbox geometry and physical-console rendering are
+  still unverified.
 - Audio is a whole-asset mixer for ordinary sounds: a very large music track is decoded to PCM in
   full at first play. `audio_create_stream` is implemented with a per-voice incremental decoder and
   a bounded window (D-030), decoded on the feeder thread; the target title's embedded `AUDO` music

@@ -135,6 +135,36 @@ default shader (the pass-through vertex stage has no fog factor); a GameMaker sh
 The final XEX was built twice from clean directories with identical SHA-256:
 `42b86a91422daaabc855955ba01fdb0a166b809ef5199ecbe1ec2e151f113fd0` (commit `1da0d50`).
 
+## Hardware bug report and orientation fix (2026-11-21)
+
+The first physical-console test of the `42b86a9...` build reported three symptoms: a blue/cyan
+first frame, textures (including text) appearing upside down and mirrored, and a screen that
+sometimes did not clear. Only one of the three has a confirmed code-level cause:
+
+1. **Orientation — fixed.** Xenos's viewport maps clip `y = +1` to the *top* row of the target
+   (`PA_CL_VPORT_YSCALE` is negative), but the port treated clip Y as top-down. GUI and surface
+   cameras used a positive orthographic height (GL flips clip Y in its vertex shader; Xenos does
+   not), and the application-surface and surface-to-target blits mapped pixel `y = 0` to clip
+   `y = -1`. All four now use the Y-up convention: negative orthographic heights for the GUI and
+   surface cameras, and `clip_y = 1 - 2*y/height` for blit corners. Multiple Xenia Edge screenshots
+   of the corrected build show upright, left-to-right intro text; the "mirrored" appearance was
+   the same upside-down text. This is emulator verification, not physical-console verification.
+2. **Screen not clearing — likely addressed, not reproduced.** Full-target clears and the two
+   blit paths took their cull setting from the game's current raster state. If the game left
+   back-face culling enabled, the clear quad could be culled and stale eDRAM would remain. Those
+   draws now force culling off (`x360ApplyRasterNoCull`, and a saved/restored `r->cull` around the
+   batched application-surface blit). The symptom could not be reproduced under Xenia Edge, so it
+   is not claimed as confirmed fixed.
+3. **Blue/cyan first frame — no code change.** xSDK's `xsdk_present_open()` pre-fills every present
+   buffer with black, so an uninitialised front buffer is not the cause. The most likely source is
+   the game's own first clear colour or the console splash handover. It needs a hardware retest to
+   determine whether it lasts one frame or longer.
+
+The corrected XEX was again built twice from clean directories; both builds are byte-identical
+with SHA-256 `a8dfeb8046ec0337eca2a00995e927cd07a2b81db3464d9b54b255334b35d929` (change in
+`src/xbox360/x360_renderer.c`). Three Xenia Edge screenshots of this build are in
+`screenshots/undertale-x360-xenia-frame-{1,2,3}.png` in the workspace.
+
 ## Logs
 
 - **Console:** `butterscotch.log` beside the `.xex` (`game:\`).

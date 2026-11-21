@@ -1,15 +1,16 @@
 # Porting Status
 
-**Last updated:** 2026-11-20 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, two
+**Last updated:** 2026-11-21 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, two
 **clean rebuilds are byte-identical**, and a native AArch64 Xenia Edge build runs it into the main
 loop and renders real Undertale frames. A real-hardware startup freeze was reproduced in the
-emulator and fixed in `11cfbba`; the Xenos black screen was fixed in `1da0d50`. No physical
-console test of these builds has been possible.)
+emulator and fixed in `11cfbba`; the Xenos black screen was fixed in `1da0d50`. A first physical-console test reported
+upside-down textures and an intermittent uncleared screen; clip-space Y and full-target culling are
+corrected in the current tree. The corrected build has not yet been tested on a physical console.)
 **Branch:** `xbox360`
 **HEAD:** branch tip; the renderer fix is `1da0d50 xbox360: fix black screen in Xenos default shader and surface blit`
 **Current milestone:** 5 — first runtime verification. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-reproducibly (SHA-256 `42b86a91422daaabc855955ba01fdb0a166b809ef5199ecbe1ec2e151f113fd0`). On a
+reproducibly (SHA-256 `a8dfeb8046ec0337eca2a00995e927cd07a2b81db3464d9b54b255334b35d929`). On a
 native AArch64 Xenia Edge build it loads Undertale, opens the display, initializes the renderer and
 audio mixer, loads two rooms and dispatches ~2000 frames. Real Undertale frames are now rendered
 and captured in Xenia Edge; audible audio, input mapping and physical-console rendering remain

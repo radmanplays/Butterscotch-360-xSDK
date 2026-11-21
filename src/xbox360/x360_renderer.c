@@ -490,13 +490,23 @@ static void x360ApplyDepth(X360Renderer *r, bool forceOff) {
 static void x360ApplyRaster(X360Renderer *r) {
     XsdkRaster raster;
     memset(&raster, 0, sizeof(raster));
-    // GameMaker and D3D titles wind front faces clockwise; GL's default CCW becomes CW here
-    // because the Xenos uses the same Y-down clip space the engine's matrices already are.
+    // GameMaker/D3D geometry is wound clockwise in screen space, which matches the Xenos's
+    // default front-face convention. The viewport maps clip y = +1 to the top row; this flag is
+    // about the rasterised winding, not the sign of clip Y. Full-target draws override it.
     raster.cull = r->cull ? XSDK_CULL_BACK : XSDK_CULL_NONE;
     raster.front_clockwise = true;
     raster.fill = XSDK_FILL_SOLID;
     xsdk_gpu_raster_state(&r->rasterState, &raster);
     xsdk_gpu_set_raster(&r->rasterState);
+}
+
+// Full-target clears and blits must draw regardless of whatever winding/cull state the game left
+// behind; otherwise a frame's clear silently disappears and stale eDRAM shows through.
+static void x360ApplyRasterNoCull(X360Renderer *r) {
+    const bool saved = r->cull;
+    r->cull = false;
+    x360ApplyRaster(r);
+    r->cull = saved;
 }
 
 // Builds a sampler state from a filter and an address mode. The default shaders sample only the base
@@ -1378,8 +1388,8 @@ static void x360BeginView(Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_
     X360Renderer *r = (X360Renderer *)renderer;
     x360FlushBatch(r);
 
-    // The Xenos viewport is top-down, as D3D's is, and GLCommon_beginView only converts for
-    // GL, so the port rectangle is used as given.
+    // The viewport rectangle is in top-down target pixels; the viewport transform itself maps
+    // clip y = +1 to its top row, so no coordinate conversion is needed here.
     xsdk_gpu_set_viewport((float)portX, (float)portY, (float)portW, (float)portH, 0.0f, 1.0f);
     xsdk_gpu_set_scissor((uint32_t)portX, (uint32_t)portY, (uint32_t)portW, (uint32_t)portH);
     renderer->CPortX = portX;
@@ -1456,8 +1466,8 @@ static void x360BeginGUI(Renderer *renderer, int32_t guiW, int32_t guiH,
     renderer->CPortH = portH;
 
     // The GUI camera is an orthographic projection over the game's GUI size, centred on the
-    // origin and looking down +z (mirrors GLCommon_setGuiProjection, without the GL-only
-    // clip-Y flip the Xenos does not need).
+    // origin and looking down +z. GLCommon uses a positive height and flips clip Y in its
+    // vertex shader; Xenos must use a negative height directly so GUI y grows downwards.
     renderer->cameraCurrent = GUI_CAMERA;
     GMLCamera *camera = &renderer->runner->guiCamera;
     camera->allocated = true;
@@ -1468,7 +1478,7 @@ static void x360BeginGUI(Renderer *renderer, int32_t guiW, int32_t guiH,
     camera->objectId = -1;
     camera->viewAngle = 0;
 
-    Matrix4f_Orthographic(&camera->projectionMatrix, (float)guiW, (float)guiH, 32000.0f, 0.0f);
+    Matrix4f_Orthographic(&camera->projectionMatrix, (float)guiW, -(float)guiH, 32000.0f, 0.0f);
     const float cx = (float)guiW * 0.5f;
     const float cy = (float)guiH * 0.5f;
     Matrix4f_identity(&camera->viewMatrix);
@@ -1484,7 +1494,7 @@ static void x360SetGuiProjection(Renderer *renderer, int32_t guiW, int32_t guiH,
     x360FlushBatch(r);
 
     GMLCamera *camera = &renderer->runner->guiCamera;
-    Matrix4f_Orthographic(&camera->projectionMatrix, (float)guiW, (float)guiH, 32000.0f, 0.0f);
+    Matrix4f_Orthographic(&camera->projectionMatrix, (float)guiW, -(float)guiH, 32000.0f, 0.0f);
     x360ApplyProjection(renderer, &camera->viewMatrix, &camera->projectionMatrix);
 }
 
@@ -1835,7 +1845,7 @@ static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha)
     x360ApplySampler(r, true);
     xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &r->whiteTexture, &r->samplerState);
     x360ApplyBlend(r, true);
-    x360ApplyRaster(r);
+    x360ApplyRasterNoCull(r);
     x360ApplyDepth(r, true);
     xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
@@ -2015,8 +2025,9 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
         s->regionCleared = true;
     }
 
-    // A surface's own projection: an orthographic view over it with (0,0) at its top-left, as
-    // GLRenderer sets up its surface camera.
+    // A surface's own projection: an orthographic view over it with (0,0) at its top-left.
+    // Runner_updateCameraViewSimple uses a negative height for its Y-down world projection;
+    // GL flips clip Y afterwards, while Xenos consumes it directly.
     Renderer *renderer = (Renderer *)r;
     renderer->cameraCurrent = SURFACE_CAMERA;
     GMLCamera *camera = &renderer->runner->surfaceCamera;
@@ -2027,7 +2038,7 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
     camera->speedX = 0; camera->speedY = 0;
     camera->objectId = -1;
     camera->viewAngle = 0;
-    Matrix4f_Orthographic(&camera->projectionMatrix, (float)s->width, (float)s->height, 32000.0f, 0.0f);
+    Matrix4f_Orthographic(&camera->projectionMatrix, (float)s->width, -(float)s->height, 32000.0f, 0.0f);
     const float cx = (float)s->width * 0.5f;
     const float cy = (float)s->height * 0.5f;
     Matrix4f_identity(&camera->viewMatrix);
@@ -2061,12 +2072,12 @@ static void x360EnsureSurfaceTextureCurrent(X360Renderer *r, int32_t surfaceID, 
 static void x360BlitTextureToTarget(X360Renderer *r, X360Surface *s) {
     if (!r->frameActive || !r->shadersReady || !s->hasRegion || !s->textureReady) return;
 
-    // The logical region in clip space. The Xenos clip space is Y-down, so clip y = -1 is the
-    // target's top row, which is the texture's first row (v = 0).
+    // The logical region in clip space. The Xenos viewport maps clip y = +1 to the target's top
+    // row and -1 to its bottom row, so the texture's first row (v = 0) goes to +1.
     const float uw = (float)s->width / (float)s->targetWidth;
     const float uh = (float)s->height / (float)s->targetHeight;
     const float xL = -1.0f, xR = -1.0f + 2.0f * uw;
-    const float yT = -1.0f, yB = -1.0f + 2.0f * uh;
+    const float yT = 1.0f, yB = 1.0f - 2.0f * uh;
 
     X360Vertex verts[6];
     x360SetVert(&verts[0], xL, yT, 0.0f, 0xFFFFFF, 1.0f, 0.0f, 0.0f);
@@ -2085,7 +2096,7 @@ static void x360BlitTextureToTarget(X360Renderer *r, X360Surface *s) {
     x360ApplySampler(r, s->pot);
     xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &s->texture, &r->samplerState);
     x360ApplyBlend(r, true);
-    x360ApplyRaster(r);
+    x360ApplyRasterNoCull(r);
     x360ApplyDepth(r, true);
     xsdk_gpu_set_vertices(0, address, (uint32_t)sizeof(verts));
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
@@ -2114,15 +2125,15 @@ static void x360BlitApplicationSurface(X360Renderer *r) {
     if (ex <= sx || ey <= sy) return;
 
     // The blit addresses clip space directly, so the viewport must be the whole framebuffer (a GUI
-    // pass may have left it letterboxed). The Xenos clip space is Y-down, so pixel y maps straight
-    // through and clip y = -1 is the top row.
+    // pass may have left it letterboxed). The Xenos viewport maps clip y = +1 to the top row, so a
+    // pixel at y = sy needs clip y = 1 - 2*sy/fbH.
     xsdk_gpu_set_viewport(0.0f, 0.0f, (float)fbW, (float)fbH, 0.0f, 1.0f);
     xsdk_gpu_set_scissor(0, 0, (uint32_t)fbW, (uint32_t)fbH);
 
     const float xL = ((float)sx / (float)fbW) * 2.0f - 1.0f;
     const float xR = ((float)ex / (float)fbW) * 2.0f - 1.0f;
-    const float yT = ((float)sy / (float)fbH) * 2.0f - 1.0f;
-    const float yB = ((float)ey / (float)fbH) * 2.0f - 1.0f;
+    const float yT = 1.0f - ((float)sy / (float)fbH) * 2.0f;
+    const float yB = 1.0f - ((float)ey / (float)fbH) * 2.0f;
     const float uw = (float)s->width / (float)s->targetWidth;
     const float uh = (float)s->height / (float)s->targetHeight;
 
@@ -2132,14 +2143,17 @@ static void x360BlitApplicationSurface(X360Renderer *r) {
     // pending batch first so the flag cannot affect its game-space positions.
     const int32_t savedShader = r->base.currentShader;
     const bool savedAlphaTest = r->alphaTestEnable;
+    const bool savedCull = r->cull;
     r->base.currentShader = -1;
     r->alphaTestEnable = false;
     x360FlushBatch(r);
+    r->cull = false;
     r->batchSkipClipTransform = true;
     x360EmitQuad(r, x360SurfacePageIndex(appId), xL, yT, xR, yT, xR, yB, xL, yB,
         0.0f, 0.0f, uw, uh, 0xFFFFFFu, 0xFFFFFFu, 0xFFFFFFu, 0xFFFFFFu, 1.0f);
     x360FlushBatch(r);
     r->batchSkipClipTransform = false;
+    r->cull = savedCull;
     r->alphaTestEnable = savedAlphaTest;
     r->base.currentShader = savedShader;
 }
