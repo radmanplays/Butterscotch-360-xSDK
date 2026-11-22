@@ -347,6 +347,7 @@ static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t heig
 static void x360SurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height);
 static void x360SurfaceFree(Renderer *renderer, int32_t surfaceID);
 static void x360BlitApplicationSurface(X360Renderer *r);
+static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha);
 static void x360ComputeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH,
     int32_t *outSX, int32_t *outSY, int32_t *outEX, int32_t *outEY);
 static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH);
@@ -1368,17 +1369,11 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
         if (app != NULL && app->hasRegion) {
             x360BindSurfaceTarget(r, r->appSurfaceId, app);
 
-            // Clear the surface's eDRAM region through the copy engine, not through a draw. The
-            // game's draw_clear can be skipped on some frames (menu transitions), and a quad-based
-            // clear is sensitive to whatever raster/scissor state was left behind. Resolving with
-            // colour clears on overwrites the region with black directly. The texture this writes
-            // is only a scratch copy: the end-of-frame resolve puts the new content back.
-            const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-            xsdk_gpu_set_resolve_clears(true, true);
-            xsdk_gpu_resolve_target(0, &app->texture, black);
-            xsdk_gpu_set_resolve_clears(true, true);
-            // The resolve invalidates the bound shader pair.
-            r->boundShader = -2;
+            // Clear the whole application surface every frame, independent of whether the game
+            // calls draw_clear (it can skip one on menu transitions). A full-target quad uses the
+            // same draw path as every other primitive and forces culling, blending and depth off,
+            // so no raster state the game left behind can make the clear partial.
+            x360DrawFullTargetQuad(r, 0x000000, 1.0f);
         }
     }
 }
