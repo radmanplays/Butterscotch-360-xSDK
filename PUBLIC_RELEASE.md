@@ -49,9 +49,10 @@ Rendering and the controller fix were checked in Xenia Edge, not on a physical
 Xbox 360. All three games now boot far enough to write a `butterscotch.log`:
 Undertale reaches `room_introstory`, Deltarune reaches the chapter-select room
 and successfully decodes a TXTR page through the fixed BZ2/QOI path, and Pizza
-Tower runs through its global init scripts. The large `mus/` tree in the
-Deltarune distribution makes this Xenia Edge host stall, so the emulator check
-used a clean folder with only the XEX, `data.win` and `options.ini`.
+Tower runs through its global init scripts with repeated BZ2/QOI decodes and
+LRU page evictions. Both emulator checks used a clean folder with only the
+XEX, `data.win` and `options.ini`; the large `mus/` tree in the Deltarune
+distribution makes this Xenia Edge host stall.
 
 Xenia's root-window capture on this Xvfb/llvmpipe host stays black even while
 the guest log advances, so visible frame presentation and audible audio are

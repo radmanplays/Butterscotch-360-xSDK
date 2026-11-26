@@ -345,8 +345,11 @@ single screenshot, changed the picture:
 - **Pizza Tower** boots and keeps running. Its `butterscotch.log` grows past
   37 KB, loads `PizzaTower_GM2` (WAD 17 / GameMaker 2022.9.0.0), maps 13189 VM
   functions, executes the global init scripts and walks the `lang\*.def`
-  files. Xenia's trace continues past that point (`credits.txt`). No assertion
-  or fatal error was logged.
+  files. Xenia's trace continues past that point (`credits.txt`). A later run
+  with only the XEX, `data.win` and `options.ini` in the folder reached 76 KB
+  of log with repeated successful `BZ2 wuffs done` / QOI decodes, TXTR page
+  loads and LRU evictions, and logged the current pinned revisions
+  (`bef541a` / `9e6de98`). No assertion or fatal error was logged.
 - **Deltarune** stalled when launched from its full distribution folder, which
   contains a very large `mus/` tree and five chapter folders. A clean folder
   containing only `butterscotch.xex`, `data.win` and `options.ini` boots into
