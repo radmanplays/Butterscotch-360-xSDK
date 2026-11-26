@@ -59,6 +59,9 @@ typedef struct {
     bool rumbleSupported;
     GamepadSlot slots[MAX_GAMEPADS];
     int connectedCount;
+    // Number of GML gamepad API calls made this session. A port that translates the pad into
+    // keyboard events uses this to avoid feeding the title both kinds of input at once.
+    uint32_t apiUseCount;
 } RunnerGamepadState;
 
 RunnerGamepadState* RunnerGamepad_create(void);

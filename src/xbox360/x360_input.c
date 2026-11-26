@@ -81,6 +81,9 @@ typedef struct {
     bool loaded;
     // Controller -> keyboard
     bool keyboardEnabled;
+    // True when CONFIG.JSN explicitly asked for keyboard emulation; such an override wins over
+    // automatic gamepad detection.
+    bool keyboardExplicit;
     X360KeyMapping keyMap[X360_SRC_COUNT];
     float stickThreshold;
     // Controller -> mouse
@@ -203,8 +206,46 @@ static int x360SourceFromValue(JsonValue *value) {
     return -1;
 }
 
+// A title that reads the gamepad API already gets the controller through the native gamepad
+// state. Feeding the same button presses into the GML keyboard as well makes games that check both
+// act twice on one press (Undertale skips menu entries that way). Detect that from the strings the
+// data.win references and from script names, before the first frame is drawn.
+static bool x360TitleUsesGamepad(const DataWin *dw) {
+    if (dw == NULL) return false;
+    static const char *const builtins[] = {
+        "gamepad_is_connected", "gamepad_get_device_count", "gamepad_button_check",
+        "gamepad_button_check_pressed", "gamepad_button_check_released",
+        "gamepad_button_value", "gamepad_axis_value", "gamepad_get_description",
+        "gamepad_get_guid", "gamepad_is_supported", "gamepad_set_vibration",
+        "gamepad_get_button_threshold", "gamepad_set_button_threshold",
+        "gamepad_get_axis_deadzone", "gamepad_set_axis_deadzone",
+        "gamepad_axis_count", "gamepad_button_count", "gamepad_hat_count",
+        "gamepad_hat_value"
+    };
+    for (uint32_t i = 0; i < dw->strg.count; i++) {
+        const char *s = dw->strg.strings[i];
+        if (s == NULL) continue;
+        for (size_t b = 0; b < sizeof(builtins) / sizeof(builtins[0]); b++) {
+            if (strcmp(s, builtins[b]) == 0) return true;
+        }
+        // User wrappers such as gamepad_button_check_any are not engine builtins but are just as
+        // clear a sign that the title handles the controller itself.
+        if (strncmp(s, "gamepad_", 8) == 0 && strchr(s, ' ') == NULL) return true;
+    }
+    for (uint32_t i = 0; i < dw->code.count; i++) {
+        const char *name = dw->code.entries[i].name;
+        if (name != NULL && strstr(name, "gamepad") != NULL) return true;
+    }
+    for (uint32_t i = 0; i < dw->func.functionCount; i++) {
+        const char *name = dw->func.functions[i].name;
+        if (name != NULL && strstr(name, "gamepad") != NULL) return true;
+    }
+    return false;
+}
+
 static void x360ApplyDefaultKeyboard(void) {
     s_map.keyboardEnabled = true;
+    s_map.keyboardExplicit = false;
     s_map.stickThreshold = 0.5f;
     for (int i = 0; i < X360_SRC_COUNT; i++) s_map.keyMap[i].keyCount = 0;
     for (size_t i = 0; i < sizeof(x360DefaultMappings) / sizeof(x360DefaultMappings[0]); i++) {
@@ -234,12 +275,16 @@ static void x360ParseKeyboardMapping(JsonValue *kb) {
     if (kb == NULL) return;
     if (JsonReader_isBool(kb)) {
         s_map.keyboardEnabled = JsonReader_getBool(kb);
+        s_map.keyboardExplicit = true;
         return;
     }
     if (!JsonReader_isObject(kb)) return;
 
     JsonValue *enabled = JsonReader_getJsonValueByKey(kb, "enabled");
-    if (enabled != NULL && JsonReader_isBool(enabled)) s_map.keyboardEnabled = JsonReader_getBool(enabled);
+    if (enabled != NULL && JsonReader_isBool(enabled)) {
+        s_map.keyboardEnabled = JsonReader_getBool(enabled);
+        s_map.keyboardExplicit = true;
+    }
 
     JsonValue *threshold = JsonReader_getJsonValueByKey(kb, "stickThreshold");
     if (threshold != NULL && JsonReader_isNumber(threshold)) {
@@ -378,6 +423,12 @@ static void x360InputLoadConfig(Runner *runner) {
     s_map.loaded = true;
     x360ApplyDefaultKeyboard();
     x360ApplyDefaultMouse();
+    // Default the emulation off for titles that use the native gamepad API; an explicit
+    // CONFIG.JSN setting below still overrides this.
+    if (runner != NULL && x360TitleUsesGamepad(runner->dataWin)) {
+        s_map.keyboardEnabled = false;
+        logInfo("xbox360: title uses the gamepad API; keyboard emulation off by default\n");
+    }
     memset(s_map.prevSrcDown, 0, sizeof(s_map.prevSrcDown));
     s_map.cursorInit = false;
 
@@ -620,6 +671,13 @@ void X360Input_poll(Runner *runner) {
     runner->gamepads->connectedCount = connected;
 
     if (runner->keyboard != NULL || runner->mouse != NULL) {
+        // Some titles call the gamepad API only from a script the static scan cannot name.
+        // Turn the keyboard translation off as soon as such a call is seen, unless CONFIG.JSN
+        // explicitly asked to keep it.
+        if (!s_map.keyboardExplicit && s_map.keyboardEnabled && runner->gamepads->apiUseCount > 0) {
+            s_map.keyboardEnabled = false;
+            x360LogMapping();
+        }
         x360ApplyMapping(runner);
     }
 }

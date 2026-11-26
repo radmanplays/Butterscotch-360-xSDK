@@ -31,6 +31,10 @@ int RawToGPUndertale(int32_t gmlButton) {
     }
 }
 
+static void noteGamepadUse(RunnerGamepadState* gp) {
+    if (gp != NULL) gp->apiUseCount++;
+}
+
 static int gmlButtonToIndex(int32_t gmlButton) {
     gmlButton = RawToGPDelta(gmlButton);
     switch (gmlButton) {
@@ -88,15 +92,18 @@ void RunnerGamepad_beginFrame(RunnerGamepadState* gp) {
 }
 
 int RunnerGamepad_getDeviceCount(RunnerGamepadState* gp) {
+    noteGamepadUse(gp);
     return gp->connectedCount;
 }
 
 bool RunnerGamepad_isConnected(RunnerGamepadState* gp, int device) {
+    noteGamepadUse(gp);
     if (device < 0 || device >= MAX_GAMEPADS) return false;
     return gp->slots[device].connected;
 }
 
 bool RunnerGamepad_buttonCheck(RunnerGamepadState* gp, int device, int button) {
+    noteGamepadUse(gp);
     if (device < 0 || device >= MAX_GAMEPADS) return false;
     if (!gp->slots[device].connected) return false;
     int idx = gmlButtonToIndex(button);
@@ -105,6 +112,7 @@ bool RunnerGamepad_buttonCheck(RunnerGamepadState* gp, int device, int button) {
 }
 
 bool RunnerGamepad_buttonCheckPressed(RunnerGamepadState* gp, int device, int button) {
+    noteGamepadUse(gp);
     if (device < 0 || device >= MAX_GAMEPADS) return false;
     if (!gp->slots[device].connected) return false;
     int idx = gmlButtonToIndex(button);
@@ -113,6 +121,7 @@ bool RunnerGamepad_buttonCheckPressed(RunnerGamepadState* gp, int device, int bu
 }
 
 bool RunnerGamepad_buttonCheckReleased(RunnerGamepadState* gp, int device, int button) {
+    noteGamepadUse(gp);
     if (device < 0 || device >= MAX_GAMEPADS) return false;
     if (!gp->slots[device].connected) return false;
     int idx = gmlButtonToIndex(button);
@@ -121,6 +130,7 @@ bool RunnerGamepad_buttonCheckReleased(RunnerGamepadState* gp, int device, int b
 }
 
 float RunnerGamepad_buttonValue(RunnerGamepadState* gp, int device, int button) {
+    noteGamepadUse(gp);
     if (device < 0 || device >= MAX_GAMEPADS) return 0.0f;
     if (!gp->slots[device].connected) return 0.0f;
     int idx = gmlButtonToIndex(button);
@@ -129,6 +139,7 @@ float RunnerGamepad_buttonValue(RunnerGamepadState* gp, int device, int button) 
 }
 
 float RunnerGamepad_axisValue(RunnerGamepadState* gp, int device, int axis) {
+    noteGamepadUse(gp);
     if (device < 0 || device >= MAX_GAMEPADS) return 0.0f;
     if (!gp->slots[device].connected) return 0.0f;
     int idx = gmlAxisToIndex(axis);

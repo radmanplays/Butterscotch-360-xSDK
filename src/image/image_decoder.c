@@ -63,6 +63,8 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
     const uint8_t* restrict pixelDataEnd = pixelData + length;
     size_t rawSize = (size_t)width * (size_t)height;
     uint32_t* restrict raw = (uint32_t*)safeMalloc(rawSize * sizeof(uint32_t));
+    logInfo("ImageDecoder: QOI %dx%d raw=%u result=%d\n",
+        width, height, (unsigned)(rawSize * sizeof(uint32_t)), raw != nullptr);
     if (!raw) return nullptr;
 
     const uint32_t* rawStart = raw;
@@ -170,10 +172,19 @@ static uint8_t* decodeBz2Qoi(const uint8_t* blob, size_t blobSize, bool gm2022_5
 
     // Upper bound on decompressed QOI: header size + width*height*5 pixel data.
     size_t uncompressedCapacity = QOI_HEADER_SIZE + (size_t) width * (size_t) height * 5;
+    logInfo("ImageDecoder: BZ2 %dx%d hdr=%u blob=%u cap=%u stream=%c%c%c\n",
+        width, height, (unsigned)headerSize, (unsigned)blobSize, (unsigned)uncompressedCapacity,
+        (char)(blobSize > headerSize ? blob[headerSize] : '?'),
+        (char)(blobSize > headerSize + 1 ? blob[headerSize + 1] : '?'),
+        (char)(blobSize > headerSize + 2 ? blob[headerSize + 2] : '?'));
     uint8_t* uncompressed = (uint8_t*) malloc(uncompressedCapacity);
     if (!uncompressed) return nullptr;
+
 #ifdef USE_WUFFS_IMGDEC
-    wuffs_bzip2__decoder dec;
+    // wuffs_bzip2__decoder is ~4.2 MB (it carries its own work buffers). A local would consume
+    // the whole thread stack; keep one reusable instance in static storage instead of allocating
+    // and freeing that much memory for every texture page. initialize() resets it each time.
+    static wuffs_bzip2__decoder dec;
     wuffs_base__status status = wuffs_bzip2__decoder__initialize(
         &dec, sizeof(dec), WUFFS_VERSION,
         WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED
@@ -182,13 +193,14 @@ static uint8_t* decodeBz2Qoi(const uint8_t* blob, size_t blobSize, bool gm2022_5
         free(uncompressed);
         return nullptr;
     }
-
     wuffs_bzip2__decoder__set_quirk(&dec, WUFFS_BASE__QUIRK_IGNORE_CHECKSUM, 1);
 
     wuffs_base__io_buffer dstBuf = wuffs_base__ptr_u8__writer(uncompressed, uncompressedCapacity);
     wuffs_base__io_buffer srcBuf = wuffs_base__ptr_u8__reader((uint8_t*)(blob + headerSize), blobSize - headerSize, true);
 
     status = wuffs_bzip2__decoder__transform_io(&dec, &dstBuf, &srcBuf, wuffs_base__empty_slice_u8());
+    logInfo("ImageDecoder: BZ2 wuffs done (%s, decoded=%u)\n",
+        status.repr ? status.repr : "ok", (unsigned)dstBuf.meta.wi);
 
     if (wuffs_base__status__is_ok(&status)) {
         uint8_t* result = decodeQoi(uncompressed, dstBuf.meta.wi, outW, outH);
@@ -197,16 +209,20 @@ static uint8_t* decodeBz2Qoi(const uint8_t* blob, size_t blobSize, bool gm2022_5
     }
 
     logWarn("ImageDecoder: wuffs BZ2 decompress failed (%s), trying libbzip2 fallback\n", status.repr ? status.repr : "unknown");
-#endif 
-    
+#endif
+
+    logInfo("ImageDecoder: BZ2 libbzip2 start\n");
     int rc = BZ2_bzBuffToBuffDecompress((char*) uncompressed, (unsigned int*)&uncompressedCapacity, (char*)(blob + headerSize), (unsigned int)(blobSize - headerSize), 0, 0);
+    logInfo("ImageDecoder: BZ2 libbzip2 done rc=%d len=%u\n", rc, (unsigned)uncompressedCapacity);
     if (rc != BZ_OK) {
         logWarn("ImageDecoder: libbzip2 decompress failed (rc=%d)\n", rc);
         free(uncompressed);
         return nullptr;
     }
 
+    logInfo("ImageDecoder: BZ2 qoi start len=%u\n", (unsigned)uncompressedCapacity);
     uint8_t* result = decodeQoi(uncompressed, uncompressedCapacity, outW, outH);
+    logInfo("ImageDecoder: BZ2 qoi done result=%d\n", result != nullptr);
     free(uncompressed);
     return result;
 }
@@ -253,6 +269,8 @@ uint8_t* ImageDecoder_decodeToRgba(const uint8_t* blob, size_t blobSize, bool gm
     );
 
     size_t pixBufSize = (size_t)w * (size_t)h * 4;
+    logInfo("ImageDecoder: PNG %ux%u pixbuf=%u blob=%u\n",
+        w, h, (unsigned)pixBufSize, (unsigned)blobSize);
     uint8_t* pixels = (uint8_t*)safeMalloc(pixBufSize);
     if (!pixels) return nullptr;
 

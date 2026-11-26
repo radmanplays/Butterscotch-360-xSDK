@@ -98,6 +98,8 @@ typedef struct {
     int32_t width;
     int32_t height;
     bool pot; // power of two on both axes, so the sampler may wrap (as GL does)
+    uint32_t bytes;   // physical bytes held by the GPU texture
+    uint64_t lastUse; // LRU stamp; only data.win pages are evictable
 } X360Page;
 
 // ===[ Surfaces ]===
@@ -246,6 +248,8 @@ typedef struct {
     // The data.win TXTR page count at init. A dynamic page (sprite_create_from_surface) is
     // allocated at or above this index, so it can never be mistaken for a real TXTR page.
     uint32_t originalPageCount;
+    uint64_t pageUseCounter;
+    uint32_t pageBytes; // physical bytes held by loaded data.win texture pages
 
     // Vertex arena (GPU) and the CPU staging buffer feeding it.
     volatile uint32_t *vertexArena;
@@ -284,6 +288,10 @@ typedef struct {
     // Set when a real application surface could not get an eDRAM region, so the fallback is not
     // retried (and a texture is not created and freed) every frame.
     bool appSurfaceFailed;
+    // Set once a game actually uses the application surface as a texture or render target. Until
+    // then the proven old-port direct-to-backbuffer path is used, so titles that never touch it
+    // (e.g. Undertale) stay on the path verified on physical hardware.
+    bool appSurfaceRequested;
     // The first eDRAM tile the host framebuffer does not use; surface regions are allocated from
     // here up. Derived from the frame size in beginFrame.
     uint32_t hostTileEnd;
@@ -339,6 +347,7 @@ typedef struct {
 // ===[ Forward declarations ]===
 
 static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, const Matrix4f *projectionMatrix);
+static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha);
 static X360Surface *x360SurfaceAt(X360Renderer *r, int32_t surfaceID);
 static void x360ReleaseSurfaceStorage(X360Renderer *r, X360Surface *s);
 static void x360BindHostTarget(X360Renderer *r);
@@ -347,7 +356,6 @@ static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t heig
 static void x360SurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height);
 static void x360SurfaceFree(Renderer *renderer, int32_t surfaceID);
 static void x360BlitApplicationSurface(X360Renderer *r);
-static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha);
 static void x360ComputeLetterbox(int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH,
     int32_t *outSX, int32_t *outSY, int32_t *outEX, int32_t *outEY);
 static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW, int32_t *outH);
@@ -529,8 +537,13 @@ static void x360BuildSamplerState(XsdkSamplerState *out, uint32_t filter, uint32
 }
 
 static void x360ApplySampler(X360Renderer *r, bool pot) {
-    uint32_t filter = r->base.texFilter ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
-    uint32_t wrap = pot ? XSDK_ADDRESS_WRAP : XSDK_ADDRESS_CLAMP;
+    (void)pot;
+    // texture_set_interpolation() is honoured again: GameMaker's texFilter selects LINEAR vs
+    // POINT. Clamped addressing is kept unconditionally — wrap at UV=1.0 is what produced the
+    // one-pixel seam on real Xenos hardware, and fully transparent texels are RGB-zeroed at
+    // upload so LINEAR cannot bleed colour into their neighbours.
+    const uint32_t filter = r->base.texFilter ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
+    const uint32_t wrap = XSDK_ADDRESS_CLAMP;
     if (filter != r->samplerFilter || wrap != r->samplerWrap) {
         x360BuildSamplerState(&r->samplerState, filter, wrap);
         r->samplerFilter = filter;
@@ -801,6 +814,74 @@ static bool x360EnsurePageCapacity(X360Renderer *r, uint32_t needed) {
     return true;
 }
 
+// The older Xbox 360 port zeroes the RGB of fully transparent texels before uploading: the PNG
+// decoder leaves arbitrary colour under alpha 0, and sampling across a sprite edge can bleed it in.
+// On real Xenos hardware that shows up as a stray line through otherwise clean sprites (Xenia's
+// software path does not reproduce it). Borrow the same fix here.
+static void x360ClearTransparentRgb(uint8_t *pixels, size_t texelCount) {
+    for (size_t i = 0; i < texelCount; i++) {
+        uint8_t *p = pixels + i * 4u;
+        if (p[3] == 0) {
+            p[0] = 0;
+            p[1] = 0;
+            p[2] = 0;
+        }
+    }
+}
+
+// Decoded pages hold physical memory, which is also what large VM allocations commit against.
+// Undertale's hardware log shows 42/50 MB malloc failures while new pages load, so keep a bounded
+// cache of data.win pages and evict the least recently used ones before decoding another. Dynamic
+// pages (sprite_create_from_surface) are never evictable: their pixels cannot be reloaded.
+#define X360_PAGE_CACHE_BUDGET (96u * 1024u * 1024u)
+#define X360_PAGE_DECODE_RESERVE (48u * 1024u * 1024u)
+
+static void x360EvictPage(X360Renderer *r, uint32_t pageId) {
+    X360Page *page = &r->pages[pageId];
+    if (!page->loaded) return;
+    // A pending batch still holds this page index; draw it while its texture is alive.
+    x360FlushBatch(r);
+    if (!page->failed) xsdk_texture_free(&page->texture);
+    if (page->bytes <= r->pageBytes) r->pageBytes -= page->bytes;
+    page->loaded = false;
+    page->failed = false;
+    page->bytes = 0;
+    page->width = 0;
+    page->height = 0;
+    logInfo("X360: evicted TXTR page %u\n", pageId);
+}
+
+// Evicts least-recently-used data.win pages until the cache fits `reserveBytes` of headroom.
+static uint32_t x360EvictPages(X360Renderer *r, uint32_t reserveBytes) {
+    uint32_t evicted = 0;
+    while (r->pageBytes + reserveBytes > X360_PAGE_CACHE_BUDGET) {
+        uint32_t victim = UINT32_MAX;
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < r->originalPageCount && i < r->pageCount; i++) {
+            X360Page *p = &r->pages[i];
+            if (p->loaded && !p->failed && p->lastUse < oldest) {
+                oldest = p->lastUse;
+                victim = i;
+            }
+        }
+        if (victim == UINT32_MAX) break;
+        x360EvictPage(r, victim);
+        evicted++;
+    }
+    return evicted;
+}
+
+static uint32_t x360EvictAllPages(X360Renderer *r) {
+    uint32_t evicted = 0;
+    for (uint32_t i = 0; i < r->originalPageCount && i < r->pageCount; i++) {
+        if (r->pages[i].loaded && !r->pages[i].failed) {
+            x360EvictPage(r, i);
+            evicted++;
+        }
+    }
+    return evicted;
+}
+
 // Loads (once) the TXTR page `pageId` and returns its index, or -1 if it is missing or failed. The
 // index, not a pointer, is returned because loading another page can realloc the page array.
 static int32_t x360LoadPage(X360Renderer *r, int32_t pageId) {
@@ -808,9 +889,14 @@ static int32_t x360LoadPage(X360Renderer *r, int32_t pageId) {
     if (!x360EnsurePageCapacity(r, (uint32_t)pageId + 1)) return -1;
 
     X360Page *page = &r->pages[pageId];
-    if (page->loaded) return page->failed ? -1 : pageId;
+    if (page->loaded) {
+        page->lastUse = ++r->pageUseCounter;
+        return page->failed ? -1 : pageId;
+    }
 
-    page->loaded = true;
+    // Make room before the decoder's large scratch allocations; neither eviction path reallocs
+    // r->pages, so `page` stays valid.
+    x360EvictPages(r, X360_PAGE_DECODE_RESERVE);
 
     DataWin *dw = r->base.dataWin;
     if (!dw || (uint32_t)pageId >= dw->txtr.count) {
@@ -835,36 +921,67 @@ static int32_t x360LoadPage(X360Renderer *r, int32_t pageId) {
 
     const bool gm2022_5 = DataWin_isVersionAtLeast(dw, 2022, 5, 0, 0);
     int32_t w = 0, h = 0;
-    uint8_t *pixels = ImageDecoder_decodeToRgba(
-        externalData ? externalData : txtr->blobData,
-        externalData ? (size_t)externalSize : (size_t)txtr->blobSize,
-        gm2022_5, &w, &h);
-    free(externalData);
-
-    if (pixels == NULL || w <= 0 || h <= 0) {
+    uint8_t *pixels = NULL;
+    // A decode can fail purely from memory pressure. Drop the cache and retry once before
+    // declaring the page bad; never retry a genuinely undecodable blob twice.
+    for (int attempt = 0; attempt < 2; attempt++) {
+        pixels = ImageDecoder_decodeToRgba(
+            externalData ? externalData : txtr->blobData,
+            externalData ? (size_t)externalSize : (size_t)txtr->blobSize,
+            gm2022_5, &w, &h);
+        if (pixels != NULL && w > 0 && h > 0) break;
         free(pixels);
+        pixels = NULL;
+        uint32_t evicted = x360EvictAllPages(r);
+        if (evicted == 0) break;
+        logWarn("X360: TXTR page %d decode failed; evicted %u pages and retrying\n", pageId, evicted);
+    }
+    free(externalData);
+    // The page is only marked loaded on success, so eviction during a retry cannot clear our slot.
+    if (pixels == NULL || w <= 0 || h <= 0) {
+        page->loaded = true;
         page->failed = true;
         logWarn("X360: failed to decode TXTR page %d\n", pageId);
         return -1;
     }
 
-    const NTSTATUS status = xsdk_texture_create(
-        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, true);
+    // The old port uploads sprite pages as linear textures and lets the GPU sample them directly.
+    // Tiled pages are faster but their swizzle has shown a seam on physical Xenos hardware; use
+    // the proven linear layout here.
+    NTSTATUS status = xsdk_texture_create(
+        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, false);
+    if (!NT_SUCCESS(status)) {
+        uint32_t evicted = x360EvictAllPages(r);
+        if (evicted > 0) {
+            logWarn("X360: TXTR page %d upload failed (0x%08X); evicted %u pages and retrying\n",
+                pageId, (unsigned)status, evicted);
+            status = xsdk_texture_create(
+                &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, false);
+        }
+    }
     if (!NT_SUCCESS(status)) {
         free(pixels);
+        page->loaded = true;
         page->failed = true;
         logWarn("X360: TXTR page %d upload failed: 0x%08X\n", pageId, (unsigned)status);
         return -1;
     }
 
+    x360ClearTransparentRgb(pixels, (size_t)w * (size_t)h);
     xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
     xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
     free(pixels);
 
+    page->loaded = true;
+    page->failed = false;
+    page->bytes = page->texture.size_bytes;
+    r->pageBytes += page->bytes;
+    page->lastUse = ++r->pageUseCounter;
     page->width = w;
     page->height = h;
     page->pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
-    logInfo("X360: loaded TXTR page %d (%dx%d)\n", pageId, w, h);
+    logInfo("X360: loaded TXTR page %d (%dx%d, %u KB, cache %u KB)\n",
+        pageId, w, h, page->bytes >> 10, r->pageBytes >> 10);
     return pageId;
 }
 
@@ -1262,7 +1379,7 @@ static void x360Init(Renderer *renderer, DataWin *dataWin) {
     logInfo("X360: init: shaders ready\n");
 
     // A 1x1 white texture for untextured draws.
-    status = xsdk_texture_create(&r->whiteTexture, XSDK_FORMAT_R8G8B8A8, 1, 1, 1, true);
+    status = xsdk_texture_create(&r->whiteTexture, XSDK_FORMAT_R8G8B8A8, 1, 1, 1, false);
     if (!NT_SUCCESS(status)) {
         logError("X360: white texture creation failed: 0x%08X\n", (unsigned)status);
         return;
@@ -1362,18 +1479,26 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     r->frameH = height;
     r->frameActive = true;
 
-    // When the application surface is a real surface the room draws into it and the frame end
-    // blits it to the screen; otherwise the host framebuffer just set is the target, as before.
+    // Old-port architecture: clear the whole backbuffer at frame start (the old port used
+    // dev->Clear(TARGET | ZBUFFER, black)). This guarantees no stale pixels survive a frame
+    // where the game skips draw_clear, regardless of what the previous resolve left behind.
+    // The previous frame's last pass may have left a letterboxed viewport/scissor, so restore the
+    // full target first; otherwise the clear quad would miss the black bars.
+    xsdk_gpu_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor(0, 0, (uint32_t)width, (uint32_t)height);
+    X360_setResolveClear(X360_EDRAM_CLEAR_ARGB);
+    x360DrawFullTargetQuad(r, X360_EDRAM_CLEAR_ARGB, 0.0f);
+    x360FlushBatch(r);
+    xsdk_gpu_set_depth_clear(1.0f, 0);
+
+    // Only a title that asked for the application surface gets one; everything else stays on
+    // the direct-to-backbuffer path. Force the bind's existing full-target clear to run so a
+    // frame that skips draw_clear cannot inherit the previous frame's pixels.
     if (r->appSurfaceId >= 0) {
         X360Surface *app = x360SurfaceAt(r, r->appSurfaceId);
         if (app != NULL && app->hasRegion) {
+            app->regionCleared = false;
             x360BindSurfaceTarget(r, r->appSurfaceId, app);
-
-            // Clear the whole application surface every frame, independent of whether the game
-            // calls draw_clear (it can skip one on menu transitions). A full-target quad uses the
-            // same draw path as every other primitive and forces culling, blending and depth off,
-            // so no raster state the game left behind can make the clear partial.
-            x360DrawFullTargetQuad(r, 0x000000, 1.0f);
         }
     }
 }
@@ -1385,7 +1510,8 @@ static void x360EndFrameEnd(Renderer *renderer) {
     // the wrong region; put the host framebuffer back. (Well-behaved GML resets its target.)
     X360Renderer *r = (X360Renderer *)renderer;
     if (r->boundSurface >= 0) x360BindHostTarget(r);
-    // The room drew into the application surface; put it on the screen now, before the GUI.
+    // A title using a real application surface needs it blitted to the screen. The blit is a
+    // no-op when no surface exists, so the direct-to-backbuffer path is untouched.
     x360BlitApplicationSurface(r);
     // Resolve/present happens in platformSwapBuffers() after GUI drawing.
 }
@@ -1396,6 +1522,29 @@ static void x360BeginView(Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_
 {
     X360Renderer *r = (X360Renderer *)renderer;
     x360FlushBatch(r);
+
+    // When the room draws straight to the host framebuffer (the old-port default), GameMaker still
+    // reports ports in game-space pixels. Map them into the same centred, aspect-preserving rect
+    // the engine uses for mouse mapping and the GUI passes; otherwise a 640x480 room occupies only
+    // the top-left corner of a 1280x720 display. Views that render into a user surface are already
+    // in that surface's own pixel space and must not be remapped.
+    if (r->boundSurface < 0) {
+        Runner *runner = renderer->runner;
+        if (runner != NULL && runner->renderGameW > 0 && runner->renderGameH > 0 &&
+            r->frameW > 0 && r->frameH > 0) {
+            int32_t sx, sy, ex, ey;
+            x360ComputeLetterbox(runner->renderGameW, runner->renderGameH, r->frameW, r->frameH,
+                &sx, &sy, &ex, &ey);
+            const float scaleX = (float)(ex - sx) / (float)runner->renderGameW;
+            const float scaleY = (float)(ey - sy) / (float)runner->renderGameH;
+            portX = sx + (int32_t)((float)portX * scaleX + 0.5f);
+            portY = sy + (int32_t)((float)portY * scaleY + 0.5f);
+            portW = (int32_t)((float)portW * scaleX + 0.5f);
+            portH = (int32_t)((float)portH * scaleY + 0.5f);
+            if (portW < 1) portW = 1;
+            if (portH < 1) portH = 1;
+        }
+    }
 
     // The viewport rectangle is in top-down target pixels; the viewport transform itself maps
     // clip y = +1 to its top row, so no coordinate conversion is needed here.
@@ -1543,7 +1692,7 @@ static bool x360EnsureUiFont(X360Renderer *r) {
     r->uiFontTried = true;
 
     const NTSTATUS status = xsdk_texture_create(
-        &r->uiFontTexture, XSDK_FORMAT_R8G8B8A8, DEFAULTFONT_ATLAS_W, DEFAULTFONT_ATLAS_H, 1, true);
+        &r->uiFontTexture, XSDK_FORMAT_R8G8B8A8, DEFAULTFONT_ATLAS_W, DEFAULTFONT_ATLAS_H, 1, false);
     if (!NT_SUCCESS(status)) {
         logWarn("X360: default UI font atlas creation failed: 0x%08X\n", (unsigned)status);
         return false;
@@ -1556,6 +1705,7 @@ static bool x360EnsureUiFont(X360Renderer *r) {
         return false;
     }
     DefaultFont_writeRGBA(rgba);
+    x360ClearTransparentRgb(rgba, (size_t)DEFAULTFONT_ATLAS_W * (size_t)DEFAULTFONT_ATLAS_H);
     xsdk_texture_upload(&r->uiFontTexture, 0, rgba, DEFAULTFONT_ATLAS_W * 4u);
     xsdk_gpu_invalidate(r->uiFontTexture.address, r->uiFontTexture.size_bytes);
     free(rgba);
@@ -2029,11 +2179,6 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
     xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, r->hostTileEnd / 2);
     r->boundShader = -2;
 
-    if (!s->regionCleared) {
-        x360DrawFullTargetQuad(r, 0x000000, 0.0f);
-        s->regionCleared = true;
-    }
-
     // A surface's own projection: an orthographic view over it with (0,0) at its top-left.
     // Runner_updateCameraViewSimple uses a negative height for its Y-down world projection;
     // GL flips clip Y afterwards, while Xenos consumes it directly.
@@ -2058,6 +2203,14 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
     xsdk_gpu_set_scissor(0, 0, s->targetWidth, s->targetHeight);
     renderer->CPortX = 0; renderer->CPortY = 0;
     renderer->CPortW = (int32_t)s->targetWidth; renderer->CPortH = (int32_t)s->targetHeight;
+
+    // Clear after the surface's own viewport and scissor are installed. When this ran before them
+    // the quad was rasterised with the host framebuffer's rectangle, so stale texels outside that
+    // rectangle were never overwritten and showed through as trails on real hardware.
+    if (!s->regionCleared) {
+        x360DrawFullTargetQuad(r, 0x000000, 0.0f);
+        s->regionCleared = true;
+    }
     return true;
 }
 
@@ -2123,7 +2276,9 @@ static void x360BlitApplicationSurface(X360Renderer *r) {
     if (!r->frameActive || !r->shadersReady) return;
 
     Runner *runner = r->base.runner;
-    if (runner != NULL && runner->usingAppSurface && !runner->appSurfaceAutoDraw) return;
+    // application_surface_enable(false) means the room drew straight to the screen, and
+    // application_surface_draw_enable(false) means the title draws the surface itself.
+    if (runner != NULL && (!runner->usingAppSurface || !runner->appSurfaceAutoDraw)) return;
 
     const int32_t fbW = r->frameW;
     const int32_t fbH = r->frameH;
@@ -2285,12 +2440,13 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
     }
     X360Page *page = &r->pages[pageIndex];
     const NTSTATUS status = xsdk_texture_create(
-        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, true);
+        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, false);
     if (!NT_SUCCESS(status)) {
         free(pixels);
         logWarn("X360: sprite_create_from_surface texture creation failed: 0x%08X\n", (unsigned)status);
         return -1;
     }
+    x360ClearTransparentRgb(pixels, (size_t)w * (size_t)h);
     xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
     xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
     free(pixels);
@@ -2365,8 +2521,10 @@ static void x360DeleteSprite(Renderer *renderer, int32_t spriteIndex) {
             X360Page *page = &r->pages[pageIndex];
             if (page->loaded) {
                 xsdk_texture_free(&page->texture);
+                if (page->bytes <= r->pageBytes) r->pageBytes -= page->bytes;
                 page->loaded = false;
                 page->failed = false;
+                page->bytes = 0;
                 page->width = 0;
                 page->height = 0;
             }
@@ -2415,8 +2573,12 @@ static bool x360SurfaceExists(Renderer *renderer, int32_t surfaceID) {
     return x360SurfaceAt((X360Renderer *)renderer, surfaceID) != NULL;
 }
 
-static bool x360SetRenderTarget(Renderer *renderer, int32_t surfaceID, MAYBE_UNUSED bool implicitApplicationSurface) {
+static bool x360SetRenderTarget(Renderer *renderer, int32_t surfaceID, bool implicitApplicationSurface) {
     X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID == APPLICATION_SURFACE_ID && !implicitApplicationSurface) {
+        // Explicit GML surface_set_target(application_surface): the title needs it as a target.
+        r->appSurfaceRequested = true;
+    }
     if (surfaceID == APPLICATION_SURFACE_ID || surfaceID == RENDER_TARGET_HOST_FRAMEBUFFER) {
         x360BindHostTarget(r);
         return true;
@@ -2431,14 +2593,24 @@ static bool x360SetRenderTarget(Renderer *renderer, int32_t surfaceID, MAYBE_UNU
     return x360BindSurfaceTarget(r, surfaceID, s);
 }
 
-// Makes the application surface exist at the requested size and returns its id. The room draws
-// into it and the frame end blits it to the screen, exactly as GLRenderer's application surface
-// does, so draw_surface(application_surface) and surface_getpixel(application_surface) sample what
-// the room drew. When eDRAM cannot hold it, the host framebuffer serves as the application surface
-// instead (as the port did before there was a real one); that is logged, not silent.
+// The old-port direct-to-backbuffer path is the default: it is the one that renders correctly on
+// physical Xenos hardware. A real application surface is only made when a game actually treats it
+// as a texture or render target (the request flags are set in drawSurface/getTexture/getPixels/
+// setRenderTarget). Once requested, the surface is created lazily on the next frame with the
+// proven full-target clear after viewport/scissor setup, and blitted with clamped UVs.
 static int32_t x360EnsureApplicationSurface(Renderer *renderer, int32_t width, int32_t height) {
     X360Renderer *r = (X360Renderer *)renderer;
     if (width <= 0 || height <= 0) return APPLICATION_SURFACE_ID;
+
+    Runner *runner = renderer->runner;
+    if (!r->appSurfaceRequested || (runner != NULL && !runner->usingAppSurface)) {
+        // Any surface left over from a previous request is no longer needed.
+        if (r->appSurfaceId >= 0) {
+            x360SurfaceFree(renderer, r->appSurfaceId);
+            r->appSurfaceId = APPLICATION_SURFACE_ID;
+        }
+        return APPLICATION_SURFACE_ID;
+    }
     if (r->appSurfaceFailed) return APPLICATION_SURFACE_ID;
 
     X360Surface *s = (r->appSurfaceId >= 0) ? x360SurfaceAt(r, r->appSurfaceId) : NULL;
@@ -2447,9 +2619,7 @@ static int32_t x360EnsureApplicationSurface(Renderer *renderer, int32_t width, i
     if (s != NULL && (s->width != width || s->height != height))
         x360SurfaceResize(renderer, r->appSurfaceId, width, height);
 
-    // Create it the first time, or replace one that has lost its eDRAM region (a resize too large
-    // for the remaining tiles, or a failed texture). Without a region it cannot be drawn into or
-    // sampled, so it is not handed back as a real surface.
+    // Create it the first time, or replace one that has lost its eDRAM region.
     if (s == NULL || !s->hasRegion || !s->textureReady) {
         if (s != NULL) x360SurfaceFree(renderer, r->appSurfaceId);
         r->appSurfaceId = APPLICATION_SURFACE_ID;
@@ -2460,14 +2630,13 @@ static int32_t x360EnsureApplicationSurface(Renderer *renderer, int32_t width, i
             logInfo("X360: application surface is surface %d (%dx%d)\n", id, width, height);
             return id;
         }
-        // No eDRAM for a real surface: fall back to the screen and do not retry (eDRAM does not
-        // grow). The room still draws and presents; only sampling the application surface fails.
+        // No eDRAM for a real surface: fall back to the screen and do not retry.
         if (s != NULL) x360SurfaceFree(renderer, id);
         r->appSurfaceId = APPLICATION_SURFACE_ID;
         r->appSurfaceFailed = true;
         static bool warned = false;
         x360WarnOnce(&warned, "a real application surface (no eDRAM region left); the room "
-            "draws straight to the screen, so draw_surface(application_surface) cannot sample it");
+            "draws straight to the screen");
     }
 
     return r->appSurfaceId;
@@ -2505,15 +2674,13 @@ static void x360DrawSurfaceColor(Renderer *renderer, int32_t surfaceID,
     uint32_t color1, uint32_t color2, uint32_t color3, uint32_t color4, float alpha)
 {
     X360Renderer *r = (X360Renderer *)renderer;
-    X360Surface *s = x360SurfaceAt(r, surfaceID);
-    if (s == NULL || !s->textureReady) {
-        if (surfaceID == APPLICATION_SURFACE_ID) {
-            static bool warned = false;
-            x360WarnOnce(&warned, "draw_surface(application_surface) (the screen is not a texture; "
-                "the application surface could not be given an eDRAM region)");
-        }
-        return;
+    if (surfaceID == APPLICATION_SURFACE_ID) {
+        // A title that samples the application surface needs a real one. It is created at the next
+        // frame's ensureApplicationSurface; until then this draw is skipped.
+        r->appSurfaceRequested = true;
     }
+    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    if (s == NULL || !s->textureReady) return;
     // If the surface is currently the render target its texture is stale until it is resolved;
     // drawing it (e.g. a surface that samples itself, or one surface onto another) needs the
     // texture to hold what has been drawn so far.
@@ -2544,6 +2711,7 @@ static void x360DrawSurfaceTiled(Renderer *renderer, int32_t surfaceID, float x,
     float xscale, float yscale, float roomW, float roomH, uint32_t color, float alpha)
 {
     X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID == APPLICATION_SURFACE_ID) r->appSurfaceRequested = true;
     X360Surface *s = x360SurfaceAt(r, surfaceID);
     if (s == NULL || !s->textureReady) return;
     x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
@@ -2642,6 +2810,7 @@ static void x360SurfaceCopy(Renderer *renderer, int32_t destSurfaceID, int32_t d
 
 static bool x360SurfaceGetPixels(Renderer *renderer, int32_t surfaceID, uint8_t *outRGBA) {
     X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID == APPLICATION_SURFACE_ID) r->appSurfaceRequested = true;
     X360Surface *s = x360SurfaceAt(r, surfaceID);
     if (s == NULL || !s->textureReady || outRGBA == NULL) return false;
     x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
@@ -3394,6 +3563,7 @@ static uint32_t x360SpriteGetTexture(Renderer *renderer, int32_t tpagIndex) {
 
 static uint32_t x360SurfaceGetTexture(Renderer *renderer, int32_t surfaceID) {
     X360Renderer *r = (X360Renderer *)renderer;
+    if (surfaceID == APPLICATION_SURFACE_ID) r->appSurfaceRequested = true;
     X360Surface *s = x360SurfaceAt(r, surfaceID);
     if (s == NULL || !s->textureReady) return 0;
     return X360_TEXTURE_HANDLE_SURFACE_FLAG | (uint32_t)surfaceID;
