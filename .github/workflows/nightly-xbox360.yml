@@ -160,6 +160,9 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git tag -f "$TAG" "$SHA"
           git push -f origin "$TAG"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag=false
+          fi
           gh release create "$TAG" \
             --repo "$REPO" \
             --title "$TITLE" \
