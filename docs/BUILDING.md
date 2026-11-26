@@ -24,7 +24,7 @@ After the container is created:
 ```sh
 export XSDK_ROOT="${XSDK_ROOT:-$HOME/xsdk}"
 git clone https://github.com/xenosworks/xsdk "$XSDK_ROOT"
-git -C "$XSDK_ROOT" checkout ade2c81d914634834d77394c5d9f8c4575f395bc
+git -C "$XSDK_ROOT" checkout 9e6de98f6b5d737bce0fecd2864edae94bdd2637
 
 PREFIX="${XSDK_PREFIX:-$HOME/xsdk-gcc}" WORK="${XSDK_WORK:-$HOME/xsdk-gcc-work}" JOBS=$(nproc) \
   bash "$XSDK_ROOT/tools/toolchain/build.sh"
@@ -39,7 +39,7 @@ sync with the revisions actually used.
 
 ```sh
 git clone https://github.com/xenosworks/xsdk "$HOME/ref/xsdk"
-git -C "$HOME/ref/xsdk" checkout ade2c81d914634834d77394c5d9f8c4575f395bc
+git -C "$HOME/ref/xsdk" checkout 9e6de98f6b5d737bce0fecd2864edae94bdd2637
 
 # Toolchain (long; see xSDK docs/GETTING_STARTED.md for host requirements).
 PREFIX="$HOME/xsdk-gcc" WORK="$HOME/xsdk-gcc-work" JOBS=3 \

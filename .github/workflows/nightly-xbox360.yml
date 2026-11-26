@@ -1,0 +1,169 @@
+name: Nightly Xbox 360 build
+
+# Builds the native xSDK/Xenos port and publishes butterscotch.xex as a nightly release.
+# The cross toolchain is large, so it is cached by pinned xSDK revision.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-xbox360
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    name: Build and release (Xbox 360)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Check out the xbox360 branch
+        uses: actions/checkout@v7
+        with:
+          ref: xbox360
+          fetch-depth: 0
+
+      - name: Read pinned xSDK revision
+        id: pin
+        run: |
+          rev=$(sed -n 's/^commit=//p' deps/xsdk.rev | head -n 1)
+          if [ -z "$rev" ]; then
+            echo "::error::deps/xsdk.rev has no commit= line"
+            exit 1
+          fi
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Commit name and tag
+        id: commit
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "subject=$(git log -1 --format=%s)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git python3 \
+            flex bison libgmp-dev libmpfr-dev libmpc-dev libisl-dev texinfo \
+            glslang-tools zip
+
+      - name: Restore cross toolchain cache
+        id: toolchain-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/xsdk-gcc
+            ~/xsdk-gcc-work/src
+          key: xsdk-toolchain-${{ steps.pin.outputs.rev }}-linux-x64
+
+      - name: Clone xSDK at the pinned revision
+        run: |
+          git clone https://github.com/xenosworks/xsdk "$HOME/xsdk"
+          git -C "$HOME/xsdk" checkout "${{ steps.pin.outputs.rev }}"
+
+      - name: Build the PowerPC cross toolchain when the cache misses
+        run: |
+          if [ ! -x "$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-gcc" ]; then
+            PREFIX="$HOME/xsdk-gcc" WORK="$HOME/xsdk-gcc-work" JOBS="$(nproc)" \
+              bash "$HOME/xsdk/tools/toolchain/build.sh"
+          fi
+          "$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-gcc" --version | head -n 1
+
+      - name: Build xSDK host and target libraries
+        run: |
+          make -C "$HOME/xsdk" -j"$(nproc)" \
+            TOOLCHAIN="$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-" \
+            build/libxsdk.a build/host/libxsc.so
+
+      - name: Build Butterscotch for Xbox 360
+        run: |
+          cmake -S . -B build-xbox360 -G Ninja \
+            -DPLATFORM=xbox360 \
+            -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+            -DENABLE_XBOX360_RENDERER=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$HOME/xsdk/cmake/xsdk.cmake" \
+            -DXSDK_TOOLCHAIN="$HOME/xsdk-gcc" \
+            -DCMAKE_BUILD_TYPE=Release \
+            "-DBUTTERSCOTCH_COMMIT_HASH=${{ steps.commit.outputs.short }}" \
+            "-DBUTTERSCOTCH_COMMIT_DATE=$(git log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M:%S')"
+          cmake --build build-xbox360
+          test -s build-xbox360/butterscotch.xex
+          cp build-xbox360/butterscotch.xex butterscotch.xex
+          sha256sum butterscotch.xex | tee SHA256SUMS
+
+      - name: Write installation instructions
+        run: |
+          cat > INSTALL-XBOX360.txt <<'EOF'
+          Butterscotch 360 - nightly Xbox 360 build
+          ========================================
+
+          This is a native Xbox 360 (RGH/JTAG or dev kit) build of Butterscotch.
+          It is not a retail-disc title and cannot be burned to a DVD-R.
+
+          What to copy
+          ------------
+          1. Copy butterscotch.xex into the folder of each game you want to run.
+          2. Keep the game's own data.win beside the XEX. Undertale also needs its
+             external .ogg music files next to the XEX; Deltarune needs its
+             chapter1_windows ... chapter5_windows folders beside data.win; keep
+             every other asset folder the game shipped with.
+          3. Only replace the XEX. Do not move, rename or repack data.win or the
+             companion folders - the paths are resolved relative to game:\.
+          4. Launch butterscotch.xex with a title launcher (Aurora, XexMenu or
+             XboxExLauncher). A log named butterscotch.log is written beside the
+             XEX; send it with any bug report.
+
+          Controller / keyboard
+          ---------------------
+          A standard Xbox 360 controller on port 1 is used through the native
+          gamepad API. For titles that use that API the old controller-to-keyboard
+          translation is disabled by default, so one button press is not counted
+          twice. To force the translation on (for a title that only reads
+          keyboard_check()), add a CONFIG.JSN beside the XEX, for example:
+
+            {"keyboardMapping": true}
+
+          CONFIG.JSN can also remap individual buttons; see docs/COMPATIBILITY.md
+          in the source tree.
+
+          Known limits
+          ------------
+          Rendering is native Xenos; the old port's application surface and
+          texture handling are used. Emulator (Xenia Edge) results do not prove
+          behaviour on physical hardware. Verify each game on your own console.
+          EOF
+
+      - name: Publish nightly release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: nightly-${{ steps.commit.outputs.short }}
+          TITLE: Nightly ${{ steps.commit.outputs.subject }}
+          SHA: ${{ steps.commit.outputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > RELEASE-NOTES.md <<EOF
+          $TITLE
+
+          Built from commit [$SHA](https://github.com/$REPO/commit/$SHA) on \`$GITHUB_REF_NAME\`.
+
+          This nightly is published from the xbox360 branch and is intended for
+          testing on real RGH/JTAG consoles. See INSTALL-XBOX360.txt for the list
+          of files each game needs and for the controller configuration.
+          EOF
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git tag -f "$TAG" "$SHA"
+          git push -f origin "$TAG"
+          gh release create "$TAG" \
+            --repo "$REPO" \
+            --title "$TITLE" \
+            --target "$SHA" \
+            --notes-file RELEASE-NOTES.md \
+            --verify-tag \
+            butterscotch.xex INSTALL-XBOX360.txt SHA256SUMS

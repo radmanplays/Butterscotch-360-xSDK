@@ -312,3 +312,35 @@ point).
 When a step passes, add a row to the test record in `docs/COMPATIBILITY.md` with the date, the
 exact command, and the real result — and raise the corresponding row in "Currently verified"
 above. Do not mark a feature working because it compiles.
+
+## 2026-11-26: upstream/xSDK merge, BZ2 memory fix and controller double input
+
+`upstream/main` was merged into `xbox360` (upstream `bef541a`, including its
+one-allocation Wuffs BZ2 decoder fix) and the xSDK pin moved to `9e6de98`.
+The port's own large decoder allocation was reconciled with the upstream fix:
+one heap decoder is now shared by every texture page, so the 4.2 MB struct no
+longer sits on the thread stack and is not reallocated per page. Decoded texture
+pages are kept in an LRU cache with a 96 MB budget and a 48 MB decode reserve;
+dynamic pages are never evicted.
+
+The controller-to-keyboard translation was the cause of Undertale skipping menu
+entries: the controller reached the title both as a native gamepad state and as
+synthetic key presses. The port now detects gamepad use from the `data.win`
+string/script names before the first frame and from calls to the gamepad GML
+builtins at runtime, and disables keyboard emulation unless `CONFIG.JSN`
+explicitly enables it. Xenia Edge logs for Undertale confirm both lines:
+`title uses the gamepad API` and `controller->keyboard mapping disabled`.
+
+Two clean out-of-tree Release builds produced byte-identical XEX files with
+SHA-256 `192f3af9fcf8f87d3ddac00d446f15f503e0e87763e4fa7732184e345ce55620`. Undertale still boots into `room_introstory` and renders
+frames in Xenia Edge with no assertions in `butterscotch.log`.
+
+Deltarune and Pizza Tower were also launched under Xenia Edge. Neither produced
+a `butterscotch.log`, and both stalled after Xenia's first pixel-shader
+translation while the emulator window stayed black, even with multi-minute
+runs. That is an emulator-side stall before the port's own logging starts; it
+does not confirm or deny the hardware fix for these two titles. Their original
+hardware logs ended at `wuffs BZ2 decompress failed (#bzip2: bad header)`,
+before the decoder and page-cache changes, so the fix still needs a physical
+console retest for both games. No screenshot of game content was obtainable for
+either title in this environment; the captured frames are blank Xenia windows.

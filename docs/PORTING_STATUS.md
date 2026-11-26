@@ -1,6 +1,6 @@
 # Porting Status
 
-**Last updated:** 2026-11-21 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, two
+**Last updated:** 2026-11-26 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, two
 **clean rebuilds are byte-identical**, and a native AArch64 Xenia Edge build runs it into the main
 loop and renders real Undertale frames. A real-hardware startup freeze was reproduced in the
 emulator and fixed in `11cfbba`; the Xenos black screen was fixed in `1da0d50`. A first physical-console test reported
@@ -10,7 +10,7 @@ corrected in the current tree. The corrected build has not yet been tested on a 
 **HEAD:** branch tip; the renderer fix is `1da0d50 xbox360: fix black screen in Xenos default shader and surface blit`
 **Current milestone:** 5 — first runtime verification. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-reproducibly (SHA-256 `a8dfeb8046ec0337eca2a00995e927cd07a2b81db3464d9b54b255334b35d929`). On a
+reproducibly (SHA-256 `192f3af9fcf8f87d3ddac00d446f15f503e0e87763e4fa7732184e345ce55620`). On a
 native AArch64 Xenia Edge build it loads Undertale, opens the display, initializes the renderer and
 audio mixer, loads two rooms and dispatches ~2000 frames. Real Undertale frames are now rendered
 and captured in Xenia Edge; audible audio, input mapping and physical-console rendering remain
@@ -22,12 +22,12 @@ unverified (sections 6–7; see `TESTING.md` §"Emulator verification" and §"Bl
 
 | Dependency | Revision | Date | Location |
 |---|---|---|---|
-| Butterscotch | `af7f70188d128815ca7ed8c52f9e93fb8d939d39` | 2026-11-14 | working repository, branch `xbox360` |
-| xSDK | `ade2c81d914634834d77394c5d9f8c4575f395bc` | 2026-11-14 | external clone; consumed via `<xsdk>/cmake/xsdk.cmake` |
+| Butterscotch | `bef541a9b2dfb3240121ae79e95529473ff87c4f` | 2026-11-26 | upstream `main` merged into branch `xbox360` |
+| xSDK | `9e6de98f6b5d737bce0fecd2864edae94bdd2637` | 2026-11-16 | external clone; consumed via `<xsdk>/cmake/xsdk.cmake` |
 | Toolchain | binutils 2.47, GCC 15.3.0, newlib 4.6.0.20260123 | — | built by xSDK `tools/toolchain/build.sh`, target `powerpc-xsdk-elf` |
 
 Upstream history is preserved: `upstream = https://github.com/ButterscotchRunner/Butterscotch`,
-remote `upstream/main` at the pinned commit.
+remote `upstream/main` at the pinned commit. The 2026-11-26 merge also brings upstream's single-allocation Wuffs BZ2 decoder fix.
 
 Reference-only clone (not a dependency): `ceilingtilefan/Butterscotch-360`, kept outside
 the repository.
@@ -50,12 +50,12 @@ the repository.
   include paths into the workspace mount can also hang host `gcc`; use **absolute** `-I`
   paths (CMake/Ninja do).
 - xSDK: pinned commit `ade2c81d914634834d77394c5d9f8c4575f395bc` (`$HOME/ref/xsdk`), also
-  copied to `/tmp/opencode/ref/xsdk` where it is built.
-- Toolchain: relocated to `/tmp/opencode` (no quirk) and **built to completion** there:
-  `PREFIX=/tmp/opencode/xsdk-gcc WORK=/tmp/opencode/xsdk-gcc-work JOBS=2 bash /tmp/opencode/ref/xsdk/tools/toolchain/build.sh`.
+  copied to `<workspace>/ref/xsdk` where it is built.
+- Toolchain: relocated to `<workspace>` (no quirk) and **built to completion** there:
+  `PREFIX=<workspace>/xsdk-gcc WORK=<workspace>/xsdk-gcc-work JOBS=2 bash <workspace>/ref/xsdk/tools/toolchain/build.sh`.
   Installed and verified: binutils **2.47** (`GNU ld (GNU Binutils) 2.47.20260726`),
   GCC **15.3.0** (`powerpc-xsdk-elf-gcc (GCC) 15.3.0`), newlib **4.6.0**
-  (`_NEWLIB_VERSION "4.6.0"`). Live prefix `/tmp/opencode/xsdk-gcc`; the old empty
+  (`_NEWLIB_VERSION "4.6.0"`). Live prefix `<workspace>/xsdk-gcc`; the old empty
   `$HOME/xsdk-gcc` is unused. A C-only `libstdc++.a` placeholder was created so xSDK's
   hardcoded `-lstdc++` link works for C targets; the full C++ runtime (`gcc-stage2`) is not built.
 - `/root` is a `qroot-bind` mount that is **extremely slow and intermittently fails**
@@ -140,7 +140,7 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
 - [x] Milestone 3 preparation (committed in `dbf402b`, host-only): `src/xbox360/x360_renderer.{h,c}`
       skeleton with complete vtable stubs and basic frame acquire/eDRAM target setup; guarded
       `ENABLE_XBOX360_RENDERER` hooks in `src/loop.c` and `src/xbox360/main.c`.
-- [x] xSDK cloned/checked out at the pinned commit (`ade2c81…`) under `/tmp/opencode/ref/xsdk`
+- [x] xSDK cloned/checked out at the pinned commit (`ade2c81…`) under `<workspace>/ref/xsdk`
       and its `powerpc-xsdk-elf` cross toolchain built to completion.
 - [x] `build/libxsdk.a` built (4,343,914 bytes) and the host shader compiler
       `build/host/libxsc.so` built.
@@ -323,26 +323,26 @@ Earlier attempts under `$HOME` failed at binutils with
 The build was moved to the plain rootfs and run to completion:
 
 ```sh
-PREFIX=/tmp/opencode/xsdk-gcc WORK=/tmp/opencode/xsdk-gcc-work JOBS=2 \
-  bash /tmp/opencode/ref/xsdk/tools/toolchain/build.sh
+PREFIX=<workspace>/xsdk-gcc WORK=<workspace>/xsdk-gcc-work JOBS=2 \
+  bash <workspace>/ref/xsdk/tools/toolchain/build.sh
 ```
 
-Result: **success**, all stages installed at `/tmp/opencode/xsdk-gcc`. Verified:
+Result: **success**, all stages installed at `<workspace>/xsdk-gcc`. Verified:
 
 ```sh
-/tmp/opencode/xsdk-gcc/bin/powerpc-xsdk-elf-ld  --version  # GNU ld (GNU Binutils) 2.47.20260726
-/tmp/opencode/xsdk-gcc/bin/powerpc-xsdk-elf-gcc --version  # powerpc-xsdk-elf-gcc (GCC) 15.3.0
+<workspace>/xsdk-gcc/bin/powerpc-xsdk-elf-ld  --version  # GNU ld (GNU Binutils) 2.47.20260726
+<workspace>/xsdk-gcc/bin/powerpc-xsdk-elf-gcc --version  # powerpc-xsdk-elf-gcc (GCC) 15.3.0
 grep _NEWLIB_VERSION …/powerpc-xsdk-elf/include/_newlib_version.h  # 4.6.0
 ```
 
-Logs under `/tmp/opencode/xsdk-gcc-work/logs/`. The full C++ runtime (`gcc-stage2`) was
+Logs under `<workspace>/xsdk-gcc-work/logs/`. The full C++ runtime (`gcc-stage2`) was
 **not** built; a C-only `libstdc++.a` placeholder satisfies xSDK's hardcoded `-lstdc++`
 for the C-only probe/engine link.
 
 ### 5.5 xSDK library build
 
 ```sh
-make -C /tmp/opencode/ref/xsdk TOOLCHAIN=/tmp/opencode/xsdk-gcc/bin/powerpc-xsdk-elf-
+make -C <workspace>/ref/xsdk TOOLCHAIN=<workspace>/xsdk-gcc/bin/powerpc-xsdk-elf-
 ```
 
 Result: **success**. `build/libxsdk.a` = 4,343,914 bytes; host shader compiler
@@ -354,7 +354,7 @@ Result: **success**. `build/libxsdk.a` = 4,343,914 bytes; host shader compiler
 
 ```sh
 # compile with the xsdk toolchain, link libxsdk.a, then:
-python3 /tmp/opencode/ref/xsdk/tools/elf2xex.py probe.elf butterscotch_probe.xex
+python3 <workspace>/ref/xsdk/tools/elf2xex.py probe.elf butterscotch_probe.xex
 ```
 
 Result: **`butterscotch_probe.xex`, 397,312 bytes, header magic `XEX2`** (verified with
@@ -365,10 +365,10 @@ emulator- or console-tested.
 ### 5.7 Engine CMake configure (cross)
 
 ```sh
-cmake -S <repo> -B /tmp/opencode/engine-build -G Ninja \
+cmake -S <repo> -B <workspace>/engine-build -G Ninja \
   -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON \
-  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc
+  -DCMAKE_TOOLCHAIN_FILE=<workspace>/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc
 ```
 
 Result: **configure succeeds** (103 compile steps generated) and `xsdk_add_shaders` runs the
@@ -408,10 +408,10 @@ The full engine was cross-compiled from a copy of the working tree on the reliab
 filesystem, because the `/root` workspace mount stalls multi-file reads (section 2).
 
 **Backup (done first, read-only on the source).** The whole working tree, including
-uncommitted changes, was copied to `/tmp/opencode/bs-src` and archived:
+uncommitted changes, was copied to `<workspace>/bs-src` and archived:
 
 ```sh
-tar -C /tmp/opencode/bs-src -czf /tmp/opencode/backup/butterscotch-360-worktree-<ts>.tar.gz .
+tar -C <workspace>/bs-src -czf <workspace>/backup/butterscotch-360-worktree-<ts>.tar.gz .
 # 6.2 MB; the original /root tree is untouched. The copy excludes only src/android
 # (upstream-only, not compiled for xbox360), .git and the generated build dirs.
 ```
@@ -419,12 +419,12 @@ tar -C /tmp/opencode/bs-src -czf /tmp/opencode/backup/butterscotch-360-worktree-
 **Configure:**
 
 ```sh
-cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-build2 -G Ninja \
+cmake -S <workspace>/bs-src -B <workspace>/engine-build2 -G Ninja \
   -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DENABLE_XBOX360_RENDERER=ON \
-  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_TOOLCHAIN_FILE=<workspace>/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
 ```
 
@@ -434,7 +434,7 @@ generated `butterscotch_shaders.h` (4,713 bytes).
 **Build:**
 
 ```sh
-cmake --build /tmp/opencode/engine-build2      # == ninja -j4
+cmake --build <workspace>/engine-build2      # == ninja -j4
 ```
 
 Result: **build succeeds, exit 0** — 102 objects compiled, executable linked, `.xex`
@@ -442,7 +442,7 @@ packaged. Exactly **one** source error had to be fixed first (below). The only w
 `-Wstringop-truncation` on `src/xbox360/x360_input.c:97` (a bounded `strncpy` of a 63-byte
 GUID into a 64-byte field; benign).
 
-Artifacts in `/tmp/opencode/engine-build2/`:
+Artifacts in `<workspace>/engine-build2/`:
 
 | Artifact | Size | Check |
 |---|---|---|
@@ -488,15 +488,15 @@ confirm the result is reproducible and not an artefact of an incremental build d
 **Configure (fresh directory):**
 
 ```sh
-rm -rf /tmp/opencode/engine-final2
-cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final2 -G Ninja \
+rm -rf <workspace>/engine-final2
+cmake -S <workspace>/bs-src -B <workspace>/engine-final2 -G Ninja \
   -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DENABLE_XBOX360_RENDERER=ON \
-  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_TOOLCHAIN_FILE=<workspace>/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/opencode/engine-final2
+cmake --build <workspace>/engine-final2
 ```
 
 Result: **success, no warnings or errors**, and the outputs are **byte-identical** to the
@@ -520,15 +520,15 @@ source still reproduces and that the package holds the exact new `.xex`.
 **Configure (fresh directory):**
 
 ```sh
-rm -rf /tmp/opencode/engine-final4
-cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final4 -G Ninja \
+rm -rf <workspace>/engine-final4
+cmake -S <workspace>/bs-src -B <workspace>/engine-final4 -G Ninja \
   -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DENABLE_XBOX360_RENDERER=ON \
-  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_TOOLCHAIN_FILE=<workspace>/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/opencode/engine-final4
+cmake --build <workspace>/engine-final4
 ```
 
 Result: **success, no warnings or errors**, and the clean build is **byte-identical** to the
@@ -555,19 +555,19 @@ still reproduces and that the package holds the exact new `.xex`.
 **Configure (fresh directory):**
 
 ```sh
-rm -rf /tmp/opencode/engine-final5
-cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-final5 -G Ninja \
+rm -rf <workspace>/engine-final5
+cmake -S <workspace>/bs-src -B <workspace>/engine-final5 -G Ninja \
   -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DENABLE_XBOX360_RENDERER=ON \
-  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_TOOLCHAIN_FILE=<workspace>/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/opencode/engine-final5
+cmake --build <workspace>/engine-final5
 ```
 
 Result: **success, no warnings or errors** (104/104 targets). A second, independent clean build in
-`/tmp/opencode/engine-repro` produced a **byte-identical** `butterscotch.xex`
+`<workspace>/engine-repro` produced a **byte-identical** `butterscotch.xex`
 (`cmp` reported no difference), which confirms reproducibility. The build is deterministic: an
 unchanged tree reproduces the same bytes. Debug line info is retained even in Release, so a change
 that shifts a source line — even a comment — changes the binary.
@@ -577,7 +577,7 @@ that shifts a source line — even a comment — changes the binary.
 | `butterscotch` (ELF) | 5,217,472 bytes | `34b3a943de9dfe16703ebbfb90ca66c3b26f1c9ed25ef7da067842fcd3811217` |
 | `butterscotch.xex` | 3,366,912 bytes | `9595347eb9ac87ba6d8767d24c80723cd04a026b0e2047399767bf81a2276522` |
 
-`tools/xbox360/package.sh /tmp/opencode/engine-final5 /tmp/opencode/dist-final` was run against this
+`tools/xbox360/package.sh <workspace>/engine-final5 <workspace>/dist-final` was run against this
 build, and `dist-final/butterscotch.xex` hashes to `9595347e…6522` — i.e. the package holds exactly
 this `.xex` (`cmp` reported no difference).
 
@@ -596,19 +596,19 @@ confirm the current source reproduces and that the package holds the exact new `
 **Configure (fresh directory):**
 
 ```sh
-rm -rf /tmp/opencode/engine-video
-cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-video -G Ninja \
+rm -rf <workspace>/engine-video
+cmake -S <workspace>/bs-src -B <workspace>/engine-video -G Ninja \
   -DPLATFORM=xbox360 \
   -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
   -DENABLE_XBOX360_RENDERER=ON \
-  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
-  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc \
+  -DCMAKE_TOOLCHAIN_FILE=<workspace>/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/opencode/engine-video
+cmake --build <workspace>/engine-video
 ```
 
 Result: **success, no warnings or errors** (104/104 targets). A second, independent clean build in
-`/tmp/opencode/engine-video-b` produced a **byte-identical** `.xex` and ELF (`cmp` reported no
+`<workspace>/engine-video-b` produced a **byte-identical** `.xex` and ELF (`cmp` reported no
 difference), confirming reproducibility.
 
 | Artifact | Size | sha256 |
@@ -616,7 +616,7 @@ difference), confirming reproducibility.
 | `butterscotch` (ELF) | 5,423,288 bytes | `92f2f569a980b11113277055139e4fca0f0fb7625a3b8e21863733a6c1e182e3` |
 | `butterscotch.xex` | 3,485,696 bytes | `6a0f071ab3e80e19f820f9cefb2b738ab380bd8e45cbf56a90b2f70fe09ca788` |
 
-`tools/xbox360/package.sh /tmp/opencode/engine-video /tmp/opencode/dist-video` was run against this
+`tools/xbox360/package.sh <workspace>/engine-video <workspace>/dist-video` was run against this
 build, and `dist-video/butterscotch.xex` hashes to `6a0f071a…` — the package holds exactly this
 `.xex` (`cmp` reported no difference). The `.xex` still carries title id `0x42535443` (`BSTC`).
 
@@ -686,7 +686,7 @@ after `-ffast-math` on the compile line.
 verifiable step is to run `butterscotch.xex` under Xenia on a supported host (or on a console) and
 exercise the renderer in the order above; until then all rendering behaviour is **unverified**.
 The uncommitted Xbox 360 work has since been committed and pushed to `origin/xbox360` from the
-`/tmp/opencode/bs-src` worktree (section 5.14); continue committing there.
+`<workspace>/bs-src` worktree (section 5.14); continue committing there.
 
 ---
 
@@ -721,7 +721,7 @@ cmake --build build-xbox360-engine
 ```
 
 > **Verified engine build (2026-11-17):** the exact configure/build commands used, with the
-> source tree copied to `/tmp/opencode/bs-src` and built in `/tmp/opencode/engine-build2`,
+> source tree copied to `<workspace>/bs-src` and built in `<workspace>/engine-build2`,
 > are recorded in section 5.10. That build produced `butterscotch.xex` successfully.
 
 ---
@@ -756,7 +756,7 @@ This session (2026-11-17/18, commits on `xbox360`):
   `docs/BUILDING.md`, `docs/TESTING.md` (new), `README.md` — this update.
 
 No upstream VM, parser or core renderer implementations were modified. The probe build,
-`libxsdk.a` and the cross toolchain live outside the repository under `/tmp/opencode/`.
+`libxsdk.a` and the cross toolchain live outside the repository under `<workspace>/`.
 
 **Local commits (this session, on top of `5a5baba`):**
 
@@ -791,6 +791,6 @@ No upstream VM, parser or core renderer implementations were modified. The probe
 The row above is followed by a small commit that names itself in this table; `origin/xbox360`'s HEAD
 is that commit.
 
-The work is committed from the `/tmp/opencode/bs-src` worktree, where git is reliable (the
+The work is committed from the `<workspace>/bs-src` worktree, where git is reliable (the
 workspace mount hangs on `git status`/`diff`/`commit`). The earlier work and all of the above are
 **pushed to `origin/xbox360`**; see section 5.14 for the clean-build and package verification.

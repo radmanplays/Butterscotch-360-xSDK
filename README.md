@@ -288,9 +288,12 @@ behaves). `gamepad_set_vibration(device, left, right)` drives the rumble motors.
 
 ### License and attribution
 
-Butterscotch's license is in [`LICENSE`](LICENSE). The port links xSDK (see its own license) and
-vendors `stb_vorbis` (public domain / MIT) and `pl_mpeg` (MIT, for MPEG-1 video on Xbox 360). It
-ships **no** Microsoft SDK material and **no** game data.
+Butterscotch's license is in [`LICENSE`](LICENSE). Third-party components, their licenses and
+where to find them are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). The port
+links xSDK (see its own license) and vendors `stb_vorbis` (public domain / MIT) and `pl_mpeg`
+(MIT, for MPEG-1 video on Xbox 360). It ships **no** Microsoft SDK material. GameMaker data under
+`tests/` is test-fixture material inherited from upstream and is not part of the redistributable
+engine; see [`PUBLIC_RELEASE.md`](PUBLIC_RELEASE.md).
 
 ## CLI parameters
 
