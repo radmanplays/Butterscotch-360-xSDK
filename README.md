@@ -77,6 +77,7 @@ Some games may also have issues if they use an *external extension* for stuff li
 * PlayStation 3
 * PlayStation Vita
 * Nintendo Switch
+* Nintendo Switch 2
 * LG webOS
 * ...and maybe more in the future!
 
@@ -138,7 +139,8 @@ MIPS big-endian builds do not have ffmpeg compiled in and won't work with functi
 | PlayStation 3 | [butterscotch-ps3.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-ps3.zip) | To be used with the [preprocessor](https://github.com/ButterscotchRunner/ButterscotchPreprocessor). |
 | PlayStation Vita | [butterscotch-vita.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-vita.zip) | Place data.win in `ux0:/data/butterscotch/` directory. Requires `libshacccg.suprx` to be installed in `ur0:/data/` |
 | Nintendo Switch | [butterscotch-switch.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-switch.zip) | Place data.win in `sdmc:/switch/butterscotch/` directory OR compile from source with data.win file in `<cmake build dir>/romfs` directory (requires devkitPro). |
-| Xbox 360 (this fork) | build from source (see below) | Native xSDK/Xenos port. Requires an RGH/JTAG console; no nightly build is published for this fork. |
+| Nintendo Switch 2 | [butterscotch-switch2.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-switch2.zip) | Place data.win in `sdmc:/switch/butterscotch/` directory OR compile from source with data.win file in `<cmake build dir>/romfs` directory (requires devkitPro). |
+| Xbox 360 (this fork) | build from source (see below) | Native xSDK/Xenos port. Requires an RGH/JTAG console; nightly builds are published in this fork's releases. |
 
 
 ### Other

@@ -181,24 +181,33 @@ static uint8_t* decodeBz2Qoi(const uint8_t* blob, size_t blobSize, bool gm2022_5
     if (!uncompressed) return nullptr;
 
 #ifdef USE_WUFFS_IMGDEC
-    // wuffs_bzip2__decoder is ~4.2 MB (it carries its own work buffers). A local would consume
-    // the whole thread stack; keep one reusable instance in static storage instead of allocating
-    // and freeing that much memory for every texture page. initialize() resets it each time.
-    static wuffs_bzip2__decoder dec;
+    // The bzip2 decoder struct is ~4 MB (it embeds the whole 900k block buffer), so it MUST live on the heap:
+    // on threads with small stacks (Android's ~1 MB GL executor thread) a stack-allocated decoder overflows.
+    // Allocate it once and reuse it for every texture page; initialize() below resets it each time.
+    static wuffs_bzip2__decoder* dec = nullptr;
+    size_t decSize = sizeof__wuffs_bzip2__decoder();
+    if (dec == nullptr) {
+        dec = (wuffs_bzip2__decoder*)malloc(decSize);
+        if (!dec) {
+            free(uncompressed);
+            return nullptr;
+        }
+    }
     wuffs_base__status status = wuffs_bzip2__decoder__initialize(
-        &dec, sizeof(dec), WUFFS_VERSION,
+        dec, decSize, WUFFS_VERSION,
         WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED
     );
     if (!wuffs_base__status__is_ok(&status)) {
         free(uncompressed);
         return nullptr;
     }
-    wuffs_bzip2__decoder__set_quirk(&dec, WUFFS_BASE__QUIRK_IGNORE_CHECKSUM, 1);
+
+    wuffs_bzip2__decoder__set_quirk(dec, WUFFS_BASE__QUIRK_IGNORE_CHECKSUM, 1);
 
     wuffs_base__io_buffer dstBuf = wuffs_base__ptr_u8__writer(uncompressed, uncompressedCapacity);
     wuffs_base__io_buffer srcBuf = wuffs_base__ptr_u8__reader((uint8_t*)(blob + headerSize), blobSize - headerSize, true);
 
-    status = wuffs_bzip2__decoder__transform_io(&dec, &dstBuf, &srcBuf, wuffs_base__empty_slice_u8());
+    status = wuffs_bzip2__decoder__transform_io(dec, &dstBuf, &srcBuf, wuffs_base__empty_slice_u8());
     logInfo("ImageDecoder: BZ2 wuffs done (%s, decoded=%u)\n",
         status.repr ? status.repr : "ok", (unsigned)dstBuf.meta.wi);
 
