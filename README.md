@@ -2,13 +2,19 @@
 <img width="256" height="256" alt="Butterscotch Logo" src="https://github.com/user-attachments/assets/ef8bdd5c-d407-4b3c-a4d5-07b25e8bbc70" />
 </div>
 
-<h1 align="center">🥧 Butterscotch 🥧</h1>
+<h1 align="center">🥧 Butterscotch 360🥧</h1>
 
 <!-- Badges, about the GitHub repository itself -->
 <p align="center">
 <a href="https://github.com/ButterscotchRunner/CompatibilityList"><img src="https://img.shields.io/badge/butterscotch-compatibility_list-green"></a>
 <a href="https://discord.gg/2gQR7t3WJR"><img src="https://img.shields.io/discord/1406856655920168971?color=5865F2&logo=discord&logoColor=white&label=discord"></a>
 </p>
+
+[![Nightly Xbox 360 build](https://github.com/radmanplays/Butterscotch-360-xSDK/actions/workflows/nightly-xbox360.yml/badge.svg)](https://github.com/radmanplays/Butterscotch-360-xSDK/actions/workflows/nightly-xbox360.yml)
+
+### Maintained unofficial Butterscotch port using xsdk
+## WARNING:
+this port was made with ai(also known as ai slop) so if you don't like ai go ahead and make your own human-made port(the sdk was also made with ai btw)
 
 ## Table of Contents
 * [Game Compatibility](#game-compatibility)
