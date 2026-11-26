@@ -14,7 +14,7 @@
 
 ### Maintained unofficial Butterscotch port using xsdk
 ## WARNING:
-this port was made with ai(also known as ai slop) so if you don't like ai go ahead and make your own human-made port(the sdk is also made with ai)
+this port was made with ai(also known as ai slop) so if you don't like ai go ahead and make your own human-made port(the sdk was also made with ai btw)
 
 ## Table of Contents
 * [Game Compatibility](#game-compatibility)
