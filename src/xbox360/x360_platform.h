@@ -25,8 +25,8 @@ enum {
 
 // Pinned revisions reported in the log at startup. Keep in sync with deps/xsdk.rev and the
 // Butterscotch commit recorded in docs/PORTING_STATUS.md.
-#define X360_BUTTERSCOTCH_REVISION "af7f70188d128815ca7ed8c52f9e93fb8d939d39"
-#define X360_XSDK_REVISION "ade2c81d914634834d77394c5d9f8c4575f395bc"
+#define X360_BUTTERSCOTCH_REVISION "bef541a9b2dfb3240121ae79e95529473ff87c4f"
+#define X360_XSDK_REVISION "9e6de98f6b5d737bce0fecd2864edae94bdd2637"
 
 // Acquires the next front buffer and stores its address. Idempotent within a frame: a second call
 // before platformSwapBuffers() returns the same buffer. Returns false (and logs at a bounded rate)

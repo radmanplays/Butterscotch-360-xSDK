@@ -14,8 +14,8 @@ Milestone that implements them.
 Upstream `main` is checked out on branch `xbox360`, preserving upstream history.
 `ceilingtilefan/Butterscotch-360` is a read-only reference clone outside the repository.
 
-**Pinned revision:** `af7f70188d128815ca7ed8c52f9e93fb8d939d39`
-(2026-11-14, "speed up wuffs decoding further, fix gmqoz decoding falling back to bzip2 a lot (#672)").
+**Pinned revision:** `bef541a9b2dfb3240121ae79e95529473ff87c4f`
+(2026-11-26, "Rediscover gamepads after restarting game").
 
 **Why:** The task is to track the current runner, including its parser, VM, WAD-version
 support and renderer interface. The old fork predates all of that and its D3D9-oriented
@@ -36,8 +36,8 @@ external xSDK checkout through its own CMake toolchain file. The required revisi
 recorded here and in `docs/PORTING_STATUS.md`; the update procedure is in
 `docs/ARCHITECTURE.md`.
 
-**Pinned revision:** `ade2c81d914634834d77394c5d9f8c4575f395bc`
-(2026-11-14).
+**Pinned revision:** `9e6de98f6b5d737bce0fecd2864edae94bdd2637`
+(2026-11-16, "Align every malloc block on 16 bytes, as VMX needs").
 
 **Why:** xSDK ships its own toolchain, `libxsdk.a`, shader tooling and packaging scripts.
 Copying it into the game repository would make both projects harder to update and would

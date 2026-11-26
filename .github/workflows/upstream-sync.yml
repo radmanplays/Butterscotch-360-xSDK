@@ -1,0 +1,165 @@
+name: Upstream and xSDK sync check
+
+# Runs every three days. It checks Butterscotch's upstream main and the pinned
+# xSDK repository for commits this fork does not have yet, prepares a single
+# review branch that merges/updates them, and opens or refreshes one pull request.
+#
+# GitHub ToS / platform-rule notes for this automation:
+#   * Only GitHub's official API (gh) and git are used; no scraping, no rate-limit
+#     evasion and no credentials other than this repository's GITHUB_TOKEN.
+#   * It writes only to this repository. PRs are never opened in third-party repos.
+#   * At most one PR is kept open for the sync branch; it is updated instead of
+#     being re-created, so the workflow cannot spam PRs on subsequent runs.
+#   * Nothing is auto-merged: a human reviews the PR. No force pushes are made to
+#     the protected base branch, only to the dedicated automation branch.
+
+on:
+  schedule:
+    - cron: "23 4 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  XSDK_URL: https://github.com/xenosworks/xsdk
+  SYNC_BRANCH: automation/upstream-sync
+  AUTHOR_NAME: radmanplays
+  AUTHOR_EMAIL: 95340057+radmanplays@users.noreply.github.com
+
+jobs:
+  sync:
+    name: Check upstream Butterscotch and xSDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out xbox360
+        uses: actions/checkout@v7
+        with:
+          ref: xbox360
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config user.name "$AUTHOR_NAME"
+          git config user.email "$AUTHOR_EMAIL"
+
+      - name: Fetch upstream Butterscotch
+        run: |
+          git fetch upstream main
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "upstream=$(git rev-parse upstream/main)" >> "$GITHUB_ENV"
+          echo "new_upstream=$(git rev-list --count HEAD..upstream/main)" >> "$GITHUB_ENV"
+
+      - name: Clone xSDK metadata and read the pin
+        run: |
+          git clone --filter=blob:none --no-checkout "$XSDK_URL" "$RUNNER_TEMP/xsdk"
+          pin=$(sed -n 's/^commit=//p' deps/xsdk.rev | head -n 1)
+          test -n "$pin"
+          git -C "$RUNNER_TEMP/xsdk" cat-file -e "$pin^{commit}"
+          echo "xsdk_pin=$pin" >> "$GITHUB_ENV"
+          echo "xsdk_head=$(git -C "$RUNNER_TEMP/xsdk" rev-parse origin/main)" >> "$GITHUB_ENV"
+          if git -C "$RUNNER_TEMP/xsdk" merge-base --is-ancestor "$pin" origin/main; then
+            n=$(git -C "$RUNNER_TEMP/xsdk" rev-list --count "$pin..origin/main")
+          else
+            n=$(git -C "$RUNNER_TEMP/xsdk" rev-list --count "$pin...origin/main")
+          fi
+          echo "new_xsdk=$n" >> "$GITHUB_ENV"
+          {
+            echo '### xSDK commits since the pin'
+            git -C "$RUNNER_TEMP/xsdk" log --format='- %h %s' "$pin..origin/main" | head -n 40 || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check whether anything changed
+        id: changes
+        run: |
+          echo "upstream new commits: $new_upstream"
+          echo "xSDK new commits: $new_xsdk"
+          if [ "$new_upstream" -eq 0 ] && [ "$new_xsdk" -eq 0 ]; then
+            echo "No updates in either repository; nothing to do."
+            echo "has=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "has=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare the sync branch
+        if: steps.changes.outputs.has == 'yes'
+        run: |
+          git checkout -B "$SYNC_BRANCH" "$base"
+          : > "$RUNNER_TEMP/sync-body.md"
+          echo "Sync of upstream Butterscotch and xSDK, prepared automatically on $(date -u +%F)." >> "$RUNNER_TEMP/sync-body.md"
+          echo >> "$RUNNER_TEMP/sync-body.md"
+          applied=no
+
+          if [ "$new_upstream" -gt 0 ]; then
+            echo "### Butterscotch upstream ($base -> $upstream)" >> "$RUNNER_TEMP/sync-body.md"
+            git log --format='- %h %s' "$base..upstream/main" | head -n 40 >> "$RUNNER_TEMP/sync-body.md"
+            echo >> "$RUNNER_TEMP/sync-body.md"
+            if git merge --no-ff --no-edit upstream/main; then
+              applied=yes
+            else
+              conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+              git merge --abort
+              echo "Upstream merge has conflicts in: $conflicts" >> "$GITHUB_STEP_SUMMARY"
+              echo "**Upstream merge conflicted** ($conflicts); resolve it manually before merging." >> "$RUNNER_TEMP/sync-body.md"
+              echo >> "$RUNNER_TEMP/sync-body.md"
+            fi
+          fi
+
+          if [ "$new_xsdk" -gt 0 ]; then
+            old="$xsdk_pin"
+            new="$xsdk_head"
+            for f in deps/xsdk.rev docs/BUILDING.md docs/PORTING_STATUS.md docs/ARCHITECTURE.md docs/DECISIONS.md; do
+              if [ -f "$f" ] && grep -qF "$old" "$f"; then
+                python3 -c 'import sys; p,o,n=sys.argv[1:4]; open(p,"w",encoding="utf-8").write(open(p,encoding="utf-8").read().replace(o,n))' "$f" "$old" "$new"
+              fi
+            done
+            echo "### xSDK ($old -> $new)" >> "$RUNNER_TEMP/sync-body.md"
+            git -C "$RUNNER_TEMP/xsdk" log --format='- %h %s' "$old..$new" | head -n 40 >> "$RUNNER_TEMP/sync-body.md"
+            echo >> "$RUNNER_TEMP/sync-body.md"
+            applied=yes
+          fi
+
+          if [ "$applied" = no ]; then
+            echo "Neither update could be applied automatically; see the job summary."
+            exit 1
+          fi
+
+          cat >> "$RUNNER_TEMP/sync-body.md" <<'EOF'
+          ---
+          This PR was prepared by `.github/workflows/upstream-sync.yml`. It has not been compiled:
+          review the changes and let the nightly Xbox 360 build verify them before merging.
+
+          Only this repository is modified. No PR is opened in the upstream repositories.
+          EOF
+
+          git add deps/xsdk.rev docs/ || true
+          git -c user.name="$AUTHOR_NAME" -c user.email="$AUTHOR_EMAIL" \
+            commit --no-verify -m "automation: sync upstream Butterscotch and xSDK" || \
+            echo "Nothing left to commit after conflict handling."
+          git push --force origin "$SYNC_BRANCH"
+          echo "body_path=$RUNNER_TEMP/sync-body.md" >> "$GITHUB_ENV"
+
+      - name: Open or refresh one pull request
+        if: steps.changes.outputs.has == 'yes'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$SYNC_BRANCH" --state open \
+            --json number --jq '.[0].number // empty')
+          title="Sync upstream Butterscotch and xSDK ($(date -u +%F))"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --body-file "$body_path"
+            echo "Refreshed PR #$existing"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base xbox360 --head "$SYNC_BRANCH" \
+              --title "$title" --body-file "$body_path"
+          fi

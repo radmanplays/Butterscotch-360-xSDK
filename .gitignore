@@ -21,3 +21,9 @@ dist/
 
 # Xbox 360 shader sidecar: derived from a user's own data.win and never committed
 data.x360shaders
+
+# Proprietary GameMaker fixtures are downloaded by CI, never committed.
+tests/undertale-ptbr-winpack/
+tests/underfavela/
+tests/deltarune-chapter4-105-beta/
+tests/array_copy/com.gamemaker.exe

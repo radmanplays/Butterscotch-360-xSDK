@@ -332,15 +332,35 @@ explicitly enables it. Xenia Edge logs for Undertale confirm both lines:
 `title uses the gamepad API` and `controller->keyboard mapping disabled`.
 
 Two clean out-of-tree Release builds produced byte-identical XEX files with
-SHA-256 `192f3af9fcf8f87d3ddac00d446f15f503e0e87763e4fa7732184e345ce55620`. Undertale still boots into `room_introstory` and renders
+SHA-256 `b736b38b82aa4b20405035e2d10ee1affac7579ec6bba02a8610735295b29657`. Undertale still boots into `room_introstory` and renders
 frames in Xenia Edge with no assertions in `butterscotch.log`.
 
-Deltarune and Pizza Tower were also launched under Xenia Edge. Neither produced
-a `butterscotch.log`, and both stalled after Xenia's first pixel-shader
-translation while the emulator window stayed black, even with multi-minute
-runs. That is an emulator-side stall before the port's own logging starts; it
-does not confirm or deny the hardware fix for these two titles. Their original
-hardware logs ended at `wuffs BZ2 decompress failed (#bzip2: bad header)`,
-before the decoder and page-cache changes, so the fix still needs a physical
-console retest for both games. No screenshot of game content was obtainable for
-either title in this environment; the captured frames are blank Xenia windows.
+### Emulator recheck with five-minute runs (2026-11-26)
+
+Earlier Xenia Edge runs of these two titles produced no `butterscotch.log` and
+stopped after the first pixel-shader translation. Re-running with five-minute
+waits and checking the engine log and Xenia trace, rather than relying on a
+single screenshot, changed the picture:
+
+- **Pizza Tower** boots and keeps running. Its `butterscotch.log` grows past
+  37 KB, loads `PizzaTower_GM2` (WAD 17 / GameMaker 2022.9.0.0), maps 13189 VM
+  functions, executes the global init scripts and walks the `lang\*.def`
+  files. Xenia's trace continues past that point (`credits.txt`). No assertion
+  or fatal error was logged.
+- **Deltarune** stalled when launched from its full distribution folder, which
+  contains a very large `mus/` tree and five chapter folders. A clean folder
+  containing only `butterscotch.xex`, `data.win` and `options.ini` boots into
+  `PLACE_CHAPTER_SELECT_2x` (room 0), detects the gamepad, decodes a TXTR page
+  with `BZ2 wuffs done (ok, decoded=1337747)` followed by a successful QOI
+  decode, and logs `X360: loaded TXTR page 1 (2048x2048, 16384 KB, cache 16384 KB)`.
+  This directly exercises the BZ2/page-cache fix that the old hardware logs
+  failed on. No assertion was logged.
+
+Xenia's `GuestScheduler: no guest frame presented in 2000 watchdog ticks`
+warning appears during slow software-rendered start-up and is not fatal; the
+guest keeps making progress afterwards. Under this Xvfb + llvmpipe host,
+Xenia's root-window capture is black even while the guest log advances, so a
+blank screenshot alone is not evidence of a stall. **The three games now boot
+in Xenia Edge**, but visible frame presentation and audible audio remain
+unverified on this host, and a physical-console retest is still required for
+Deltarune and Pizza Tower.

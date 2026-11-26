@@ -10,7 +10,7 @@ corrected in the current tree. The corrected build has not yet been tested on a 
 **HEAD:** branch tip; the renderer fix is `1da0d50 xbox360: fix black screen in Xenos default shader and surface blit`
 **Current milestone:** 5 — first runtime verification. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-reproducibly (SHA-256 `192f3af9fcf8f87d3ddac00d446f15f503e0e87763e4fa7732184e345ce55620`). On a
+reproducibly (SHA-256 `b736b38b82aa4b20405035e2d10ee1affac7579ec6bba02a8610735295b29657`). On a
 native AArch64 Xenia Edge build it loads Undertale, opens the display, initializes the renderer and
 audio mixer, loads two rooms and dispatches ~2000 frames. Real Undertale frames are now rendered
 and captured in Xenia Edge; audible audio, input mapping and physical-console rendering remain
@@ -49,7 +49,7 @@ the repository.
   `bits/libc-header-start.h`. The plain rootfs (`/tmp`) is free of the quirk. Relative
   include paths into the workspace mount can also hang host `gcc`; use **absolute** `-I`
   paths (CMake/Ninja do).
-- xSDK: pinned commit `ade2c81d914634834d77394c5d9f8c4575f395bc` (`$HOME/ref/xsdk`), also
+- xSDK: pinned commit `9e6de98f6b5d737bce0fecd2864edae94bdd2637` (`$HOME/ref/xsdk`), also
   copied to `<workspace>/ref/xsdk` where it is built.
 - Toolchain: relocated to `<workspace>` (no quirk) and **built to completion** there:
   `PREFIX=<workspace>/xsdk-gcc WORK=<workspace>/xsdk-gcc-work JOBS=2 bash <workspace>/ref/xsdk/tools/toolchain/build.sh`.

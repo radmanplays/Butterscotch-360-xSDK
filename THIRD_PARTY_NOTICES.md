@@ -22,6 +22,7 @@ vendored in this tree or linked by the Xbox 360 port. Keep it in sync with
 | glad | `vendor/glad/` | MIT; generated loader, Khronos headers MIT | <https://github.com/Dav1dde/glad> |
 | ps3gl headers | `vendor/ps3gl/` | MIT (Khronos GL/GLES headers) | <https://github.com/KhronosGroup/OpenGL-Registry> |
 | SDL Game Controller DB | `vendor/gamecontrollerdb.txt` | zlib (SDL_GameControllerDB) | <https://github.com/mdqinc/SDL_GameControllerDB> |
+| JetBrains Mono ExtraBold | `src/default_font/` | SIL Open Font License 1.1 (`src/default_font/OFL.txt`) | <https://github.com/JetBrains/JetBrainsMono> |
 
 The Xbox 360 build links [xSDK](https://github.com/xenosworks/xsdk) at the
 revision recorded in `deps/xsdk.rev`; xSDK has its own license and is not
@@ -29,7 +30,6 @@ vendored here. The cross toolchain is likewise fetched and built separately.
 No Microsoft SDK binaries are redistributed: the build produces a title that
 runs against the console's own kernel exports.
 
-The `tests/` tree contains GameMaker data and screenshots inherited from
-upstream, including fixtures made from commercial games. Those files are test
-fixtures only; they are not compiled into the engine and must not be included
-in any public binary distribution. See `PUBLIC_RELEASE.md`.
+Commercial-game fixtures that upstream CI downloads from a private bundle
+are deliberately not committed here. The test suite skips them unless that
+bundle is configured (`.github/workflows/tests.yml`).
