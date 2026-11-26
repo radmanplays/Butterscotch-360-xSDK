@@ -2,7 +2,7 @@
 <img width="256" height="256" alt="Butterscotch Logo" src="https://github.com/user-attachments/assets/ef8bdd5c-d407-4b3c-a4d5-07b25e8bbc70" />
 </div>
 
-<h1 align="center">🥧 Butterscotch 🥧</h1>
+<h1 align="center">🥧 Butterscotch 360🥧</h1>
 
 <!-- Badges, about the GitHub repository itself -->
 <p align="center">
