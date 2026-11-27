@@ -423,11 +423,10 @@ static void x360InputLoadConfig(Runner *runner) {
     s_map.loaded = true;
     x360ApplyDefaultKeyboard();
     x360ApplyDefaultMouse();
-    // Default the emulation off for titles that use the native gamepad API; an explicit
-    // CONFIG.JSN setting below still overrides this.
+    // Keyboard emulation stays on for every title, including those that use the native gamepad
+    // API. CONFIG.JSN can still turn it off with {"keyboardMapping": false}.
     if (runner != NULL && x360TitleUsesGamepad(runner->dataWin)) {
-        s_map.keyboardEnabled = false;
-        logInfo("xbox360: title uses the gamepad API; keyboard emulation off by default\n");
+        logInfo("xbox360: title uses the gamepad API; keyboard emulation stays on by default\n");
     }
     memset(s_map.prevSrcDown, 0, sizeof(s_map.prevSrcDown));
     s_map.cursorInit = false;
@@ -671,13 +670,8 @@ void X360Input_poll(Runner *runner) {
     runner->gamepads->connectedCount = connected;
 
     if (runner->keyboard != NULL || runner->mouse != NULL) {
-        // Some titles call the gamepad API only from a script the static scan cannot name.
-        // Turn the keyboard translation off as soon as such a call is seen, unless CONFIG.JSN
-        // explicitly asked to keep it.
-        if (!s_map.keyboardExplicit && s_map.keyboardEnabled && runner->gamepads->apiUseCount > 0) {
-            s_map.keyboardEnabled = false;
-            x360LogMapping();
-        }
+        // Runtime gamepad API use no longer disables the keyboard translation; titles that read
+        // both input paths should keep both. CONFIG.JSN remains the way to turn it off.
         x360ApplyMapping(runner);
     }
 }

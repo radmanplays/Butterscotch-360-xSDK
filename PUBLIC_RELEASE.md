@@ -24,7 +24,7 @@ public.
   "no game data" claim has been corrected.
 - Personal workspace paths in docs have been replaced with `<workspace>`.
 - Two clean out-of-tree builds produced byte-identical XEX files, SHA-256
-  `b736b38b82aa4b20405035e2d10ee1affac7579ec6bba02a8610735295b29657`.
+  `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`.
 
 ## Resolved
 

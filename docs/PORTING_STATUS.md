@@ -10,7 +10,7 @@ corrected in the current tree. The corrected build has not yet been tested on a 
 **HEAD:** branch tip; the renderer fix is `1da0d50 xbox360: fix black screen in Xenos default shader and surface blit`
 **Current milestone:** 5 — first runtime verification. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-reproducibly (SHA-256 `b736b38b82aa4b20405035e2d10ee1affac7579ec6bba02a8610735295b29657`). On a
+reproducibly (SHA-256 `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`). On a
 native AArch64 Xenia Edge build it loads Undertale, opens the display, initializes the renderer and
 audio mixer, loads two rooms and dispatches ~2000 frames. Real Undertale frames are now rendered
 and captured in Xenia Edge; audible audio, input mapping and physical-console rendering remain

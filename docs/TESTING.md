@@ -323,16 +323,16 @@ longer sits on the thread stack and is not reallocated per page. Decoded texture
 pages are kept in an LRU cache with a 96 MB budget and a 48 MB decode reserve;
 dynamic pages are never evicted.
 
-The controller-to-keyboard translation was the cause of Undertale skipping menu
-entries: the controller reached the title both as a native gamepad state and as
-synthetic key presses. The port now detects gamepad use from the `data.win`
-string/script names before the first frame and from calls to the gamepad GML
-builtins at runtime, and disables keyboard emulation unless `CONFIG.JSN`
-explicitly enables it. Xenia Edge logs for Undertale confirm both lines:
-`title uses the gamepad API` and `controller->keyboard mapping disabled`.
+The controller-to-keyboard translation was once suspected of making Undertale
+skip menu entries, so it was disabled automatically for titles that use the
+gamepad API. That auto-disable has been removed: keyboard emulation is on for
+every title, including ones that read both the native gamepad state and synthetic
+key presses. The static `data.win` scan and the runtime gamepad-builtin counter
+are now used only for logging. Put `{"keyboardMapping": false}` in `CONFIG.JSN`
+beside the XEX to turn the translation off for a specific game.
 
 Two clean out-of-tree Release builds produced byte-identical XEX files with
-SHA-256 `b736b38b82aa4b20405035e2d10ee1affac7579ec6bba02a8610735295b29657`. Undertale still boots into `room_introstory` and renders
+SHA-256 `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`. Undertale still boots into `room_introstory` and renders
 frames in Xenia Edge with no assertions in `butterscotch.log`.
 
 ### Emulator recheck with five-minute runs (2026-11-26)

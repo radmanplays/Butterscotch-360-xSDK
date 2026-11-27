@@ -38,11 +38,10 @@ jobs:
           fi
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
-      - name: Commit name and tag
+      - name: Commit ID and tag
         id: commit
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          echo "subject=$(git log -1 --format=%s)" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
@@ -98,53 +97,11 @@ jobs:
           cp build-xbox360/butterscotch.xex butterscotch.xex
           sha256sum butterscotch.xex | tee SHA256SUMS
 
-      - name: Write installation instructions
-        run: |
-          cat > INSTALL-XBOX360.txt <<'EOF'
-          Butterscotch 360 - nightly Xbox 360 build
-          ========================================
-
-          This is a native Xbox 360 (RGH/JTAG or dev kit) build of Butterscotch.
-          It is not a retail-disc title and cannot be burned to a DVD-R.
-
-          What to copy
-          ------------
-          1. Copy butterscotch.xex into the folder of each game you want to run.
-          2. Keep the game's own data.win beside the XEX. Undertale also needs its
-             external .ogg music files next to the XEX; Deltarune needs its
-             chapter1_windows ... chapter5_windows folders beside data.win; keep
-             every other asset folder the game shipped with.
-          3. Only replace the XEX. Do not move, rename or repack data.win or the
-             companion folders - the paths are resolved relative to game:\.
-          4. Launch butterscotch.xex with a title launcher (Aurora, XexMenu or
-             XboxExLauncher). A log named butterscotch.log is written beside the
-             XEX; send it with any bug report.
-
-          Controller / keyboard
-          ---------------------
-          A standard Xbox 360 controller on port 1 is used through the native
-          gamepad API. For titles that use that API the old controller-to-keyboard
-          translation is disabled by default, so one button press is not counted
-          twice. To force the translation on (for a title that only reads
-          keyboard_check()), add a CONFIG.JSN beside the XEX, for example:
-
-            {"keyboardMapping": true}
-
-          CONFIG.JSN can also remap individual buttons; see docs/COMPATIBILITY.md
-          in the source tree.
-
-          Known limits
-          ------------
-          Rendering is native Xenos; the old port's application surface and
-          texture handling are used. Emulator (Xenia Edge) results do not prove
-          behaviour on physical hardware. Verify each game on your own console.
-          EOF
-
       - name: Publish nightly release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: nightly-${{ steps.commit.outputs.short }}
-          TITLE: Nightly ${{ steps.commit.outputs.subject }}
+          TITLE: Nightly ${{ steps.commit.outputs.short }}
           SHA: ${{ steps.commit.outputs.sha }}
           REPO: ${{ github.repository }}
         run: |
@@ -152,10 +109,44 @@ jobs:
           $TITLE
 
           Built from commit [$SHA](https://github.com/$REPO/commit/$SHA) on \`$GITHUB_REF_NAME\`.
+          The release tag is \`$TAG\`. This build is published from the \`xbox360\` branch.
 
-          This nightly is published from the xbox360 branch and is intended for
-          testing on real RGH/JTAG consoles. See INSTALL-XBOX360.txt for the list
-          of files each game needs and for the controller configuration.
+          ## How to use this build
+
+          This is a native Xbox 360 (RGH/JTAG or dev kit) build of Butterscotch.
+          It is not a retail-disc title and cannot be burned to a DVD-R.
+
+          ### What to copy
+
+          1. Copy \`butterscotch.xex\` into the folder of each game you want to run.
+          2. Keep the game's own \`data.win\` beside the XEX. Undertale also needs its
+             external \`.ogg\` music files next to the XEX; Deltarune needs its
+             \`chapter1_windows\` ... \`chapter5_windows\` folders beside \`data.win\`; keep
+             every other asset folder the game shipped with.
+          3. Only replace the XEX. Do not move, rename or repack \`data.win\` or the
+             companion folders - the paths are resolved relative to \`game:\`.
+          4. Launch \`butterscotch.xex\` with a title launcher (Aurora, XexMenu or
+             XboxExLauncher). A log named \`butterscotch.log\` is written beside the
+             XEX; send it with any bug report.
+
+          ### Controller / keyboard
+
+          A standard Xbox 360 controller on port 1 is used through the native
+          gamepad API and is also translated into GML keyboard input by default,
+          even for titles that use the gamepad API. To turn that translation off
+          for a specific game, add a \`CONFIG.JSN\` beside the XEX:
+
+              {"keyboardMapping": false}
+
+          \`CONFIG.JSN\` can also remap individual buttons; see \`docs/COMPATIBILITY.md\`
+          in the source tree.
+
+          ### Known limits
+
+          Rendering is native Xenos; the old port's application surface and
+          texture handling are used. Emulator (Xenia Edge) results do not prove
+          behaviour on physical hardware. Verify each game on your own console.
+          SHA-256 of the XEX is in the uploaded \`SHA256SUMS\` file.
           EOF
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git tag -f "$TAG" "$SHA"
@@ -169,4 +160,4 @@ jobs:
             --target "$SHA" \
             --notes-file RELEASE-NOTES.md \
             --verify-tag \
-            butterscotch.xex INSTALL-XBOX360.txt SHA256SUMS
+            butterscotch.xex SHA256SUMS
