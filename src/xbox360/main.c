@@ -23,7 +23,10 @@ int main(int argc, char *argv[]) {
 #endif
     args.speedMultiplier = 1.0;
     args.fastForwardSpeed = 0.0;
-    args.osType = OS_XBOX360;
+    // The shipped Windows data.win files (Deltarune's chapter selector included) hand off to
+    // other WADs in an os_type switch that only has a Windows case. Other embedded ports already
+    // report Windows to the VM; the backend is chosen by compile-time flags, so do the same here.
+    args.osType = OS_WINDOWS;
     args.profilerFramesBetween = 0;
     args.loadType = DATAWINLOADTYPE_LOAD_IN_MEMORY_AHEAD_OF_TIME;
 

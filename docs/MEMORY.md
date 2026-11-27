@@ -5,9 +5,9 @@ title after the kernel and system modules take theirs. That figure is a ceiling,
 heap size: the `.xex` image, xSDK/newlib runtime, heap, GPU allocations and game assets
 all come out of it.
 
-Nothing in this document is a measurement yet. Milestone 1 has no executable that runs on
-the console or an emulator. Values marked *estimate* are planning figures to be replaced
-by the runtime counters described in section 7.
+The engine and probe `.xex` files build, and the engine boots in Xenia Edge with local
+config/patches. Values marked *estimate* remain planning figures unless a log or diagnostic records
+them; no physical-console heap measurements are available for the current build.
 
 ---
 
@@ -19,11 +19,11 @@ by the runtime counters described in section 7.
 | xSDK + newlib runtime | measure | included in the title image / heap start |
 | Parsed `data.win` structures | game-dependent | parser metadata, strings, rooms, objects, code |
 | Room/instance memory | game-dependent | grows with room size |
-| Texture CPU copies | only during upload | decoded RGBA released after upload when not needed again |
+| Texture CPU copies | 96 MB page cache + small QOI stream cache | decoded pages are kept in an LRU cache (24 MB decode reserve); one reusable heap BZ2 decoder; dynamic pages are never evicted |
 | Texture GPU memory | game-dependent | 4 bytes/texel, tiled A8R8G8B8, 4 KB alignment |
 | Surfaces/render targets | bounded by engine `MAX_SURFACES` | 4 bytes/px plus alignment |
 | Shaders | < 1 MB planned | microcode plus constants |
-| Audio decoded data | game-dependent | streamed for music, resident for short effects |
+| Audio decoded data | game-dependent | ordinary sounds are decoded whole-asset into an LRU cache; `audio_create_stream` uses a per-voice incremental decoder with a bounded window |
 | Audio mix buffers | < 256 KB | 8 frames ahead ≈ 48 KiB plus voice state |
 | Vertex ring / staging | 1–4 MB planned | reused every frame, not reallocated |
 | Temporary/loading spike | measure per transition | |
@@ -96,8 +96,8 @@ requires a measured need; it is not the default.
 
 ## 5. Audio memory
 
-- Decoded PCM is bounded per sound; long music is streamed in chunks by the existing
-  upstream mechanism rather than fully decoded.
+- Decoded PCM is bounded per sound; ordinary music is decoded whole-asset at first play, while
+  `audio_create_stream` decodes bounded chunks incrementally rather than holding a full stream.
 - Voice pool: fixed array sized at startup (planned 32–64 voices), each with a small
   resampler state. No allocation while mixing.
 - Output queue: at most 16 frames ahead (xSDK maximum), default 8. One frame is
@@ -140,3 +140,17 @@ port's own allocation helpers and by accounting for the large known consumers
 - Free heap never falls below the 32 MB reserve during normal play.
 - Audio queue never exceeds its configured depth; underruns are counted.
 - `surface_get_pixels` and texture uploads do not leak their temporary buffers.
+
+
+## 8. Current renderer cache behavior (2026-11-27)
+
+- Decoded TXTR pages live in a 96 MB LRU cache. Before each decode, pages are evicted until
+  `pageBytes + 24 MB <= 96 MB`. Dynamic pages created from surfaces are never evicted.
+- Each embedded `2zoq` texture also retains its decompressed `fioq` stream (typically far smaller
+  than the RGBA page), so a page reload after eviction skips BZip2. The scratch buffer is sized from
+  GM 2022.9's exact declared decompressed length when available, with the old upper bound as a safe
+  fallback.
+- These are designed ceilings and behavioral measurements from logs, not physical-console heap
+  profiler results. The reserve was lowered from 48 MB because the Pizza Tower working set exceeded
+  the old eviction threshold; no increase above 96 MB was made because earlier Undertale tests
+  failed allocations at much lower effective caps.

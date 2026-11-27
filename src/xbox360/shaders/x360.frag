@@ -9,7 +9,8 @@ layout(location = 0) out vec4 o_color;
 layout(set = 0, binding = 0) uniform sampler2D u_texture;
 
 // u_alpha_test: x is the reference alpha (0 to 1), y is 1 while alpha testing is on and 0
-// while it is off. u_fog_color: rgb is the fog colour, a is 1 while fog is on.
+// while it is off. u_fog_color carries fog state for GameMaker shaders; the default shader
+// does not mix it because the hand-assembled vertex stage has no fog factor.
 layout(push_constant) uniform Push { vec4 u_alpha_test; vec4 u_fog_color; } pc;
 
 void main()

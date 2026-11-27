@@ -39,7 +39,13 @@ static inline char* normalizePath(const char* path) {
 }
 
 static bool isAbsolute(const char* path) {
-    return path != nullptr && path[0] == '/';
+    if (path == nullptr || path[0] == '\0') return false;
+    if (path[0] == '/' || path[0] == '\\') return true;
+    // Console/Windows volume prefixes: game:/, C:/, ux0:/, romfs:/, ...
+    for (const char* p = path; *p != '\0' && *p != '/' && *p != '\\'; ++p) {
+        if (*p == ':') return true;
+    }
+    return false;
 }
 
 // Joins basePath (assumed to end with '/') with a relative path. Absolute inputs pass through as-is.

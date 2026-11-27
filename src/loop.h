@@ -3,7 +3,7 @@
 
 #include "platformdefs.h"
 
-char** extractRunnerArguments(char* rawArguments);
+char** extractRunnerArguments(const char* rawArguments);
 int loop(CommandLineArgs args, const char *argv0);
 void freeCommandLineArgs(CommandLineArgs* args);
 

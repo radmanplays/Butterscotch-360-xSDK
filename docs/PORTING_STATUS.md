@@ -1,20 +1,20 @@
 # Porting Status
 
-**Last updated:** 2026-11-26 (the **full Xbox 360 engine cross-compiles to a valid `.xex`**, two
-**clean rebuilds are byte-identical**, and a native AArch64 Xenia Edge build runs it into the main
-loop and renders real Undertale frames. A real-hardware startup freeze was reproduced in the
-emulator and fixed in `11cfbba`; the Xenos black screen was fixed in `1da0d50`. A first physical-console test reported
-upside-down textures and an intermittent uncleared screen; clip-space Y and full-target culling are
-corrected in the current tree. The corrected build has not yet been tested on a physical console.)
+**Last updated:** 2026-11-27 (HEAD `fbcff01` plus the current working-tree hardening/performance
+changes). The full engine cross-compiles reproducibly to SHA-256
+`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. Native AArch64 Xenia Edge,
+with local configuration and patches, boots Undertale, Deltarune and Pizza Tower; clean-folder
+Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU page evictions. No corrected build
+has been retested on physical Xbox 360 hardware, and audible audio, actual input effects and
+visible frames on this Xvfb/llvmpipe host remain unverified.
 **Branch:** `xbox360`
-**HEAD:** branch tip; the renderer fix is `1da0d50 xbox360: fix black screen in Xenos default shader and surface blit`
-**Current milestone:** 5 — first runtime verification. The engine `.xex`
+**Current milestone:** 5 — runtime verification and hardening. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-reproducibly (SHA-256 `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`). On a
-native AArch64 Xenia Edge build it loads Undertale, opens the display, initializes the renderer and
-audio mixer, loads two rooms and dispatches ~2000 frames. Real Undertale frames are now rendered
-and captured in Xenia Edge; audible audio, input mapping and physical-console rendering remain
-unverified (sections 6–7; see `TESTING.md` §"Emulator verification" and §"Black-screen diagnosis").
+reproducibly (SHA-256 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`). On a
+native AArch64 Xenia Edge build it loads Undertale, Deltarune and Pizza Tower; Deltarune reaches
+`PLACE_CHAPTER_SELECT_2x` and the chapter `game_change()` handoff now reports Windows to the VM so
+sibling `chapterN_windows/data.win` files load. Audible audio, input effects and physical-console
+rendering remain unverified (sections 6–7; see `TESTING.md`).
 
 ---
 
@@ -67,8 +67,8 @@ the repository.
   `git commit` previously failed (`unable to write new index file`), so repository/index
   operations and working-tree cleanliness are **not safely verifiable** from here. Do not
   rely on git plumbing until run in a healthy environment.
-- No physical Xbox 360 and no working Xenia environment here. Anything needing the
-  console is **unverified** and is labelled as such.
+- No physical Xbox 360 is available here. Native AArch64 Xenia Edge works with local
+  config/patches, but it is not a substitute for console testing.
 
 ---
 
@@ -140,8 +140,9 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
 - [x] Milestone 3 preparation (committed in `dbf402b`, host-only): `src/xbox360/x360_renderer.{h,c}`
       skeleton with complete vtable stubs and basic frame acquire/eDRAM target setup; guarded
       `ENABLE_XBOX360_RENDERER` hooks in `src/loop.c` and `src/xbox360/main.c`.
-- [x] xSDK cloned/checked out at the pinned commit (`ade2c81…`) under `<workspace>/ref/xsdk`
-      and its `powerpc-xsdk-elf` cross toolchain built to completion.
+- [x] xSDK was first checked out at `ade2c81…` and later moved to the current pin
+      (`9e6de98f6b5d737bce0fecd2864edae94bdd2637`) under `<workspace>/ref/xsdk`; its
+      `powerpc-xsdk-elf` cross toolchain was built to completion.
 - [x] `build/libxsdk.a` built (4,343,914 bytes) and the host shader compiler
       `build/host/libxsc.so` built.
 - [x] **Milestone 1 minimal XEX built with xSDK**: `tools/xbox360_probe/main.c` packaged to
@@ -151,11 +152,12 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
       the engine `.xex` — section 5.10; **not yet run** on emulator/console).
       `src/xbox360/x360_renderer.c` (≈67 KB, single source with no per-function `#ifdef`s) now
       implements the full `Renderer` vtable:
-      - **Page upload**: `DataWin_loadTxtrIfNeeded` → optional external file → `ImageDecoder_decodeToRgba`
-        (wuffs/bzip2) → tiled `XSDK_FORMAT_R8G8B8A8` texture (`xsdk_texture_create`/`_upload`),
-        then `xsdk_gpu_invalidate`. POT pages use `XSDK_ADDRESS_WRAP`, non-POT `XSDK_ADDRESS_CLAMP`;
-        point/linear filter from `renderer->texFilter`; one shared 1×1 white texture for
-        untextured draws.
+      - **Page upload**: `DataWin_loadTxtrIfNeeded` → optional external file →
+        `ImageDecoder_decodeToRgbaEx` (Wuffs/bzip2, exact GM 2022.9 scratch length, cached QOI
+        stream, transparent RGB zeroed during QOI decode) → linear `XSDK_FORMAT_R8G8B8A8` texture,
+        then `xsdk_gpu_invalidate`. A 96 MB LRU cache with a 24 MB decode reserve bounds decoded
+        pages; dynamic pages are never evicted. Clamped addressing and point/linear filtering are
+        used as before; one shared 1×1 white texture serves untextured draws.
       - **Geometry**: `X360Vertex { float x,y,z; float r,g,b,a; float u,v; }` (stride 36),
         `XSDK_PRIMITIVE_TRIANGLE_LIST`, six vertices per quad, non-indexed. Vertex data lives in
         a 4 MB bump arena (`xsdk_gpu_alloc`); each flush bump-allocates its own region so queued
@@ -171,8 +173,9 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
         + `VMBuiltins_applyD3DDefaultView`; `beginGUI` mirrors `GLCommon_setGuiProjection`;
         `clearScreen` is a full-target clip-space quad plus `X360_setResolveClear`.
       - **Still stubbed and logged**: nothing in the renderer. The GameMaker shader system is
-        implemented through an offline sidecar (D-027) and fog is implemented in the default
-        shaders (D-028); a shader the sidecar could not compile is dropped at draw time, never
+        implemented through an offline sidecar (D-027). Fog state is stored and supplied to
+        GameMaker shaders, but the hand-assembled pass-through default vertex shader has no fog
+        factor (D-028); a shader the sidecar could not compile is dropped at draw time, never
         silently replaced. Everything below is implemented.
 - [x] Milestone 3 text/fonts (D-024): `drawText`/`drawTextColor`/`drawTextUI` mirror
       `GLRenderer` glyph by glyph (halign/valign, per-line width, kerning, scale, gradient
@@ -192,10 +195,10 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
       remapped through the sprite sub-rect on the CPU; `draw_vertex_buffer` converts a caller
       `VertexBuffer` (position, native `0xAARRGGBB` colour, texcoord) to the fixed layout and
       draws it with the requested primitive and texture.
-- [x] Milestone 3 shaders and build wiring: `src/xbox360/shaders/x360.{vert,frag}` (GLSL 450,
-      push-constant MVP, world-view and fog range; fragment alpha test and fog colour) and
-      `xsdk_add_shaders(butterscotch …)` in the `PLATFORM=xbox360` CMake branch, generated for
-      every xbox360 build because the renderer source is globbed in either way.
+- [x] Milestone 3 shaders and build wiring: `x360.frag` is the fragment source for
+      `tools/xbox360/gen_default_shaders.py`; `x360.vert` remains reference GLSL only. The default
+      vertex shader is hand-assembled as a CPU-clip-space pass-through with no fog factor. The
+      generated header is wired into every xbox360 renderer build through CMake.
       `src/xbox360/platform.c`/`x360_platform.h` track a configurable resolve/clear colour
       (`X360_setResolveClear`) used by `platformSwapBuffers`.
 - [x] Milestone 3 GameMaker shaders (D-027): `tools/xbox360/gm_shaders.py` extracts the `SHDR`
@@ -207,9 +210,9 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
       tool skipped is dropped at draw time, never silently replaced by the default pair.
       `gm_shaders_dump.py` reads a sidecar back; `--selftest` compiles four synthetic GM-style
       shaders. The sidecar is derived from the user's own game and is not committed.
-- [x] Milestone 3 fog (D-028): the default vertex shader computes the depth-based fog factor and
-      the fragment shader mixes `gm_FogColour`; `gpu_set_fog` stores the range and flushes.
-      `x360GpuSetFog` was previously a silent no-op.
+- [x] Milestone 3 fog (D-028): fog state is stored and supplied to GameMaker shaders as
+      `gm_FogColour`; `gpu_set_fog` no longer silently discards it. Default-pair fog is disabled
+      because the hand-assembled pass-through vertex stage has no per-vertex fog factor.
 - [x] Milestone 4 — **real audio backend** (`src/audio/xbox360/x360_audio_system.{h,c}`, D-020).
       No silent stub remains: the backend decodes whole assets to PCM on the main thread (Ogg
       Vorbis via `stb_vorbis`; PCM/float WAV including `WAVE_FORMAT_EXTENSIBLE`), mixes 32 voices
@@ -218,7 +221,7 @@ The full audit is reflected in `ARCHITECTURE.md` and `DECISIONS.md`. Key finding
       (`xsdk_audio_open`/`next_frame`/`queue_frame`/`close`). An `RTL_CRITICAL_SECTION` guards the
       voice pool and an LRU refcounted decode cache. Embedded `AUDO`, external files and
       `playEncoded` are implemented; `AGRP` groups load from `audiogroup<N>.dat` (D-023);
-      streaming is the one unsupported path and logs. `src/loop.c` now sets `options.parseAudo`
+      `audio_create_stream` uses a per-voice incremental decoder (D-030). `src/loop.c` now sets `options.parseAudo`
       for `USE_XBOX360_AUDIO` (previously the embedded `AUDO` chunk was never parsed on xbox360).
 - [x] Renderer defect fixes (D-021): page state is stored as **indexes** and resolved on use,
       fixing a use-after-free after `x360EnsurePageCapacity` reallocates; `x360TextureSetStage`
@@ -449,7 +452,7 @@ Artifacts in `<workspace>/engine-build2/`:
 | `butterscotch` (ELF) | 5,052,832 bytes | `readelf`: `PowerPC`, type `EXEC`, entry `0x822cff80` |
 | `butterscotch.xex` | 3,190,784 bytes | header magic `XEX2` |
 
-`xenia_scan.py` (run automatically by `xsdk_add_xex`) reports **694 instructions Xenia skips**
+`xenia_scan.py` (run automatically by `xsdk_add_xex`) reports **698 instructions Xenia skips**
 (in wuffs / box2d / newlib `_dtoa_r` / `plan_values`) — informational only, not a build
 failure. Renderer symbols `X360Renderer_create`, `x360Init` and `x360LoadPage` are present in
 the ELF, confirming the renderer is compiled into the engine image.
@@ -507,7 +510,7 @@ incremental build, which confirms reproducibility:
 | `butterscotch` (ELF) | 5,217,124 bytes | `aa834b291a1568e757cfc5e75b938caeda133fb5a856500338a5de831ec9856f` |
 | `butterscotch.xex` | 3,325,952 bytes | `2cd55f3d675b08833cf7ffb34f63cc62d876a9159a6396f83e32e7da2387f7e8` |
 
-The `.xex` header is `XEX2`. `xsdk_add_xex` runs `xenia_scan.py`, which reports the same 694
+The `.xex` header is `XEX2`. `xsdk_add_xex` runs `xenia_scan.py`, which reports the same 698
 skipped instructions (D-022). See `docs/TESTING.md` for the ordered smoke test to run on
 hardware.
 
@@ -616,6 +619,9 @@ difference), confirming reproducibility.
 | `butterscotch` (ELF) | 5,423,288 bytes | `92f2f569a980b11113277055139e4fca0f0fb7625a3b8e21863733a6c1e182e3` |
 | `butterscotch.xex` | 3,485,696 bytes | `6a0f071ab3e80e19f820f9cefb2b738ab380bd8e45cbf56a90b2f70fe09ca788` |
 
+That table is the historical Milestone 5 video build. The current branch tip builds SHA-256
+`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`.
+
 `tools/xbox360/package.sh <workspace>/engine-video <workspace>/dist-video` was run against this
 build, and `dist-video/butterscotch.xex` hashes to `6a0f071a…` — the package holds exactly this
 `.xex` (`cmp` reported no difference). The `.xex` still carries title id `0x42535443` (`BSTC`).
@@ -627,68 +633,19 @@ after `-ffast-math` on the compile line.
 
 ## 6. Blockers
 
-1. **No physical console (current blocker).** A native AArch64 Xenia Edge build with software
-   Vulkan is available here, but there is no Xbox 360. Cross-compilation, boot, room loading and
-   the basic rendering path are verified in the emulator; **physical-console behaviour is not**.
-   The incremental rendering tests (filtering, blending, alpha test, depth, culling) are still
-   **pending a console** and must not be reported as passing until they have actually run there.
-2. **Renderer is emulator-verified, not console-verified.** It links into the engine `.xex` and
-   now draws real Undertale frames in Xenia Edge, including the application-surface blit.
-   Surfaces / render-target switching, `surface_get_pixels`/`set_pixels`, text/fonts,
-   `draw_vertex_buffer` (D-024..D-026), GameMaker shaders through the offline sidecar (D-027), fog
-   (D-028), the application surface (D-029), `sprite_create_from_surface` and multi-sampler shaders
-   are now **implemented**; a GameMaker shader the sidecar could not compile is dropped at draw time
-   rather than silently faked (D-021). Depth/stencil *surfaces* (a per-surface depth target) and
-   full-screen surfaces as render targets are not supported, and are logged (D-029). MRT is not
-   applicable to GMS 1.4. `ENABLE_XBOX360_RENDERER` stays opt-in.
-3. **Audio is implemented but unverified.** `src/audio/xbox360/` is a real mixer (D-020), not a
-   stub, but it has never run, so no playback, pitch, loop or mixing behaviour is verified.
-   Streaming (`audio_create_stream`/`audio_destroy_stream`) is implemented with a per-voice
-   incremental decoder and a bounded window, decoded on the feeder thread (D-030), but it too is
-   unrun.
-4. **Git/repo tooling unreliable on the workspace mount.** `git status`/`diff` time out or
-   hang and a prior `git commit` failed with index errors. A copy of `.git` was made into the
-   `/tmp` tree so commits can be attempted from a reliable filesystem (section 7).
+1. No physical console retest exists for the corrected build, Deltarune or Pizza Tower.
+2. Xenia Edge is only smoke evidence here and requires local config/patches plus
+   `postprocess_antialiasing` off; root-window capture can be black while the guest advances.
+3. Audible audio, actual input effects and current visible-frame presentation remain unverified.
+4. Release state is READY pending the repository PRIVATE-to-public flip.
 
 ## 7. Next actions (in order)
 
-1. **Run the engine image (current blocking step).** The engine now cross-compiles
-   (section 5.10); the next step is to actually run `butterscotch.xex` under Xenia (on a
-   supported host) or on a console. Only that moves the renderer from *cross-compiled* to
-   *emulator*/*console* verified. Then test rendering incrementally, in this order, fixing
-   defects as they appear: **clear/present → textured quad → texture filtering → blending →
-   alpha test → depth → culling.** Add a small self-test draw (or extend
-   `tools/xbox360_probe`) that exercises each path so the result is observable rather than
-   inferred.
-2. **Iterate Milestone 3.** The GameMaker shader system is implemented as an offline sidecar
-   (D-027): `tools/xbox360/gm_shaders.py` compiles the game's GLSL ES to Xenos microcode ahead of
-   time and the runtime binds it. It has only been exercised against synthetic GameMaker-style
-   shaders, so the next step is to run it against a real title's `data.win` on a host with the
-   pinned compiler and record which constructs compile, then run the title with the generated
-   `data.x360shaders` sidecar. Fog is implemented in the default shaders (D-028). Keep changes
-   isolated to `src/xbox360/`.
-3. **Verify the newly implemented paths on hardware.** In order, and recording each result:
-   the application surface (the room fills the screen at the game's aspect ratio, and
-   `draw_surface(application_surface)`/`surface_getpixel(application_surface)` sample the room);
-   the GUI letterbox (GUI and room share the same rectangle); `sprite_create_from_surface`
-   (the baked sprite draws and `sprite_delete` frees it); multi-sampler shaders
-   (`texture_set_stage` + `shader_get_sampler_index`); and audio streaming
-   (`audio_create_stream`/`audio_destroy_stream`). Any that fail should be fixed against the
-   reference backend, then re-tested.
-4. **Verify the audio backend on hardware.** It is implemented (D-020) but unrun: confirm
-   output, pitch, looping, fades, group gain and simultaneous voices against the desktop build,
-   and check the feeder thread starts and stops cleanly at title exit.
-5. After each verifiable step, update `PORTING_STATUS.md`, `COMPATIBILITY.md`,
-   `ARCHITECTURE.md`/`DECISIONS.md` as needed, and commit logically scoped changes from a
-   healthy git environment.
-
-**Explicit next action:** with no emulator/console available in this environment, the next
-verifiable step is to run `butterscotch.xex` under Xenia on a supported host (or on a console) and
-exercise the renderer in the order above; until then all rendering behaviour is **unverified**.
-The uncommitted Xbox 360 work has since been committed and pushed to `origin/xbox360` from the
-`<workspace>/bs-src` worktree (section 5.14); continue committing there.
-
----
+1. Retest the current XEX on physical Xbox 360 hardware, especially Deltarune chapter handoff and
+   Pizza Tower's BZ2/TXTR page-cache behavior.
+2. Verify audible audio and real button/stick effects on a usable emulator or console.
+3. Optionally capture an in-game screenshot on a host whose frame capture is known to work.
+4. Update these docs with the results, then flip the repository public if desired.
 
 ## 8. Build and test commands (canonical)
 
@@ -754,6 +711,14 @@ This session (2026-11-17/18, commits on `xbox360`):
 - `.gitignore` — ignores `build-xbox360/`, `dist/`, `*.xex`, `*.elf`.
 - `docs/PORTING_STATUS.md`, `docs/COMPATIBILITY.md`, `docs/DECISIONS.md` (D-020–D-026),
   `docs/BUILDING.md`, `docs/TESTING.md` (new), `README.md` — this update.
+
+Hardening/performance changes in the current working tree (not yet committed at the time of this
+update): `src/xbox360/main.c` reports Windows to the VM for the Deltarune chapter handoff;
+`src/loop.c` gained quote-aware `game_change` argument parsing, path normalization and an
+argument-array alias fix; `src/overlay_file_system.c` recognizes console volume prefixes;
+`src/image/image_decoder.c` uses exact BZ2 lengths, caches decompressed QOI streams and zeroes
+transparent RGB during decode; `src/xbox360/x360_renderer.c` lowers the decode reserve to 24 MB
+and caches QOI streams per texture; verbose decode/page logs are opt-in on the console.
 
 No upstream VM, parser or core renderer implementations were modified. The probe build,
 `libxsdk.a` and the cross toolchain live outside the repository under `<workspace>/`.

@@ -81,8 +81,8 @@ typedef struct {
     bool loaded;
     // Controller -> keyboard
     bool keyboardEnabled;
-    // True when CONFIG.JSN explicitly asked for keyboard emulation; such an override wins over
-    // automatic gamepad detection.
+    // True when CONFIG.JSN explicitly enabled or disabled keyboard emulation. Gamepad API
+    // detection is informational only and never changes this setting.
     bool keyboardExplicit;
     X360KeyMapping keyMap[X360_SRC_COUNT];
     float stickThreshold;
@@ -206,10 +206,9 @@ static int x360SourceFromValue(JsonValue *value) {
     return -1;
 }
 
-// A title that reads the gamepad API already gets the controller through the native gamepad
-// state. Feeding the same button presses into the GML keyboard as well makes games that check both
-// act twice on one press (Undertale skips menu entries that way). Detect that from the strings the
-// data.win references and from script names, before the first frame is drawn.
+// Detect gamepad-API titles from the strings the data.win references and from script names,
+// before the first frame is drawn. This is only logged now: keyboard emulation stays on for
+// every title, including games that read both the native gamepad state and synthetic keys.
 static bool x360TitleUsesGamepad(const DataWin *dw) {
     if (dw == NULL) return false;
     static const char *const builtins[] = {

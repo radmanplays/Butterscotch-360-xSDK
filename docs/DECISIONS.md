@@ -134,16 +134,16 @@ to xSDK's shader pipeline (see D-007).
 
 ---
 
-## D-007 — Shaders: built-in shader pairs ahead of time; GameMaker shaders are a staged feature
+## D-007 — Shaders: compiled built-ins and an offline GameMaker shader sidecar
 
-**Status:** Proposed (Milestone 4, partial by design)
+**Status:** Accepted/implemented (Milestones 4/5); real-title SHDR coverage still unproven
 
 **Decision:**
 - The renderer's own sprite, tile, text and primitive pipelines use GLSL sources
   compiled at build time with `xsdk_add_shaders()`. They are not generated at runtime.
-- GameMaker shader assets (`gpu_set_shader`, `shader_set`, uniforms, samplers) require
-  translating the game's GLSL/GLSL ES source into xSDK's supported GLSL subset, then
-  compiling it. This is investigated in Milestone 4.
+- GameMaker shader assets (`gpu_set_shader`, `shader_set`, uniforms, samplers) are translated by
+  `tools/xbox360/gm_shaders.py` into `data.x360shaders`, generated from the user's legally obtained
+  game and never committed. The tool refuses shaders it cannot lower.
 - Until a shader is successfully compiled, `gpuSetShader` logs the shader name and the
   reason once, and the draw is rejected rather than silently drawn with a default shader.
 
@@ -158,9 +158,9 @@ or the default shader is explicitly forbidden by the porting specification.
 
 ## D-008 — Audio: xSDK render driver plus a dedicated bounded mixer/feeder
 
-**Status:** Proposed (Milestone 6)
+**Status:** Accepted/implemented (Milestone 4); audible output and playback correctness unverified.
 
-**Decision:** Implement `AudioSystem` (`src/audio_system.h`) backed by
+**Decision:** `AudioSystem` is implemented (`src/audio_system.h`) backed by
 `xsdk_audio_open/next_frame/queue_frame`:
 
 - Decoding (OGG via upstream `stb_vorbis`, WAV via the existing parsers) happens on the
@@ -340,22 +340,25 @@ shader generation on the renderer option would make an engine build fail to comp
 
 ---
 
-## D-018 — Use Xenos/D3D clip space directly; alpha test lives in the fragment shader
+## D-018 — CPU clip-space transformation with Xenos Y-up viewport; alpha test in the fragment shader
 
-**Status:** Accepted (Milestone 3)
+**Status:** Accepted (Milestone 3, revised after the black-screen diagnosis)
 
 **Decision:**
-- The vertex shader computes `gl_Position = u_wvp * vec4(position, 1.0)` with the game's
-  matrices unchanged. Xenos clip space matches D3D9's (z runs 0..w, y down in screen space),
-  so the GL renderer's `z = 2z - w` and `flipClipY` conversions are **not** applied.
-- Front-face winding is set to clockwise (`XSDK_CULL_BACK`, `front_clockwise = true`) to match
-  the GL index order under the flipped Y.
+- The hand-assembled default vertex shader is a pass-through: it fetches clip-space position,
+  colour and UV and exports them directly. `x360_renderer.c` transforms each vertex by
+  `MATRIX_WORLD_VIEW_PROJECTION` on the CPU before upload. Full-target quads and blits are built
+  directly in `[-1, 1]` and are not transformed again.
+- Xenos maps clip `y = +1` to the top row, so GUI/surface cameras use negative orthographic heights
+  and blits use `clip_y = 1 - 2*y/height`; no GL-style `z = 2z - w` / `flipClipY` fix-up is applied.
 - Alpha test is implemented in the fragment shader with a push constant
   (`if (u_alpha_test.y > 0.5 && colour.a < u_alpha_test.x) discard;`) because Xenos has no
   fixed-function alpha test. The renderer's alpha-test enable/reference feed that constant.
 
-**Why:** Applying GL's clip-space fix-ups on top of a D3D-style clip space would flip and
-misplace geometry. Xenos genuinely lacks a fixed-function alpha test, so the shader is the
+**Why:** `xsc`-compiled vertex shaders produced no visible geometry on Xenos, and the earlier
+hand-assembled prototype also corrupted its vertex-index register by encoding fetch slots with
+one bit each instead of the required two. A minimal pass-through shader plus CPU transformation
+avoids those hazards. Xenos genuinely lacks a fixed-function alpha test, so the shader remains the
 correct place for it.
 
 ---
@@ -411,28 +414,28 @@ logged and produces no voice rather than silence or wrong audio.
 
 **Status:** Accepted (Milestone 3/4)
 
-**Decision:** Every `Renderer` entry point the Xenos backend does not implement (GML shaders and
-uniforms; `sprite_create_from_surface`; fog; a user surface that cannot get an eDRAM region) logs a
-single `X360: <feature> is not implemented yet` warning through `x360WarnOnce()` and then behaves
+**Decision:** Every `Renderer` entry point the Xenos backend does not implement (for example a user
+surface that cannot get an eDRAM region, or a GameMaker shader the sidecar skipped) logs a single
+`X360: <feature> is not implemented yet` warning through `x360WarnOnce()` and then behaves
 as a defined failure (returns `false`/`-1`/`0`, or draws nothing). `x360SetRenderTarget` refuses a
 user surface with no region instead of accepting it and drawing to the host framebuffer anyway.
 
 **Why:** `PORTING_SPEC.md` §5 and the project brief require unsupported features to fail
 visibly, so a title that needs them is diagnosable from the log rather than appearing to work.
 
-**Revisit if:** any of these gains a real implementation; then remove its warning. (Text/fonts,
-surfaces and surface readback, and `draw_vertex_buffer` have since been implemented; see D-024,
-D-025 and D-026.)
+**Revisit if:** any of these gains a real implementation; then remove its warning. GML shaders,
+`sprite_create_from_surface`, fog state, surfaces and surface readback, text/fonts and
+`draw_vertex_buffer` have since been implemented; see D-007, D-024..D-028.
 
 ---
 
-## D-022 — `xenia_scan`'s 694 skipped instructions are a Xenia limitation, not a port defect
+## D-022 — `xenia_scan`'s skipped instructions are a Xenia limitation, not a port defect
 
 **Status:** Accepted (informational)
 
-**Decision:** `xsdk_add_xex` runs `tools/xenia_scan.py`, which reports **694 instructions Xenia
-skips** in the engine image. They are 692 `rldic` and 2 `mcrf` in wuffs (image decode), box2d,
-newlib `_dtoa_r`/`plan_values`, and ~299 engine/VM functions. This is recorded as an emulator
+**Decision:** `xsdk_add_xex` runs `tools/xenia_scan.py`, which currently reports **698 instructions
+Xenia skips** in the engine image (694 at an earlier revision). They are predominantly `rldic`
+in wuffs (image decode), box2d, newlib and engine/VM functions. This is recorded as an emulator
 limitation: xSDK's own test title and the reference `Dusklight` show the same pattern, and xSDK's
 `docs/GETTING_STARTED.md` states the console executes these correctly.
 
@@ -555,17 +558,16 @@ non-empty `SHDR` chunk, so real-title shader coverage is unproven.
 
 ---
 
-## D-028 — Fog is implemented in the default shaders; surfaces share the host's real depth base
+## D-028 — Fog state is supplied to shaders; surfaces share the host's real depth base
 
 **Status:** Accepted (Milestone 3)
 
 **Decision:** Three renderer corrections found while reviewing D-024..D-026:
 
-1. **Fog.** `gpu_set_fog` was tracked but never drawn, so `gpu_set_fog(true)` was a silent no-op.
-   `x360.vert` now computes the same depth-based factor the GL backend's vertex shader does and
-   `x360.frag` mixes in `gm_FogColour`; `x360GpuSetFog` stores the range and flushes. Static
-   assertions pin the push-block register counts (`X360_VERT_PUSH_REGISTERS`, `X360_FRAG_PUSH_REGISTERS`)
-   so editing a shader without updating the C offsets fails the build.
+1. **Fog.** `gpu_set_fog` was tracked but never drawn. It now stores the range and supplies
+   `gm_FogColour` to GameMaker shaders. The hand-assembled pass-through default vertex shader has
+   no per-vertex fog factor, so default-pair fog stays disabled rather than being faked; the
+   fragment push constant still carries the fog colour for GameMaker shaders.
 2. **Surface depth placement.** A surface's target passed depth tile `0`, which is over the host
    framebuffer's colour tiles; a depth write while a surface was bound would have corrupted the
    frame. It now starts at the host's own depth base (`hostTileEnd / 2`), which is what the
@@ -585,11 +587,12 @@ force the default pair (they are engine draws, not game draws).
 
 **Status:** Accepted (Milestone 3)
 
-**Decision:** `ensureApplicationSurface` creates (or resizes in place) a real eDRAM-backed surface
-at the game's logical resolution and returns its id, exactly as `GLRenderer` does. `beginFrame`
-binds it, so the room draws into it at the game's own resolution; `endFrameEnd` letterbox-blits it
-to the host framebuffer at the frame's aspect ratio (`GLCommon_computeLetterbox`) before the GUI
-draws. `beginGUI` now honours the pass's target surface — `draw_pre` targets the application
+**Decision:** A real application surface is **lazy**: direct-to-host rendering remains the default
+for titles that never touch it. When a title requests it through draw/get-texture/get-pixels/
+set-target, `ensureApplicationSurface` creates (or resizes in place) an eDRAM-backed surface at the
+game's logical resolution, the room draws into it, and `endFrameEnd` letterbox-blits it to the host
+before the GUI. Host room views are letterboxed and centred in pixel space for titles whose logical
+resolution differs from 720p. `beginGUI` now honours the pass's target surface — `draw_pre` targets the application
 surface, the GUI/`draw_post`/overlay target the host — instead of always binding the host, and
 letterboxes a GUI pass onto the host into the port as `GLCommon_beginGUI` does. When eDRAM cannot
 hold the surface, the host framebuffer serves as the application surface again (the previous
@@ -685,8 +688,10 @@ than inventing movement.
 **Why:** the PS2 port of this engine does exactly this, config-driven, through
 `RunnerKeyboard_onKeyDown/onKeyUp`; the Xbox 360 port needed the same capability for its target
 title, whose menus are keyboard-driven. A compiled-in default makes it work out of the box while
-`CONFIG.JSN` keeps it fully controllable. Mouse emulation is opt-in because fabricating clicks
-changes how a title behaves in ways its author did not ask for.
+`CONFIG.JSN` keeps it fully controllable. Gamepad-API detection is informational only: a title may
+use both native gamepad input and synthetic keys, and disabling translation for it broke menus.
+`{"keyboardMapping": false}` disables the default for a specific game. Mouse emulation remains
+opt-in because fabricating clicks changes how a title behaves in ways its author did not ask for.
 
 ## D-034 — Rumble: a real `gamepad_set_vibration` builtin feeding `XamInputSetState`
 
@@ -729,3 +734,40 @@ decoder can handle on the PowerPC cores, and pl_mpeg is small, permissively lice
 Refusing to implement video at all would leave a documented gap the port could actually close;
 faking it, or silently substituting the null backend, is forbidden by the port's rules. The
 conversion step is explicit and logged, and a non-MPEG-1 file still fails loudly and diagnosably.
+
+## D-036 — TXTR pages keep decoded QOI streams; the cache reserve is sized to the working set
+
+**Status:** Accepted (current hardening work)
+
+**Decision:** Embedded `2zoq` textures keep their decompressed `fioq` stream on `Texture` after a
+page is evicted, so a reload skips BZip2. GM 2022.9's exact declared BZ2 length sizes the scratch
+buffer instead of the old `width * height * 5` upper bound. RGB under alpha 0 is zeroed inside QOI
+decode, avoiding a second full-page pass, while still preserving the decoder's running colour and
+index state. The page cache keeps its 96 MB budget but lowers the decode reserve from 48 MB to
+24 MB: the Pizza Tower working set is about five 2048² pages, which the old reserve could not hold,
+causing repeated decode/upload cycles. Dynamic pages remain non-evictable and no draw is reordered.
+
+**Why:** The Pizza Tower log showed 60 TXTR loads and 56 evictions for only 11 unique page IDs.
+The reserve change and stream cache remove most of that work on both console and emulator; the
+exact-length allocation and fused transparent-RGB zeroing remove large unnecessary memory passes.
+Verbose per-page/decode logs are compile-time opt-in on the console because xSDK writes each line
+synchronously. No new fps number has been measured on physical hardware, so this is a code-level
+improvement, not a claimed console benchmark.
+
+## D-037 — Multi-WAD titles report Windows to the VM and normalize `game_change()` paths
+
+**Status:** Accepted (current hardening work)
+
+**Decision:** `src/xbox360/main.c` sets `args.osType = OS_WINDOWS`, matching the Vita, Switch,
+webOS and embedded ports. The backend is selected by compile-time flags, so the reported value does
+not change Xbox platform behavior, but shipped Windows WADs branch on GML `os_type`; Deltarune's
+switch has no Xbox case and previously never called `game_change()`. `extractRunnerArguments()` now
+handles quoted and escaped tokens, `-game=<file>` is accepted, `buildGameChangeTargetPath()`
+normalizes separators/`.`/`..`/trailing slashes and maps root-relative values to the current volume,
+and the overlay filesystem treats `game:/` and other volume prefixes as absolute. The copied
+game-argument array is allocated separately instead of aliasing and growing the source array.
+
+**Why:** Without this change the chapter selector reached `PLACE_CHAPTER_SELECT_2x` but could never
+load `chapterN_windows/data.win`. The fix is minimal and keeps the WAD's own Windows handoff logic
+instead of adding a game-specific patch. Path construction was verified with a standalone path test;
+an in-game chapter click on physical hardware has not yet been performed.

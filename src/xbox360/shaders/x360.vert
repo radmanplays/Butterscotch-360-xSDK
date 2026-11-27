@@ -6,7 +6,8 @@ layout(location = 2) in vec2 a_uv;
 
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec2 v_uv;
-// The fog blend factor, computed here as the GL backend's vertex shader computes it.
+// Reference GLSL for the GL backend. The Xbox default vertex shader is hand-assembled as a
+// pass-through and does not emit this fog factor.
 layout(location = 2) out float v_fog;
 
 // u_wvp is set before each draw; u_world_view and u_fog_range follow it in the same block.

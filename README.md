@@ -146,7 +146,7 @@ MIPS big-endian builds do not have ffmpeg compiled in and won't work with functi
 | PlayStation Vita | [butterscotch-vita.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-vita.zip) | Place data.win in `ux0:/data/butterscotch/` directory. Requires `libshacccg.suprx` to be installed in `ur0:/data/` |
 | Nintendo Switch | [butterscotch-switch.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-switch.zip) | Place data.win in `sdmc:/switch/butterscotch/` directory OR compile from source with data.win file in `<cmake build dir>/romfs` directory (requires devkitPro). |
 | Nintendo Switch 2 | [butterscotch-switch2.zip](https://nightly.link/ButterscotchRunner/Butterscotch/workflows/build/main/butterscotch-switch2.zip) | Place data.win in `sdmc:/switch/butterscotch/` directory OR compile from source with data.win file in `<cmake build dir>/romfs` directory (requires devkitPro). |
-| Xbox 360 (this fork) | build from source (see below) | Native xSDK/Xenos port. Requires an RGH/JTAG console; nightly builds are published in this fork's releases. |
+| Xbox 360 (this fork) | build from source (see below) | Native xSDK/Xenos port. Requires an RGH/JTAG console; the nightly workflow is configured and will publish releases when the repository is made public. |
 
 
 ### Other
@@ -182,29 +182,35 @@ It uses no Microsoft tooling and no leaked SDK material. The upstream VM, parser
 kept unmodified; the platform layer, renderer and audio backend live in `src/xbox360/` and
 `src/audio/xbox360/`.
 
-**Status — test-ready, not verified.** The engine and the Milestone 1 probe both cross-compile to a
-valid `XEX2`, and a clean rebuild is byte-identical. **Nothing has run on an emulator or console**,
-so no rendering, audio or input behaviour is verified. See `docs/TESTING.md` for the verification
-levels and the ordered smoke test, and `docs/COMPATIBILITY.md` for what is implemented.
+**Status — emulator-launched, not hardware-verified.** The engine cross-compiles to a valid `.xex`
+(two clean builds are byte-identical, SHA-256
+`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`). Native AArch64 Xenia Edge,
+with local configuration and patches, boots Undertale, Deltarune and Pizza Tower; clean-folder
+Deltarune/Pizza Tower runs exercise the BZ2/QOI TXTR path and LRU page evictions. No corrected
+build has been retested on physical Xbox 360 hardware, and audible audio, actual input effects and
+visible frames on this Xvfb/llvmpipe host remain unverified. See `docs/TESTING.md` for the
+verification levels and `docs/COMPATIBILITY.md` for what is implemented.
 
 | Area | State |
 |---|---|
-| Platform startup / display (720p) | implemented; not run |
-| Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI, fog); not run |
-| Application surface | a real eDRAM surface at the game's logical resolution, letterbox-blitted to the screen (D-029); not run |
-| Text/fonts | implemented through the game font pipeline (D-024); not run |
-| Surfaces / render targets | implemented as eDRAM regions above the host framebuffer (D-025); not run |
-| `sprite_create_from_surface` | implemented: bakes a surface rectangle into a new sprite (dynamic page + TPAG + SPRT); not run |
-| GML shaders | compiled offline into a `data.x360shaders` sidecar by `tools/xbox360/gm_shaders.py` (D-027); a shader the tool skipped drops its draw rather than silently falling back. Multi-sampler shaders (`texture_set_stage`) supported |
-| `draw_vertex_buffer`, textured primitives | implemented (D-026); not run |
-| Fog | implemented in the default shaders (D-028); not run |
-| Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); not run |
-| Audio streaming (`audio_create_stream`) | implemented with a per-voice incremental decoder (D-030); not run |
-| Input | four controllers mapped, plus controller→keyboard/mouse translation and rumble (D-033, D-034); not run |
-| Unimplemented GML functions | logged once per call site to `<title>.log` (D-031); never a silent undefined |
+| Platform startup / display (720p) | implemented; emulator-launched; not console-tested |
+| Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI); real Undertale frames were captured in an earlier Xenia Edge build; not console-tested |
+| Application surface | created lazily only when a title requests it; host room views are letterboxed/centred; not console-tested |
+| Text/fonts | implemented through the game font pipeline (D-024); not console-tested |
+| Surfaces / render targets | implemented as eDRAM regions above the host framebuffer (D-025); not console-tested |
+| `sprite_create_from_surface` | implemented; not console-tested |
+| GML shaders | compiled offline into `data.x360shaders`; a shader the tool skipped drops its draw; multi-sampler shaders (`texture_set_stage`) supported |
+| `draw_vertex_buffer`, textured primitives | implemented (D-026); not console-tested |
+| Fog | state is stored and sent to GameMaker shaders; the hand-assembled default vertex shader has no fog factor |
+| Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); mixer start logged in Xenia Edge, audible output unverified |
+| Audio streaming (`audio_create_stream`) | implemented with a per-voice incremental decoder (D-030); not console-tested |
+| Input | four controllers mapped, keyboard emulation on by default for every title, mouse opt-in, rumble implemented; gamepad API detection only logs; in-game effects not verified |
+| Unimplemented GML functions | logged once per call site to `<title>.log` (D-031) |
 | Depth/stencil surfaces, full-screen surfaces as render targets | unsupported; logged (D-029) |
 | MRT | not applicable to GMS 1.4 |
-| Video playback | MPEG-1 through the vendored pl_mpeg decoder (D-035); a title's own non-MPEG-1 video is transcoded with `tools/xbox360/gm_video.sh`; not run |
+| Video playback | MPEG-1 through vendored pl_mpeg, transcoded by `tools/xbox360/gm_video.sh`; compiled but not run |
+| Texture pages | 96 MB LRU cache with a 24 MB decode reserve; decompressed QOI streams retained so evictions skip BZ2; verbose page logs are opt-in |
+| Multi-WAD titles | Deltarune reports Windows to the VM so its `os_type` `game_change()` handoff loads `chapterN_windows/data.win`; paths are normalized and quoted/absolute `-game` values are handled |
 
 ### Building
 
@@ -240,8 +246,10 @@ entitled to use beside the `.xex`. Undertale 1.08 (GameMaker 1.4.1804, WAD16) is
 ### Running
 
 ```sh
-# Xenia on Windows — start-up smoke check only: Xenia has no display controller, so the title
-# stops at xsdk_present_open with 0xC00000BB.
+# Xenia Edge on a supported/native build can run into the main loop only with
+# allow_game_relative_writes = true, a local DC_LUT_AUTOFILL emulation patch,
+# and postprocess_antialiasing off. Old Xenia Canary/no-display-controller setups
+# may still fail at xsdk_present_open with 0xC00000BB.
 dist/xbox360/run.sh xenia
 
 # An RGH/JTAG console with an FTP dashboard; launch the .xex from the dashboard afterwards.
@@ -272,21 +280,25 @@ Controls).
 The standard Xbox 360 controller, four players, mapped to Butterscotch's gamepad state: D-pad and
 both sticks, A/B/X/Y, Start/Back, both shoulders and both analog triggers.
 
-The console has no keyboard or mouse, but many 2D titles (Undertale's menus) read `keyboard_check*`
-and `mouse_*` instead of the gamepad API, so controller 1 is also translated into those inputs. The
-compiled-in default — d-pad/left stick → arrows, A → `Z`/Enter, B → `X`/Shift, X → `C`/Ctrl,
-Start → Enter, Back → Escape — makes those titles playable out of the box; a `CONFIG.JSN` beside the
-`.xex` overrides it per source, and the effective mapping is logged at startup. Controller → mouse
-is opt-in through `CONFIG.JSN` (off by default, because fabricating clicks changes how a title
-behaves). `gamepad_set_vibration(device, left, right)` drives the rumble motors.
+The console has no keyboard or mouse, so controller 1 is translated into GML keyboard inputs by
+default, including for titles that also use the native gamepad API; gamepad detection now only logs
+and never disables the translation. The compiled-in default — d-pad/left stick → arrows, A →
+`Z`/Enter, B → `X`/Shift, X → `C`/Ctrl, Start → Enter, Back → Escape — makes keyboard-only titles
+playable out of the box. Add `{"keyboardMapping": false}` to a `CONFIG.JSN` beside the `.xex` to
+disable it for a specific game; per-source overrides and `mouseMapping` work as before, and the
+effective mapping is logged at startup. Controller → mouse remains opt-in (off by default, because
+fabricating clicks changes how a title behaves). `gamepad_set_vibration(device, left, right)` drives
+the rumble motors.
 
 ### Known issues
 
-- Xenia cannot get past display init (`0xC00000BB`), so it only proves the title loads.
-- `xenia_scan` reports 694 skipped instructions; this is a Xenia limitation, not a port defect
+- Xenia Edge needs local configuration/patches; plain Xenia Canary setups without a display
+  controller may fail at `xsdk_present_open` (`0xC00000BB`).
+- `xenia_scan` reports 698 skipped instructions; this is a Xenia limitation, not a port defect
   (see `docs/DECISIONS.md` D-022).
-- Surfaces, text/fonts, GameMaker shaders and fog are implemented but have never run on hardware;
-  a GameMaker shader the offline tool could not compile drops its draw rather than falling back.
+- Deltarune and Pizza Tower boot in Xenia Edge from clean folders and exercise BZ2/QOI TXTR loads
+  and LRU evictions; they still need physical-console retesting.
+- The default shader has no fog factor; fog state is still supplied to GameMaker shaders.
 - Video is **MPEG-1 only**: the console has no H.264/WMV decoder, so a title's own video must be
   transcoded with `tools/xbox360/gm_video.sh`. A non-MPEG-1 file with no `.mpg`/`.mpeg` sibling logs
   a clear warning and the title skips the video.
@@ -295,11 +307,12 @@ behaves). `gamepad_set_vibration(device, left, right)` drives the rumble motors.
 ### License and attribution
 
 Butterscotch's license is in [`LICENSE`](LICENSE). Third-party components, their licenses and
-where to find them are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). The port
-links xSDK (see its own license) and vendors `stb_vorbis` (public domain / MIT) and `pl_mpeg`
-(MIT, for MPEG-1 video on Xbox 360). It ships **no** Microsoft SDK material. GameMaker data under
-`tests/` is test-fixture material inherited from upstream and is not part of the redistributable
-engine; see [`PUBLIC_RELEASE.md`](PUBLIC_RELEASE.md).
+where to find them are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), including
+bzip2 and JetBrains Mono under `src/default_font/OFL.txt`. The port links xSDK (see its own
+license) and vendors `stb_vorbis` (public domain / MIT) and `pl_mpeg` (MIT, for MPEG-1 video on
+Xbox 360). It ships **no** Microsoft SDK material. Commercial GameMaker fixtures are not committed:
+their paths are gitignored and CI downloads them only when configured; see
+[`PUBLIC_RELEASE.md`](PUBLIC_RELEASE.md).
 
 ## CLI parameters
 

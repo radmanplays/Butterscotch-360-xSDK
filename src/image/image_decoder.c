@@ -8,6 +8,18 @@
 #include "log.h"
 #include "utils.h"
 
+// Texture decoding is by far the noisiest part of the X360 log, and every line is a synchronous
+// file write there. Keep the detailed decode trace on other platforms and require an explicit opt-in
+// on the console. Warnings/errors are unaffected.
+#if defined(PLATFORM_XBOX360) && !defined(X360_VERBOSE_TEXTURE_DECODE_LOGS)
+#define X360_VERBOSE_TEXTURE_DECODE_LOGS 0
+#else
+#define X360_VERBOSE_TEXTURE_DECODE_LOGS 1
+#endif
+#define logDecodeInfo(...) do { \
+    if (X360_VERBOSE_TEXTURE_DECODE_LOGS) logInfo(__VA_ARGS__); \
+} while (0)
+
 #ifdef USE_WUFFS_IMGDEC
 #define WUFFS_IMPLEMENTATION
 #define WUFFS_CONFIG__MODULES
@@ -47,8 +59,14 @@ static inline uint8_t signExtend(uint32_t val, int bits) {
     return (uint8_t)((val ^ mask) - mask);
 }
 
+// Xenos samples across fully transparent sprite edges, so force RGB to zero when alpha is zero.
+// This must not touch the decoder's running colour state or its index entries.
+static inline uint32_t qoiStoredCol(uint32_t c, bool zeroTransparentRgb) {
+    return (zeroTransparentRgb && UNPACK_A(c) == 0) ? PACK_RGBA(0, 0, 0, 0) : c;
+}
+
 // Decodes GameMaker's custom QOI format (ported from UndertaleModTool's QoiConverter).
-static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* restrict outW, int* restrict outH) {
+static uint8_t* decodeQoiEx(const uint8_t* restrict data, size_t dataSize, int* restrict outW, int* restrict outH, bool zeroTransparentRgb) {
     if (QOI_HEADER_SIZE > dataSize) return nullptr;
     if (data[0] != 'f' || data[1] != 'i' || data[2] != 'o' || data[3] != 'q') return nullptr;
 
@@ -84,16 +102,17 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
             g = UNPACK_G(packedCol);
             b = UNPACK_B(packedCol);
             a = UNPACK_A(packedCol);
-            *raw++ = packedCol;
+            *raw++ = qoiStoredCol(packedCol, zeroTransparentRgb);
         } else if ((b1 & 0xE0) == 0x40) {
             // QOI_RUN_8
             size_t run = (b1 & 0x1F) + 1;
             size_t remaining = rawEnd - raw;
             if (run > remaining) run = remaining;
 
+            const uint32_t stored = qoiStoredCol(packedCol, zeroTransparentRgb);
             const uint32_t* end = raw + run;
             while (raw < end) {
-                *raw++ = packedCol;
+                *raw++ = stored;
             }
         } else if ((b1 & 0xE0) == 0x60) {
             // QOI_RUN_16
@@ -103,9 +122,10 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
             size_t remaining = rawEnd - raw;
             if (run > remaining) run = remaining;
 
+            const uint32_t stored = qoiStoredCol(packedCol, zeroTransparentRgb);
             const uint32_t* end = raw + run;
             while (raw < end) {
-                *raw++ = packedCol;
+                *raw++ = stored;
             }
         } else if ((b1 & 0xC0) == 0x80) {
             // QOI_DIFF_8 (2-2-2 signed deltas on r,g,b)
@@ -114,7 +134,7 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
             b += signExtend(b1 & 3, 2);
             packedCol = PACK_RGBA(r, g, b, a);
             index[(r ^ g ^ b ^ a) & 63] = packedCol;
-            *raw++ = packedCol;
+            *raw++ = qoiStoredCol(packedCol, zeroTransparentRgb);
         } else if ((b1 & 0xE0) == 0xC0) {
             // QOI_DIFF_16 (5-4-4 signed deltas on r,g,b)
             if (pixelData >= pixelDataEnd) { free((void*)rawStart); return nullptr; }
@@ -125,7 +145,7 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
             b += signExtend(merged & 0x0F, 4);
             packedCol = PACK_RGBA(r, g, b, a);
             index[(r ^ g ^ b ^ a) & 63] = packedCol;
-            *raw++ = packedCol;
+            *raw++ = qoiStoredCol(packedCol, zeroTransparentRgb);
         } else if ((b1 & 0xF0) == 0xE0) {
             // QOI_DIFF_24 (5-5-5-5 signed deltas on r,g,b,a)
             if (pixelData + 1 >= pixelDataEnd) { free((void*)rawStart); return nullptr; }
@@ -138,7 +158,7 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
             a += signExtend(merged & 0x1F, 5);
             packedCol = PACK_RGBA(r, g, b, a);
             index[(r ^ g ^ b ^ a) & 63] = packedCol;
-            *raw++ = packedCol;
+            *raw++ = qoiStoredCol(packedCol, zeroTransparentRgb);
         } else if ((b1 & 0xF0) == 0xF0) {
             // QOI_COLOR (per-channel raw bytes, only those with set bit flag)
             if (b1 & 8) { if (pixelData >= pixelDataEnd) { free((void*)rawStart); return nullptr; } r = *pixelData++; }
@@ -147,7 +167,7 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
             if (b1 & 1) { if (pixelData >= pixelDataEnd) { free((void*)rawStart); return nullptr; } a = *pixelData++; }            
             packedCol = PACK_RGBA(r, g, b, a);
             index[(r ^ g ^ b ^ a) & 63] = packedCol;
-            *raw++ = packedCol;
+            *raw++ = qoiStoredCol(packedCol, zeroTransparentRgb);
         }
     }
 
@@ -162,7 +182,9 @@ static uint8_t* decodeQoi(const uint8_t* restrict data, size_t dataSize, int* re
 //   bytes 6..7 = height (LE uint16)
 //   bytes 8..11 = uncompressed BZ2 length (LE uint32) -- ONLY when gm2022_5 is true
 //   bytes 8.. (or 12.. if gm2022_5) = raw BZip2 stream, which decompresses into a full "fioq" QOI file.
-static uint8_t* decodeBz2Qoi(const uint8_t* blob, size_t blobSize, bool gm2022_5, int* outW, int* outH) {
+static uint8_t* decodeBz2Qoi(const uint8_t* blob, size_t blobSize, bool gm2022_5,
+                             bool zeroTransparentRgb, uint8_t** outQoiStream,
+                             size_t* outQoiStreamSize, int* outW, int* outH) {
     size_t headerSize = gm2022_5 ? COMPRESSED_QOI_HEADER_SIZE_NEW : COMPRESSED_QOI_HEADER_SIZE_OLD;
     if (headerSize > blobSize) return nullptr;
 
@@ -171,82 +193,128 @@ static uint8_t* decodeBz2Qoi(const uint8_t* blob, size_t blobSize, bool gm2022_5
     if (0 >= width || 0 >= height) return nullptr;
 
     // Upper bound on decompressed QOI: header size + width*height*5 pixel data.
-    size_t uncompressedCapacity = QOI_HEADER_SIZE + (size_t) width * (size_t) height * 5;
-    logInfo("ImageDecoder: BZ2 %dx%d hdr=%u blob=%u cap=%u stream=%c%c%c\n",
-        width, height, (unsigned)headerSize, (unsigned)blobSize, (unsigned)uncompressedCapacity,
+    size_t upperBound = QOI_HEADER_SIZE + (size_t) width * (size_t) height * 5u;
+    size_t capacity = upperBound;
+
+    // GM 2022.9 stores the exact decompressed length. Use it so a 2048x2048 texture does not need
+    // a 20 MB scratch buffer for a 72 KB QOI stream. Never trust a value beyond the safe bound.
+    if (gm2022_5 && blobSize >= COMPRESSED_QOI_HEADER_SIZE_NEW) {
+        uint32_t declared = (uint32_t) blob[8]
+                          | ((uint32_t) blob[9] << 8)
+                          | ((uint32_t) blob[10] << 16)
+                          | ((uint32_t) blob[11] << 24);
+        if (declared >= QOI_HEADER_SIZE && (size_t) declared <= upperBound)
+            capacity = declared;
+    }
+
+    logDecodeInfo("ImageDecoder: BZ2 %dx%d hdr=%u blob=%u cap=%u stream=%c%c%c\n",
+        width, height, (unsigned)headerSize, (unsigned)blobSize, (unsigned)capacity,
         (char)(blobSize > headerSize ? blob[headerSize] : '?'),
         (char)(blobSize > headerSize + 1 ? blob[headerSize + 1] : '?'),
         (char)(blobSize > headerSize + 2 ? blob[headerSize + 2] : '?'));
-    uint8_t* uncompressed = (uint8_t*) malloc(uncompressedCapacity);
-    if (!uncompressed) return nullptr;
+
+    // Ownership of the decompressed QOI stream moves to the caller only when outQoiStream is set
+    // and decoding succeeds. The renderer caches it so page evictions do not repeat the BZ2 pass.
+    const size_t srcSize = blobSize - headerSize;
+    const uint8_t* src = blob + headerSize;
 
 #ifdef USE_WUFFS_IMGDEC
-    // The bzip2 decoder struct is ~4 MB (it embeds the whole 900k block buffer), so it MUST live on the heap:
-    // on threads with small stacks (Android's ~1 MB GL executor thread) a stack-allocated decoder overflows.
-    // Allocate it once and reuse it for every texture page; initialize() below resets it each time.
+    // The bzip2 decoder struct is ~4 MB (it embeds the whole 900k block buffer), so it MUST live on
+    // the heap: on threads with small stacks (Android's ~1 MB GL executor thread) a stack-allocated
+    // decoder overflows. Allocate it once and reuse it for every texture page.
     static wuffs_bzip2__decoder* dec = nullptr;
     size_t decSize = sizeof__wuffs_bzip2__decoder();
     if (dec == nullptr) {
         dec = (wuffs_bzip2__decoder*)malloc(decSize);
-        if (!dec) {
+        if (!dec) return nullptr;
+    }
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        size_t cap = (attempt == 0) ? capacity : upperBound;
+        if (attempt == 1 && cap == capacity) break;
+
+        uint8_t* uncompressed = (uint8_t*) malloc(cap);
+        if (!uncompressed) break;
+
+        wuffs_base__status status = wuffs_bzip2__decoder__initialize(
+            dec, decSize, WUFFS_VERSION,
+            WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED
+        );
+        if (!wuffs_base__status__is_ok(&status)) {
             free(uncompressed);
-            return nullptr;
+            break;
         }
-    }
-    wuffs_base__status status = wuffs_bzip2__decoder__initialize(
-        dec, decSize, WUFFS_VERSION,
-        WUFFS_INITIALIZE__LEAVE_INTERNAL_BUFFERS_UNINITIALIZED
-    );
-    if (!wuffs_base__status__is_ok(&status)) {
+        wuffs_bzip2__decoder__set_quirk(dec, WUFFS_BASE__QUIRK_IGNORE_CHECKSUM, 1);
+
+        wuffs_base__io_buffer dstBuf = wuffs_base__ptr_u8__writer(uncompressed, cap);
+        wuffs_base__io_buffer srcBuf = wuffs_base__ptr_u8__reader((uint8_t*)src, srcSize, true);
+        status = wuffs_bzip2__decoder__transform_io(dec, &dstBuf, &srcBuf, wuffs_base__empty_slice_u8());
+        logDecodeInfo("ImageDecoder: BZ2 wuffs done (%s, decoded=%u, cap=%u)\n",
+            status.repr ? status.repr : "ok", (unsigned)dstBuf.meta.wi, (unsigned)cap);
+
+        if (wuffs_base__status__is_ok(&status)) {
+            uint8_t* result = decodeQoiEx(uncompressed, dstBuf.meta.wi, outW, outH, zeroTransparentRgb);
+            if (result && outQoiStream != nullptr) {
+                *outQoiStream = uncompressed;
+                *outQoiStreamSize = dstBuf.meta.wi;
+            } else {
+                free(uncompressed);
+            }
+            return result;
+        }
+
         free(uncompressed);
-        return nullptr;
+        if (cap < upperBound)
+            logDecodeInfo("ImageDecoder: BZ2 wuffs needed the full-bound buffer, retrying\n");
     }
-
-    wuffs_bzip2__decoder__set_quirk(dec, WUFFS_BASE__QUIRK_IGNORE_CHECKSUM, 1);
-
-    wuffs_base__io_buffer dstBuf = wuffs_base__ptr_u8__writer(uncompressed, uncompressedCapacity);
-    wuffs_base__io_buffer srcBuf = wuffs_base__ptr_u8__reader((uint8_t*)(blob + headerSize), blobSize - headerSize, true);
-
-    status = wuffs_bzip2__decoder__transform_io(dec, &dstBuf, &srcBuf, wuffs_base__empty_slice_u8());
-    logInfo("ImageDecoder: BZ2 wuffs done (%s, decoded=%u)\n",
-        status.repr ? status.repr : "ok", (unsigned)dstBuf.meta.wi);
-
-    if (wuffs_base__status__is_ok(&status)) {
-        uint8_t* result = decodeQoi(uncompressed, dstBuf.meta.wi, outW, outH);
-        free(uncompressed);
-        return result;
-    }
-
-    logWarn("ImageDecoder: wuffs BZ2 decompress failed (%s), trying libbzip2 fallback\n", status.repr ? status.repr : "unknown");
+    logWarn("ImageDecoder: wuffs BZ2 decompress failed, trying libbzip2 fallback\n");
 #endif
 
-    logInfo("ImageDecoder: BZ2 libbzip2 start\n");
-    int rc = BZ2_bzBuffToBuffDecompress((char*) uncompressed, (unsigned int*)&uncompressedCapacity, (char*)(blob + headerSize), (unsigned int)(blobSize - headerSize), 0, 0);
-    logInfo("ImageDecoder: BZ2 libbzip2 done rc=%d len=%u\n", rc, (unsigned)uncompressedCapacity);
-    if (rc != BZ_OK) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        unsigned cap = (unsigned)((attempt == 0) ? capacity : upperBound);
+        if (attempt == 1 && cap == (unsigned)capacity) break;
+
+        uint8_t* uncompressed = (uint8_t*) malloc(cap);
+        if (!uncompressed) break;
+
+        logDecodeInfo("ImageDecoder: BZ2 libbzip2 start cap=%u\n", cap);
+        int rc = BZ2_bzBuffToBuffDecompress(
+            (char*)uncompressed, &cap, (char*)src, (unsigned)srcSize, 0, 0);
+        logDecodeInfo("ImageDecoder: BZ2 libbzip2 done rc=%d len=%u\n", rc, cap);
+
+        if (rc == BZ_OK) {
+            uint8_t* result = decodeQoiEx(uncompressed, cap, outW, outH, zeroTransparentRgb);
+            if (result && outQoiStream != nullptr) {
+                *outQoiStream = uncompressed;
+                *outQoiStreamSize = cap;
+            } else {
+                free(uncompressed);
+            }
+            return result;
+        }
+
         logWarn("ImageDecoder: libbzip2 decompress failed (rc=%d)\n", rc);
         free(uncompressed);
-        return nullptr;
+        if (rc != BZ_OUTBUFF_FULL || cap >= (unsigned)upperBound) break;
     }
-
-    logInfo("ImageDecoder: BZ2 qoi start len=%u\n", (unsigned)uncompressedCapacity);
-    uint8_t* result = decodeQoi(uncompressed, uncompressedCapacity, outW, outH);
-    logInfo("ImageDecoder: BZ2 qoi done result=%d\n", result != nullptr);
-    free(uncompressed);
-    return result;
+    return nullptr;
 }
 
-uint8_t* ImageDecoder_decodeToRgba(const uint8_t* blob, size_t blobSize, bool gm2022_5, int* outW, int* outH) {
+uint8_t* ImageDecoder_decodeToRgbaEx(const uint8_t* blob, size_t blobSize, bool gm2022_5,
+                                      bool zeroTransparentRgb, uint8_t** outQoiStream,
+                                      size_t* outQoiStreamSize, int* outW, int* outH) {
+    if (outQoiStream != nullptr) *outQoiStream = nullptr;
+    if (outQoiStreamSize != nullptr) *outQoiStreamSize = 0;
     if (4 > blobSize || !blob) return nullptr;
 
     // GameMaker custom QOI ("fioq")
     if (blob[0] == 'f' && blob[1] == 'i' && blob[2] == 'o' && blob[3] == 'q') {
-        return decodeQoi(blob, blobSize, outW, outH);
+        return decodeQoiEx(blob, blobSize, outW, outH, zeroTransparentRgb);
     }
 
     // BZip2 + GameMaker custom QOI ("2zoq")
     if (blob[0] == '2' && blob[1] == 'z' && blob[2] == 'o' && blob[3] == 'q') {
-        return decodeBz2Qoi(blob, blobSize, gm2022_5, outW, outH);
+        return decodeBz2Qoi(blob, blobSize, gm2022_5, zeroTransparentRgb, outQoiStream, outQoiStreamSize, outW, outH);
     }
 
 #ifdef USE_WUFFS_IMGDEC
@@ -278,7 +346,7 @@ uint8_t* ImageDecoder_decodeToRgba(const uint8_t* blob, size_t blobSize, bool gm
     );
 
     size_t pixBufSize = (size_t)w * (size_t)h * 4;
-    logInfo("ImageDecoder: PNG %ux%u pixbuf=%u blob=%u\n",
+    logDecodeInfo("ImageDecoder: PNG %ux%u pixbuf=%u blob=%u\n",
         w, h, (unsigned)pixBufSize, (unsigned)blobSize);
     uint8_t* pixels = (uint8_t*)safeMalloc(pixBufSize);
     if (!pixels) return nullptr;
@@ -323,4 +391,8 @@ uint8_t* ImageDecoder_decodeToRgba(const uint8_t* blob, size_t blobSize, bool gm
     *outW = (int)w;
     *outH = (int)h;
     return pixels;
+}
+
+uint8_t* ImageDecoder_decodeToRgba(const uint8_t* blob, size_t blobSize, bool gm2022_5, int* outW, int* outH) {
+    return ImageDecoder_decodeToRgbaEx(blob, blobSize, gm2022_5, false, nullptr, nullptr, outW, outH);
 }

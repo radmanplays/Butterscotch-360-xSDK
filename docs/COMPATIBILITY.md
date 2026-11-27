@@ -6,15 +6,12 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-21 (a native AArch64 Xenia Edge build runs the fixed engine `.xex` into
-the main loop: renderer and audio initialize, the first two rooms load, texture pages upload and
-guest frames are dispatched. A real-hardware startup freeze was reproduced in the emulator and
-fixed in commit `11cfbba`. The Xenos black screen was then traced to the default vertex shader's
-fetch sequence and the application-surface blit; commit `1da0d50` fixes both, and Xenia Edge now
-renders real Undertale frames. A first physical-console test then found upside-down text/sprites and
-an intermittent uncleared screen; clip-space Y and full-target culling were corrected and Xenia
-Edge shows upright frames. A blue/cyan first frame is still unexplained. Audible audio and input
-remain unverified, and the corrected build has not yet been tested on a physical console.)
+Last updated: 2026-11-27 (HEAD `fbcff01` plus the current hardening/performance work). Native
+AArch64 Xenia Edge, with local patches/config, boots Undertale, Deltarune and Pizza Tower; clean-folder
+Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU evictions. The current XEX SHA-256
+is `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. No corrected build has been
+verified on a physical console, and visible frames/audible audio remain unverified on this
+Xvfb/llvmpipe host.
 
 ---
 
@@ -22,14 +19,14 @@ remain unverified, and the corrected build has not yet been tested on a physical
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | probe `.xex` and full engine `.xex` **cross-compiled**; two clean rebuilds byte-identical (SHA-256 `192f3af9fcf8f87d3ddac00d446f15f503e0e87763e4fa7732184e345ce55620`) |
-| Platform startup / display | **emulator-verified**: `data.win` loads, xSDK display opens at 1280x720, line counter advances, title name logged |
+| Build system (`PLATFORM=xbox360`) | full engine `.xex` cross-compiles reproducibly; current SHA-256 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04` |
+| Platform startup / display | emulator-launched in Xenia Edge with local config/patches at 1280x720; not console-tested |
 | Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale frames (room text, sprites and the letterboxed application surface) are drawn in Xenia Edge. Physical console rendering is still unverified |
 | Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
 | Input | four-controller mapping plus controller→keyboard/mouse translation and rumble (D-033, D-034) compiled; key injection under software Vulkan could not be correlated to in-game state — **unverified** |
-| Game loading / VM | **emulator-verified**: Undertale WAD16 loads, VM maps 6509 functions, two rooms load, instances run, main loop advances ~2000 frames |
-| Video playback | MPEG-1 via vendored pl_mpeg (D-035) cross-compiled, **never run**; Undertale uses no video |
-| Physical console testing | not available in this environment |
+| Game loading / VM | Undertale, Deltarune and Pizza Tower boot in Xenia Edge; Deltarune reaches `PLACE_CHAPTER_SELECT_2x`, and the chapter handoff now loads sibling `chapterN_windows/data.win` files through `game_change()` |
+| Video playback | MPEG-1 via vendored pl_mpeg (D-035) cross-compiled; not run; Undertale uses no video |
+| Physical console testing | no result for the corrected build; retest still required |
 
 ## 2. Engine and data
 
@@ -52,36 +49,36 @@ therefore applies, subject to the platform pieces below.
 
 ## 3. Renderer
 
-The renderer is **cross-compiled** into the engine `.xex` (Milestone 3). Every "implemented" row
-below is code-complete and compiles for PowerPC. The base draw, texture and application-surface
-paths are now **emulator-verified** in Xenia Edge (software Vulkan); rows marked "unrun" have not
-been exercised, and nothing in this table has been verified on a physical console.
+The renderer is cross-compiled into the engine `.xex` (Milestone 3). Every "implemented" row below
+is code-complete and compiles for PowerPC. Base rendering was observed in earlier Xenia Edge builds;
+rows with active emulator evidence say so, and nothing in this table has been verified on a physical
+console.
 
 | Feature | Status | Milestone |
 |---|---|---|
-| Clear / present | implemented (cross-compiled; unrun) | 3 |
-| Textured quad | implemented (cross-compiled; unrun) | 3 |
-| Texture page upload and sampling | implemented (cross-compiled; unrun) | 3 |
-| Point/linear filtering | implemented (cross-compiled; unrun) | 3 |
-| Sprite draw, origin, scale, rotation | implemented (cross-compiled; unrun) | 4 |
-| Partial sprite draw | implemented (cross-compiled; unrun) | 4 |
-| Sprite colours (four-corner tint) | implemented (cross-compiled; unrun) | 4 |
+| Clear / present | implemented; not console-tested | 3 |
+| Textured quad | implemented; not console-tested | 3 |
+| Texture page upload and sampling | implemented; not console-tested | 3 |
+| Point/linear filtering | implemented; not console-tested | 3 |
+| Sprite draw, origin, scale, rotation | implemented; not console-tested | 4 |
+| Partial sprite draw | implemented; not console-tested | 4 |
+| Sprite colours (four-corner tint) | implemented; not console-tested | 4 |
 | Nine-slice sprites | implemented via `drawSpritePart` defaults | 4 |
 | Tiles and tilemaps | implemented via `drawSpritePart` defaults | 4 |
 | Room backgrounds | implemented (same path) | 4 |
 | Fonts and text | implemented through the game font pipeline (D-024) | 4 |
-| Blending modes and alpha | implemented (cross-compiled; unrun) | 4 |
+| Blending modes and alpha | implemented; not console-tested | 4 |
 | Alpha test | implemented in the fragment shader | 4 |
-| Colour write mask | implemented (cross-compiled; unrun) | 4 |
+| Colour write mask | implemented; not console-tested | 4 |
 | Primitives (points/lines/triangles) | implemented, textured handles resolved, legacy UVs remapped (D-026) | 4 |
 | Vertex buffers (`drawVertexBuffer`) | implemented (D-026) | 4 |
 | Surfaces (create/use/free/resize) | implemented as eDRAM regions above the host framebuffer (D-025) | 4 |
-| Application surface | a real eDRAM surface at the game's logical resolution; `endFrameEnd` letterbox-blits it to the host through the normal batch path (D-029); falls back to the host framebuffer, logged once, when no region fits. Blit verified in Xenia Edge | 4 |
+| Application surface | created lazily only when a title requests it (draw/get-texture/get-pixels/set-target); otherwise the room draws directly to the host. When enabled it is an eDRAM surface at the game's logical resolution, letterbox-blitted to 720p; eDRAM exhaustion falls back to the screen with a one-time warning (D-029) | 4 |
 | `surface_get_pixels` / `set_pixels` | implemented via texture download/upload (D-025) | 4 |
 | `drawSurface` / `surfaceCopy` | implemented (D-025) | 4 |
 | `draw_surface(application_surface)` | implemented: `application_surface` is a real sampleable surface (D-029); warns only on the eDRAM fallback | 4 |
 | User-surface render target | bound to its eDRAM region; refused (returns false) and logs once only when no region fits | 4 |
-| Viewports, scissor, cameras | implemented (cross-compiled; unrun) | 4 |
+| Viewports, scissor, cameras | implemented; not console-tested | 4 |
 | GUI layer | implemented; letterboxed into the port as GLCommon_beginGUI does (D-029); cross-compiled, unrun | 4 |
 | Depth state / 3D | depth test/write/cull implemented; **depth/stencil surfaces not implemented** (a surface shares one depth region with every other; depth testing is reachable only via the legacy `d3d_*` layer) and logged; the shared depth is cleared each frame by the present resolve | 4 |
 | GameMaker shaders | supported for the subset the pinned xsc compiles: `tools/xbox360/gm_shaders.py` compiles a user's `data.win` SHDR into a `data.x360shaders` sidecar the renderer loads; a shader the tool skipped is dropped at draw time, never silently replaced (D-027) | 4 |
@@ -96,17 +93,18 @@ been exercised, and nothing in this table has been verified on a physical consol
 | Case | Status |
 |---|---|
 | Present chain (eDRAM resolve to front buffer, vblank pacing) | implemented in `platform.c`; emulator-verified in Xenia Edge |
-| 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it (cross-compiled; unrun) |
+| 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it in Xenia Edge; not console-tested |
 | 4:3 letterboxing (xSDK behaviour) | handled by xSDK; not console-tested |
-| Game logical resolutions other than 1280x720 | the room draws into a real application surface at the game resolution and is letterbox-blitted to the 1280x720 host (D-029); cross-compiled, unrun |
+| Game logical resolutions other than 1280x720 | host room views are letterboxed/centred in pixel space; a real application surface is created lazily only when the title requests it and is letterbox-blitted to the 1280x720 host (D-029) |
 | GUI positioning under scaling | GUI layer implemented (mirrors GL projection); cross-compiled but unrun |
 | Resolution changes | none (xSDK exposes 720p only) |
 
 ## 4. Audio
 
 The backend is a real mixer (`src/audio/xbox360/`, Milestone 4, D-020). It links and satisfies the
-`AudioSystem` vtable with an actual xSDK output path. It is **cross-compiled, never run**, so no row
-below is verified on an emulator or console.
+`AudioSystem` vtable with an actual xSDK output path. The mixer starts under Xenia Edge
+(`X360 audio: mixer started ...`), but audible output and playback correctness are not verified on
+an emulator or console.
 
 | Feature | Status | Milestone |
 |---|---|---|
@@ -129,11 +127,11 @@ below is verified on an emulator or console.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Buttons, sticks, triggers | implemented (cross-compiled; unrun) | `XamInputGetState` mapping in `src/xbox360/x360_input.c`; no console test |
-| Rumble | implemented (cross-compiled; unrun) | `gamepad_set_vibration` (new GML builtin) records per-controller motor strengths; the platform pushes them through `XamInputSetState` when they change (D-034). A backend without rumble logs once that the request is recorded but no controller will vibrate |
-| Four controllers | implemented (cross-compiled; unrun) | slots 0–3 map to XAM users 0–3 |
-| Controller → keyboard | implemented, on by default (cross-compiled; unrun) | controller 1 is translated into GML key events (`RunnerKeyboard_onKeyDown/onKeyUp`) so titles that read `keyboard_check*` (Undertale's menus) respond. Compiled-in default (d-pad/stick → arrows, A → Z/Enter, B → X/Shift, X → C/Ctrl, Start → Enter, Back → Escape), overridable per button by `CONFIG.JSN` beside the `.xex`; the effective map is logged (D-033) |
-| Controller → mouse | implemented, off by default (cross-compiled; unrun) | opt-in through `CONFIG.JSN` (`mouseMapping`): the right stick moves the cursor, RT/LT/RB/LB drive the buttons and wheel. Off by default because inventing clicks changes how a title behaves (D-033) |
+| Buttons, sticks, triggers | implemented; gamepad detection observed in Xenia Edge; effects not verified | `XamInputGetState` mapping in `src/xbox360/x360_input.c` |
+| Rumble | implemented; not console-tested | `gamepad_set_vibration` (new GML builtin) records per-controller motor strengths; the platform pushes them through `XamInputSetState` when they change (D-034). A backend without rumble logs once that the request is recorded but no controller will vibrate |
+| Four controllers | implemented; not console-tested | slots 0–3 map to XAM users 0–3 |
+| Controller → keyboard | implemented, on by default for every title | controller 1 is translated into GML key events so titles that read `keyboard_check*` respond. Gamepad-API detection only logs and never disables it. `{"keyboardMapping": false}` in `CONFIG.JSN` disables it; per-button overrides and the startup log remain (D-033). Effects not verified |
+| Controller → mouse | implemented; not console-tested | opt-in through `CONFIG.JSN` (`mouseMapping`): the right stick moves the cursor, RT/LT/RB/LB drive the buttons and wheel. Off by default because inventing clicks changes how a title behaves (D-033) |
 | Keyboard / mouse hardware | unsupported | the console has none and xSDK exposes none; the port only fabricates input through the explicit mapping above, and never otherwise |
 | Chatpad, wheel, guitar | unsupported | xSDK lacks capabilities query |
 
@@ -149,14 +147,12 @@ below is verified on an emulator or console.
 
 ## 7. Known limitations (current, honest)
 
-- No physical Xbox 360 is available in this environment; console results cannot be
-  produced here. No working Xenia environment is available either (Xenia has no Linux build and
-  no display controller).
-- Xenia cannot run this title past display init: `xsdk_present_open` fails with `0xC00000BB`
-  because Xenia has no display controller (xSDK `docs/GETTING_STARTED.md` §9). Xenia is therefore
-  a start-up smoke check only; see `TESTING.md`.
-- `xenia_scan` reports 694 skipped instructions in the engine image; these are a Xenia limitation
-  (692 `rldic` + 2 `mcrf`), not a port defect (D-022).
+- No physical Xbox 360 is available here. Native Xenia Edge runs the title only with local
+  config/patches (`allow_game_relative_writes`, a `DC_LUT_AUTOFILL` patch,
+  `postprocess_antialiasing` off); plain Xenia setups without a display controller may still fail
+  at `xsdk_present_open` (`0xC00000BB`). Emulator results are smoke evidence only.
+- `xenia_scan` reports 698 skipped instructions in the current engine image; these are a Xenia
+  limitation, not a port defect (D-022).
 - Shader-model compatibility for arbitrary GameMaker shaders is unproven. The pinned `xsc`
   compiler cannot load `int`/`bool` uniform constants, an unconditional `discard`, or
   data-dependent array indexing; `gm_shaders.py` works around the first with float lowering and
@@ -170,9 +166,9 @@ below is verified on an emulator or console.
   sibling logs a clear warning and the title continues exactly as the old null backend did. Video
   is unrun, so sync (audio is the master clock) and decode throughput are unverified.
 - Games that read `keyboard_check*`/`mouse_*` work through the controller mapping (D-033), not
-  through real keyboard/mouse hardware, which the console does not have. The default map targets
-  Undertale-style 2D titles; anything else is configured in `CONFIG.JSN`. The mapping is logged, so
-  it is never silent.
+  through real keyboard/mouse hardware, which the console does not have. The translation stays on
+  even for gamepad-API titles; add `{"keyboardMapping": false}` to `CONFIG.JSN` to disable it. The
+  effective mapping is logged, so it is never silent.
 - Rumble needs `gamepad_set_vibration`, which is now a real GML builtin (D-034). A title that never
   calls it (the target title does not) will never vibrate; a title that calls it on a backend
   without rumble logs once that the request is recorded but nothing will vibrate.
@@ -181,8 +177,8 @@ below is verified on an emulator or console.
   glslang + `xsc`) into `data.x360shaders` beside `data.win`; the sidecar is derived from the
   user's own legally obtained game and is not committed. Without the sidecar, `shader_set` uses
   the default pair only if the game sets no shader; a shader that is set but absent drops the
-  draw (D-027). Fog is implemented in the default shaders and passed to GameMaker shaders as
-  `gm_FogColour`.
+  draw (D-027). Fog state is passed to GameMaker shaders as `gm_FogColour`, but the
+  hand-assembled default vertex shader has no fog factor, so default-pair fog is disabled.
 - Surfaces, text/fonts and `surface_get_pixels`/`set_pixels` are implemented (D-024, D-025) but
   unrun. A full-screen surface cannot get an eDRAM region (the eDRAM is 10 MB and the host
   framebuffer already uses most of it); such a surface logs once and refuses render, though its
@@ -228,14 +224,14 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-17 | Probe `.xex` packaging | `python3 <xsdk>/tools/elf2xex.py probe.elf butterscotch_probe.xex` | **success**: 397,312 bytes, header `XEX2` |
 | 2026-11-17 | Engine CMake configure (cross) | `cmake -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc` | **configure succeeds**; 103 compile steps; `butterscotch_shaders.h` generated (4,713 bytes) |
 | 2026-11-17 | Engine cross-build | `cmake -S <workspace>/bs-src -B <workspace>/engine-build2 -G Ninja -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON -DENABLE_XBOX360_RENDERER=ON -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=<workspace>/xsdk-gcc -DCMAKE_BUILD_TYPE=Release` then `cmake --build <workspace>/engine-build2` | **success** (exit 0): `butterscotch` ELF 5,052,832 B (`PowerPC`, `EXEC`), `butterscotch.xex` 3,190,784 B, header `XEX2`. One compile fix needed in `x360_renderer.c` (`x360LoadPage`: `Txtr` has no `present`) |
-| 2026-11-17 | Engine `.xex` packaging | `xsdk_add_xex` POST_BUILD (`xenia_scan.py` + `elf2xex.py`) | **success**: valid `XEX2`; `xenia_scan` reports 694 skipped instructions (wuffs/box2d/newlib) |
+| 2026-11-17 | Engine `.xex` packaging | `xsdk_add_xex` POST_BUILD (`xenia_scan.py` + `elf2xex.py`) | **success (historical)**: valid `XEX2`; `xenia_scan` reported 694 skipped instructions then; the current build reports 698 |
 | 2026-11-17 | Engine runtime (emulator/console) | — | **not run**: no Xenia (Linux aarch64) and no console in this environment; all rendering behaviour remains unverified |
 | 2026-11-17 | Renderer defect fixes | `ninja -C engine-clean CMakeFiles/butterscotch.dir/src/xbox360/x360_renderer.c.obj` | **success**, no warnings. Page state now stored as indexes (fixes use-after-free after page-capacity realloc); `textureSetStage` flushes before switching page; shader/texture leaks fixed with per-resource ready flags; unsupported entry points log once (D-021) |
 | 2026-11-17 | Real audio backend | `ninja -C engine-clean CMakeFiles/butterscotch.dir/src/audio/xbox360/x360_audio_system.c.obj` | **success**, no warnings. `stb_vorbis` + WAV decode, LRU refcounted cache, 32-voice mixer, feeder thread (D-020) |
 | 2026-11-17 | AUDO parse gate | build + `git diff src/loop.c` | **fixed**: `options.parseAudo` is now set for `USE_XBOX360_AUDIO` too; previously the embedded `AUDO` chunk was never parsed on xbox360 |
 | 2026-11-17 | Input warning | `ninja … src/xbox360/x360_input.c.obj` | **fixed**: `-Wstringop-truncation` gone; the controller GUID is now written with `snprintf(slot->guid, sizeof(slot->guid), …)` |
 | 2026-11-17 | Clean reproducible engine build | `rm -rf <workspace>/engine-clean2` then the exact configure/build in `PORTING_STATUS.md` §5.11 | **success**, no warnings, and byte-identical to the incremental build: `butterscotch.xex` sha256 `03c0acf3…` (3,309,568 B), `butterscotch` ELF 5,216,992 B sha256 `83d6958a…` |
-| 2026-11-17 | `xenia_scan` investigation | `python3 <xsdk>/tools/xenia_scan.py butterscotch.elf` (categorised) | **expected**: 694 skipped = 692 `rldic` + 2 `mcrf`; wuffs 384, box2d 8, newlib 3, engine/VM ~299 functions; a Xenia gap, not a port defect (D-022) |
+| 2026-11-17 | `xenia_scan` investigation | `python3 <xsdk>/tools/xenia_scan.py butterscotch.elf` (categorised) | **expected (historical)**: 694 skipped = 692 `rldic` + 2 `mcrf` at that revision; current build reports 698. A Xenia gap, not a port defect (D-022) |
 | 2026-11-17 | Test package | `tools/xbox360/package.sh <workspace>/engine-clean <out>` | **success**: `butterscotch.xex` (3,309,568 B, header `XEX2`) + `run.sh` + `README.txt` |
 | 2026-11-18 | Clean reproducible engine build (text, surfaces, primitives) | `rm -rf <workspace>/engine-final2` then the exact configure/build in `PORTING_STATUS.md` §5.12 | **success**, no warnings, and byte-identical to the incremental build: `butterscotch.xex` sha256 `2cd55f3d…` (3,325,952 B), `butterscotch` ELF 5,217,124 B sha256 `aa834b29…` |
 | 2026-11-18 | Host syntax check of the platform layer + renderer | the corrected command in `BUILDING.md` §3.1 (`cc -fsyntax-only -std=c17 -Wall -Wextra -Werror -D_GNU_SOURCE -D__XSDK__ … -I<build-dir>`) | **success**, no warnings or errors (`platform.c`, `x360_input.c`, `log.c`, `main.c`, `x360_renderer.c`) |

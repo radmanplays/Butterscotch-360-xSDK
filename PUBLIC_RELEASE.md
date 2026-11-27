@@ -12,9 +12,10 @@ public.
   single-allocation Wuffs BZ2 decoder fix), and the xSDK pin in `deps/xsdk.rev`
   has been moved to the currently built revision.
 - A nightly GitHub Actions workflow (`.github/workflows/nightly-xbox360.yml`)
-  builds the XEX and publishes it as a release named `Nightly <commit subject>`,
-  tagged at that commit, with per-game copy instructions in the release notes
-  and as an uploaded `INSTALL-XBOX360.txt`.
+  builds the XEX and publishes it as a release named `Nightly <short commit ID>`,
+  tagged `nightly-<short commit ID>`. Per-game copy instructions are in
+  `RELEASE-NOTES.md`; the only uploaded assets are `butterscotch.xex` and
+  `SHA256SUMS`. There is no `INSTALL-XBOX360.txt` upload.
 - An upstream-sync workflow (`.github/workflows/upstream-sync.yml`) runs every
   three days, checks Butterscotch upstream and xSDK with the official GitHub
   API, and opens or refreshes a single review PR. It only writes to this
@@ -24,7 +25,17 @@ public.
   "no game data" claim has been corrected.
 - Personal workspace paths in docs have been replaced with `<workspace>`.
 - Two clean out-of-tree builds produced byte-identical XEX files, SHA-256
-  `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`.
+  `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`.
+- TXTR handling now keeps a 96 MB LRU page cache with a 24 MB decode reserve,
+  caches decompressed QOI streams on each texture, uses GM 2022.9's exact BZ2
+  length for scratch allocation, and zeroes transparent RGB during QOI decode
+  instead of in a second full-page pass. Verbose decode/page logs are opt-in on
+  the console.
+- Deltarune reports Windows to the VM so its `os_type`-guarded `game_change()`
+  handoff loads `chapterN_windows/data.win`. Paths are normalized and support
+  quoted/absolute `-game` values and `..` segments.
+- Controller→keyboard emulation is on by default for every title, including
+  gamepad-API titles; `{"keyboardMapping": false}` in `CONFIG.JSN` disables it.
 
 ## Resolved
 
@@ -37,7 +48,7 @@ in `.gitignore` to prevent accidental reintroduction. The JetBrains Mono font
 license (`src/default_font/OFL.txt`) was added alongside the missing bzip2
 license.
 
-**Verdict: READY (pending your decision to flip the repository to public).**
+**Verdict: READY, pending your explicit decision to flip the repository from PRIVATE to public.**
 No copyrighted game data, personal workspace paths or unlicensed third-party
 assets are known to remain in the tree. If you want the commercial-game tests
 to run, configure the upstream `COMMERCIAL_GAMES_URL` secret; the test suite
@@ -45,17 +56,15 @@ skips those cases otherwise.
 
 ## Verification limits
 
-Rendering and the controller fix were checked in Xenia Edge, not on a physical
-Xbox 360. All three games now boot far enough to write a `butterscotch.log`:
-Undertale reaches `room_introstory`, Deltarune reaches the chapter-select room
-and successfully decodes a TXTR page through the fixed BZ2/QOI path, and Pizza
-Tower runs through its global init scripts with repeated BZ2/QOI decodes and
-LRU page evictions. Both emulator checks used a clean folder with only the
-XEX, `data.win` and `options.ini`; the large `mus/` tree in the Deltarune
-distribution makes this Xenia Edge host stall.
-
-Xenia's root-window capture on this Xvfb/llvmpipe host stays black even while
-the guest log advances, so visible frame presentation and audible audio are
-not verified here. The Deltarune/Pizza Tower hardware BZ2 crash fix still
-needs a physical console retest. Do not advertise hardware support for those
-two titles on the basis of emulator runs.
+Rendering and controller behavior were checked in Xenia Edge, not on a physical
+Xbox 360. Undertale, Deltarune and Pizza Tower boot far enough to write
+`butterscotch.log`. Deltarune reaches `PLACE_CHAPTER_SELECT_2x` and decodes a
+TXTR page through the fixed BZ2/QOI path; a clean Pizza Tower folder reached a
+76 KB log with repeated BZ2/QOI decodes, TXTR page loads and LRU evictions. The
+performance work reduces those repeated decodes but has not been measured as a
+new fps figure on hardware. Xenia Edge needs `allow_game_relative_writes = true`,
+a local `DC_LUT_AUTOFILL` patch and `postprocess_antialiasing` off. Root-window
+capture on this Xvfb/llvmpipe host can stay black while the guest log advances,
+so visible frame presentation and audible audio are not verified here. Deltarune
+and Pizza Tower still need a physical console retest; do not advertise hardware
+support for them on the basis of emulator runs.

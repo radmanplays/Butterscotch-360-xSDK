@@ -11,9 +11,10 @@ Status labels used throughout the project:
 - **Emulator-tested** — run under Xenia or another emulator.
 - **Console-tested** — run on a physical Xbox 360.
 
-As of the current build, the engine `.xex` (renderer included) is **cross-compiled** from a clean
-tree and is reproducible; nothing is emulator- or console-tested (see `docs/PORTING_STATUS.md`,
-`docs/TESTING.md`).
+As of the current build, the engine `.xex` (renderer included) is cross-compiled reproducibly from
+a clean tree and emulator-launched in Xenia Edge with local config/patches. Nothing in the current
+build is console-tested; visible-frame and audio checks are incomplete on this host (see
+`docs/PORTING_STATUS.md`, `docs/TESTING.md`).
 
 ---
 
@@ -103,12 +104,11 @@ Per frame, `src/loop.c` calls `platformHandleEvents`, updates the VM and Runner,
 
 ### 4.1 Coordinate and colour conventions
 
-GameMaker draws in pixels with y downwards and a top-left origin. The engine's
-`applyProjection` supplies matrices in upstream's GL convention. Xenos clip space already
-matches D3D9's (y down in screen space, z 0..w), so the renderer uses the matrices **as-is**
-and applies none of the GL renderer's `z = 2z - w` / `flipClipY` fix-ups (D-018). Front-face
-winding is clockwise to match the flipped Y. `box`/GUI drawing is submitted through the same
-pipeline with an orthographic projection.
+GameMaker draws in pixels with y downwards. The hand-assembled default vertex shader is a
+pass-through, so the renderer transforms vertices to clip space on the CPU. Xenos maps clip
+`y = +1` to the top row, so GUI/surface cameras use negative orthographic heights and blit corners
+use `clip_y = 1 - 2*y/height`; no GL-style `z = 2z - w` / `flipClipY` fix-up is applied (D-018).
+`box`/GUI drawing uses the same pipeline with an orthographic projection.
 
 Colours in the renderer interface are GameMaker BGR (`0xBBGGRR`) with a separate alpha.
 They are converted once to the `A8R8G8B8` representation the GPU samples and blends.
@@ -146,15 +146,14 @@ than the host frame leaves free (notably a full-screen surface) refuses to becom
 `drawSurface`/`drawSurfaceTiled`/`surfaceCopy`/`surfaceGetPixels`/`surfaceSetPixels` are
 implemented.
 
-**The application surface is a real surface (D-029).** `ensureApplicationSurface` creates (or
-resizes) an eDRAM-backed surface at the game's logical resolution; `beginFrame` binds it, the room
-draws into it at the game's own resolution, and `endFrameEnd` letterbox-blits it to the host at the
-frame's aspect ratio (`GLCommon_computeLetterbox`), before the GUI. This is what lets a game whose
-room is smaller than 1280x720 (Undertale is 640x480) fill the screen instead of rendering at game
-resolution in a corner, and it makes `draw_surface(application_surface)` and
-`surface_getpixel(application_surface)` sample what the room drew. When eDRAM cannot hold the
-surface the host framebuffer serves as the application surface again (the pre-D-029 behaviour),
-logged once; `application_surface_draw_enable(false)` suppresses the blit so the title draws it.
+**The application surface is optional and lazy (D-029).** Direct-to-host rendering remains the
+default for titles that never touch it. When a title requests it through draw/get-texture/
+get-pixels/set-target, `ensureApplicationSurface` creates (or resizes) an eDRAM-backed surface at
+the game's logical resolution, the room draws into it, and `endFrameEnd` letterbox-blits it to the
+host before the GUI. Host room/viewport rectangles are letterboxed and centred in pixel space for
+titles whose logical resolution is smaller than 720p. When eDRAM cannot hold the surface, the host
+framebuffer is used with a one-time warning; `application_surface_draw_enable(false)` suppresses
+the blit so the title draws it.
 
 **Depth/stencil surfaces are not implemented, and are logged (D-032).** A surface shares one depth
 region with every other surface (eDRAM's reserved depth band above the host colour tiles); a
@@ -219,8 +218,8 @@ used only for developer diagnostics, never for game text.
 - Alpha test is implemented in the pixel shader (comparison + `discard`) because Xenos
   has no fixed-function alpha test. `gpuSetAlphaTestRef` updates the constant.
 - `gpuSetColorWriteEnable` maps to the blend state's write mask.
-- Premultiplied vs. straight alpha is matched to upstream's GL output; verified with
-  reference screenshots in Milestone 4.
+- Premultiplied vs. straight alpha follows upstream's GL blend-factor mapping; no reference
+  screenshot verification was performed for this fork.
 
 ### 4.7 Shaders
 
@@ -306,10 +305,11 @@ call, debounces nothing, and fills the upstream gamepad state:
 - Keyboard and mouse hardware is absent on the console, but controller 1 is translated into the GML
   keyboard/mouse inputs many 2D titles read (D-033). The mapping is a compiled-in default —
   d-pad/left stick → arrows, A → `Z`/Enter, B → `X`/Shift, X → `C`/Ctrl, Start → Enter, Back →
-  Escape — overridden per source by an optional `CONFIG.JSN` beside the `.xex`, and the effective
-  mapping is logged once at startup. Controller → keyboard is on by default; controller → mouse is
-  opt-in (`mouseMapping`), because fabricating clicks changes how a title behaves. With mouse
-  mapping off, `platformGetMousePos` reports a fixed position rather than inventing movement.
+  Escape — overridden per source by an optional `CONFIG.JSN`, with the effective mapping logged at
+  startup. Controller → keyboard stays on for every title, including games that use the gamepad
+  API; gamepad detection only logs. `{"keyboardMapping": false}` in `CONFIG.JSN` disables it.
+  Controller → mouse remains opt-in (`mouseMapping`); with it off, `platformGetMousePos` reports a
+  fixed position.
 
 ## 7. Filesystem
 

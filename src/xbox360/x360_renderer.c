@@ -20,6 +20,15 @@
 #include "vm_builtins.h"
 #include "x360_platform.h"
 
+// Per-page log lines are synchronous file writes on the console. Keep them opt-in there; warnings,
+// errors and the startup summary remain unconditional.
+#ifndef X360_VERBOSE_PAGE_LOGS
+#define X360_VERBOSE_PAGE_LOGS 0
+#endif
+#define logPageInfo(...) do { \
+    if (X360_VERBOSE_PAGE_LOGS) logInfo(__VA_ARGS__); \
+} while (0)
+
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/shader.h"
@@ -834,7 +843,7 @@ static void x360ClearTransparentRgb(uint8_t *pixels, size_t texelCount) {
 // cache of data.win pages and evict the least recently used ones before decoding another. Dynamic
 // pages (sprite_create_from_surface) are never evictable: their pixels cannot be reloaded.
 #define X360_PAGE_CACHE_BUDGET (96u * 1024u * 1024u)
-#define X360_PAGE_DECODE_RESERVE (48u * 1024u * 1024u)
+#define X360_PAGE_DECODE_RESERVE (24u * 1024u * 1024u)
 
 static void x360EvictPage(X360Renderer *r, uint32_t pageId) {
     X360Page *page = &r->pages[pageId];
@@ -848,7 +857,7 @@ static void x360EvictPage(X360Renderer *r, uint32_t pageId) {
     page->bytes = 0;
     page->width = 0;
     page->height = 0;
-    logInfo("X360: evicted TXTR page %u\n", pageId);
+    logPageInfo("X360: evicted TXTR page %u\n", pageId);
 }
 
 // Evicts least-recently-used data.win pages until the cache fits `reserveBytes` of headroom.
@@ -922,15 +931,45 @@ static int32_t x360LoadPage(X360Renderer *r, int32_t pageId) {
     const bool gm2022_5 = DataWin_isVersionAtLeast(dw, 2022, 5, 0, 0);
     int32_t w = 0, h = 0;
     uint8_t *pixels = NULL;
+
+    // Embedded 2zoq pages keep their decompressed QOI stream after eviction. Decoding that stream
+    // skips BZip2 entirely on a reload, which is the common case for texture-page working sets.
+    if (externalData == NULL && txtr->cachedQoiStream != NULL) {
+        pixels = ImageDecoder_decodeToRgbaEx(
+            txtr->cachedQoiStream, txtr->cachedQoiStreamSize, false, true,
+            NULL, NULL, &w, &h);
+        if (pixels == NULL || w <= 0 || h <= 0) {
+            free(pixels);
+            pixels = NULL;
+            free(txtr->cachedQoiStream);
+            txtr->cachedQoiStream = NULL;
+            txtr->cachedQoiStreamSize = 0;
+        }
+    }
+
     // A decode can fail purely from memory pressure. Drop the cache and retry once before
     // declaring the page bad; never retry a genuinely undecodable blob twice.
-    for (int attempt = 0; attempt < 2; attempt++) {
-        pixels = ImageDecoder_decodeToRgba(
+    for (int attempt = 0; pixels == NULL && attempt < 2; attempt++) {
+        uint8_t *qoiStream = NULL;
+        size_t qoiStreamSize = 0;
+        const bool cacheStream = externalData == NULL;
+        pixels = ImageDecoder_decodeToRgbaEx(
             externalData ? externalData : txtr->blobData,
             externalData ? (size_t)externalSize : (size_t)txtr->blobSize,
-            gm2022_5, &w, &h);
-        if (pixels != NULL && w > 0 && h > 0) break;
+            gm2022_5, true,
+            cacheStream ? &qoiStream : NULL,
+            cacheStream ? &qoiStreamSize : NULL,
+            &w, &h);
+        if (pixels != NULL && w > 0 && h > 0) {
+            if (qoiStream != NULL) {
+                free(txtr->cachedQoiStream);
+                txtr->cachedQoiStream = qoiStream;
+                txtr->cachedQoiStreamSize = qoiStreamSize;
+            }
+            break;
+        }
         free(pixels);
+        free(qoiStream);
         pixels = NULL;
         uint32_t evicted = x360EvictAllPages(r);
         if (evicted == 0) break;
@@ -967,7 +1006,8 @@ static int32_t x360LoadPage(X360Renderer *r, int32_t pageId) {
         return -1;
     }
 
-    x360ClearTransparentRgb(pixels, (size_t)w * (size_t)h);
+    // decodeQoiEx already zeroed RGB under alpha 0 for TXTR pages; x360ClearTransparentRgb is
+    // still used for the font atlas and dynamic surface-backed pages, which take other paths.
     xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
     xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
     free(pixels);
@@ -980,7 +1020,7 @@ static int32_t x360LoadPage(X360Renderer *r, int32_t pageId) {
     page->width = w;
     page->height = h;
     page->pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
-    logInfo("X360: loaded TXTR page %d (%dx%d, %u KB, cache %u KB)\n",
+    logPageInfo("X360: loaded TXTR page %d (%dx%d, %u KB, cache %u KB)\n",
         pageId, w, h, page->bytes >> 10, r->pageBytes >> 10);
     return pageId;
 }
@@ -2957,8 +2997,8 @@ static void x360GpuGetColorWriteEnable(Renderer *renderer, bool *red, bool *gree
 }
 
 static void x360GpuSetFog(Renderer *renderer, bool enable, uint32_t color, float start, float end) {
-    // The default shader mixes the fog colour by a depth-based factor (x360.vert/x360.frag),
-    // applied at the next flush; a GameMaker shader receives gm_FogColour as it does on GL.
+    // Fog state is stored for GameMaker shaders as gm_FogColour. The hand-assembled default
+    // vertex shader is a pass-through with no per-vertex fog factor, so default-pair fog stays off.
     X360Renderer *r = (X360Renderer *)renderer;
     if (r->fogEnable == enable && r->fogColor == color &&
         r->fogStart == start && r->fogEnd == end) return;

@@ -292,49 +292,187 @@ static void resolveWindowSize(const CommandLineArgs* args, uint32_t gen8Width, u
 // Extracts the Runner arguments from a string, returning the values on stb_ds array
 // The "Runner arguments" is used for the "--game-args" and for the game_change GML function
 // Returns the modified array
-char** extractRunnerArguments(char* rawArguments) {
-    // The "saveptr" is used for strtok_r to store its state
-    // So it is thread safe™
-    char *saveptr;
-    // We create a copy because strtok_r completely obliterates the original char buffer
-    char* copy = safeStrdup(rawArguments);
-    char* token = strtok_r(copy, " \t\r\n", &saveptr);
+char** extractRunnerArguments(const char* rawArguments) {
+    // GameMaker's game_change() launches the next WAD with a command line that may quote the
+    // -game value. strtok_r would leave the quote characters in the token and fail to open the
+    // file, so use a small state machine that understands ' and " and backslash escapes.
     char** array = nullptr;
+    const char* p = rawArguments != nullptr ? rawArguments : "";
 
-    while (token != nullptr) {
-        arrput(array, safeStrdup(token));
-        token = strtok_r(nullptr, " \t\r\n", &saveptr);
+    while (*p != '\0') {
+        while (isspace((unsigned char) *p)) p++;
+        if (*p == '\0') break;
+
+        char* token = (char*) safeMalloc(strlen(p) + 1);
+        size_t n = 0;
+        char quote = 0;
+
+        while (*p != '\0' && (quote != 0 || !isspace((unsigned char) *p))) {
+            if (*p == '\\' && p[1] != '\0' && (p[1] == quote || p[1] == '\\')) {
+                token[n++] = p[1];
+                p += 2;
+                continue;
+            }
+            if (*p == '"' || *p == '\'') {
+                if (quote == 0) { quote = *p++; continue; }
+                if (quote == *p) { quote = 0; p++; continue; }
+            }
+            token[n++] = *p++;
+        }
+        token[n] = '\0';
+        arrput(array, token);
     }
-
-    free(copy);
-
     return array;
 }
 
-static char* buildGameChangeTargetPath(const char* currentDataWinPath, const char* workingDirectory, const char* dataWinFilename) {
-    if (dataWinFilename == nullptr || dataWinFilename[0] == '\0') {
-        return nullptr;
+// Path helpers for the game_change() restart. They are deliberately lexical: no filesystem calls,
+// so the same rules work on Windows, the CLI and console volume prefixes such as "game:/".
+static bool gcHasVolume(const char* p) {
+    if (p == nullptr) return false;
+    for (const char* q = p; *q != '\0' && *q != '/' && *q != '\\'; ++q) {
+        if (*q == ':') return true;
+    }
+    return false;
+}
+
+static bool gcIsAbsolute(const char* p) {
+    if (p == nullptr || p[0] == '\0') return false;
+    return p[0] == '/' || p[0] == '\\' || gcHasVolume(p);
+}
+
+static char* gcJoin(const char* base, const char* rel) {
+    if (base == nullptr || base[0] == '\0') return safeStrdup(rel != nullptr ? rel : "");
+    if (rel == nullptr || rel[0] == '\0') return safeStrdup(base);
+    const size_t baseLen = strlen(base);
+    const size_t relLen = strlen(rel);
+    const bool needSlash = base[baseLen - 1] != '/';
+    char* out = (char*) safeMalloc(baseLen + (needSlash ? 1u : 0u) + relLen + 1u);
+    memcpy(out, base, baseLen);
+    if (needSlash) out[baseLen] = '/';
+    memcpy(out + baseLen + (needSlash ? 1u : 0u), rel, relLen);
+    out[baseLen + (needSlash ? 1u : 0u) + relLen] = '\0';
+    return out;
+}
+
+// Returns the volume root ("game:/", "C:/", "/") or "" for a relative path.
+static char* gcVolumeRoot(const char* path) {
+    if (path == nullptr || path[0] == '\0') return safeStrdup("");
+    if (path[0] == '/' || path[0] == '\\') return safeStrdup("/");
+    const char* colon = strchr(path, ':');
+    if (colon != nullptr && (colon[1] == '/' || colon[1] == '\\')) {
+        const size_t len = (size_t)(colon - path) + 2u;
+        if (len > strlen(path)) return safeStrdup("");
+        char* root = (char*) safeMalloc(len + 1u);
+        for (size_t i = 0; i < len; i++) root[i] = path[i];
+        root[len] = '\0';
+        for (size_t i = 0; i < len; i++) {
+            if (root[i] == '\\') root[i] = '/';
+        }
+        return root;
+    }
+    return safeStrdup("");
+}
+
+// Collapses separators, '.' and '..' while preserving a leading volume prefix. Does not let '..'
+// escape the volume root, which is what the official runner does for drive-relative paths.
+static char* gcNormalize(const char* path) {
+    if (path == nullptr) return safeStrdup("");
+    char* copy = safeStrdup(path);
+    for (char* q = copy; *q != '\0'; ++q) {
+        if (*q == '\\') *q = '/';
     }
 
-    char* parentDir = safeStrdup(currentDataWinPath);
+    size_t prefixLen = 0;
+    if (copy[0] == '/') {
+        prefixLen = 1;
+    } else {
+        const char* colon = strchr(copy, ':');
+        if (colon != nullptr && colon[1] == '/') prefixLen = (size_t)(colon - copy) + 2u;
+    }
+    if (prefixLen > strlen(copy)) prefixLen = 0;
+
+    char** parts = nullptr;
+    const char* seg = copy + prefixLen;
+    while (*seg != '\0') {
+        while (*seg == '/') seg++;
+        if (*seg == '\0') break;
+        const char* end = strchr(seg, '/');
+        const size_t len = end != nullptr ? (size_t)(end - seg) : strlen(seg);
+        char* part = (char*) safeMalloc(len + 1u);
+        for (size_t i = 0; i < len; i++) part[i] = seg[i];
+        part[len] = '\0';
+
+        if (strcmp(part, ".") == 0) {
+            free(part);
+        } else if (strcmp(part, "..") == 0 && arrlen(parts) > 0 && strcmp(parts[arrlen(parts) - 1], "..") != 0) {
+            free(part);
+            free(parts[arrlen(parts) - 1]);
+            arrdel(parts, arrlen(parts) - 1);
+        } else if (strcmp(part, "..") == 0 && prefixLen > 0) {
+            free(part); // cannot escape the volume root
+        } else {
+            arrput(parts, part);
+        }
+        seg = end != nullptr ? end + 1 : seg + len;
+    }
+
+    size_t total = prefixLen;
+    repeat(arrlen(parts), i) total += strlen(parts[i]) + 1u;
+    char* out = (char*) safeMalloc(total + 1u);
+    for (size_t i = 0; i < prefixLen; i++) out[i] = copy[i];
+    size_t at = prefixLen;
+    repeat(arrlen(parts), i) {
+        const char* part = parts[i];
+        while (*part != '\0') out[at++] = *part++;
+        out[at++] = '/';
+        free(parts[i]);
+    }
+    arrfree(parts);
+    if (at > prefixLen) at--; // drop the trailing separator between segments
+    out[at] = '\0'; // a bare prefix ("game:/" or "/") already ends with its separator
+    free(copy);
+    return out;
+}
+
+static char* buildGameChangeTargetPath(const char* currentDataWinPath,
+                                       const char* workingDirectory,
+                                       const char* dataWinFilename) {
+    if (dataWinFilename == nullptr || dataWinFilename[0] == '\0') return nullptr;
+
+    // A rooted -game value means "relative to the current volume" on GameMaker (e.g. "/data.win"),
+    // while an explicit volume prefix ("game:/...", "C:/...") is fully absolute.
+    if (gcIsAbsolute(dataWinFilename)) {
+        if (gcHasVolume(dataWinFilename)) return gcNormalize(dataWinFilename);
+        char* root = gcVolumeRoot(currentDataWinPath);
+        const char* rel = dataWinFilename;
+        while (*rel == '/' || *rel == '\\') rel++;
+        char* joined = gcJoin(root, rel);
+        char* result = gcNormalize(joined);
+        free(joined);
+        free(root);
+        return result;
+    }
+
+    char* parentDir = safeStrdup(currentDataWinPath != nullptr ? currentDataWinPath : "");
     bsGetDirname(parentDir);
 
-    const char* normalizedWorkingDir = workingDirectory;
-    while (*normalizedWorkingDir == '/' || *normalizedWorkingDir == '\\') {
-        normalizedWorkingDir++;
-    }
-
-    bool needParentSeparator = parentDir[0] != '\0' && parentDir[strlen(parentDir) - 1] != '/' && parentDir[strlen(parentDir) - 1] != '\\';
-    size_t newPathLen = strlen(parentDir) + (needParentSeparator ? 1 : 0) + strlen(normalizedWorkingDir) + 1 + strlen(dataWinFilename) + 1;
-    char* newPath = (char *)safeMalloc(newPathLen);
-    if (normalizedWorkingDir[0] == '\0') {
-        snprintf(newPath, newPathLen, "%s%s%s", parentDir, needParentSeparator ? "/" : "", dataWinFilename);
+    char* base = nullptr;
+    if (gcHasVolume(workingDirectory)) {
+        base = gcNormalize(workingDirectory);
     } else {
-        snprintf(newPath, newPathLen, "%s%s%s/%s", parentDir, needParentSeparator ? "/" : "", normalizedWorkingDir, dataWinFilename);
+        const char* wd = workingDirectory != nullptr ? workingDirectory : "";
+        // GameMaker's working directory is root-relative ("/chapter1_windows"). Strip the leading
+        // separator so it joins below the current WAD's parent that holds the chapter folders.
+        while (*wd == '/' || *wd == '\\') wd++;
+        base = gcJoin(parentDir, wd);
     }
 
+    char* joined = gcJoin(base, dataWinFilename);
+    char* result = gcNormalize(joined);
+    free(joined);
+    free(base);
     free(parentDir);
-    return newPath;
+    return result;
 }
 
 // ===[ SCREENSHOT ]===
@@ -525,9 +663,9 @@ int loop(CommandLineArgs args, const char *argv0) {
     timeBeginPeriod(1);
 #endif
     char* currentDataWinPath = safeStrdup(args.dataWinPath);
-    char** currentGameArgs = args.gameArgs;
+    char** currentGameArgs = nullptr;
     repeat(arrlen(args.gameArgs), i) {
-        arrput(currentGameArgs, args.gameArgs[i]);
+        arrput(currentGameArgs, safeStrdup(args.gameArgs[i]));
     }
     // The first argument will ALWAYS be the argv[0]
     arrins(currentGameArgs, 0, safeStrdup(argv0 != nullptr ? argv0 : ""));
@@ -1575,6 +1713,10 @@ int loop(CommandLineArgs args, const char *argv0) {
                             break; // Where's the value?? Bailing...
 
                         dataWinFilename = safeStrdup(newArguments[i + 1]);
+                        break;
+                    }
+                    if (strncmp(newArguments[i], "-game=", 6) == 0 && newArguments[i][6] != '\0') {
+                        dataWinFilename = safeStrdup(newArguments[i] + 6);
                         break;
                     }
                 }

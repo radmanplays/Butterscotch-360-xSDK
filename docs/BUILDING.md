@@ -175,7 +175,7 @@ tools/xbox360/package.sh build-xbox360-engine dist/xbox360
 entitled to use beside the `.xex`. Then:
 
 ```sh
-# Xenia on Windows (start-up smoke check only; Xenia has no display controller)
+# Xenia Edge native build (needs the local config/patches from TESTING.md; postprocess_antialiasing off)
 dist/xbox360/run.sh xenia
 
 # A console over FTP (RGH/JTAG dashboard with FTP)
@@ -185,11 +185,12 @@ CONSOLE=192.168.0.50 FTP_USER=user FTP_PASS=pass dist/xbox360/run.sh console
 `run.sh` reads `XENIA`, `XENIA_ARGS`, `CONSOLE`, `FTP_USER`, `FTP_PASS` and `FTP_DIR` from the
 environment; no machine-specific path is baked in. The full test checklist is in `docs/TESTING.md`.
 
-`CONFIG.JSN` (optional, beside the `.xex`) configures the controller→keyboard/mouse mapping. Without
-it the compiled-in default applies: controller 1 drives the arrow keys and confirm/cancel, so titles
-whose menus read `keyboard_check*` (Undertale is the common case) work out of the box. The effective
-mapping is logged at startup. See `docs/COMPATIBILITY.md` §5 and `docs/DECISIONS.md` D-033 for the
-accepted keys and an example.
+`CONFIG.JSN` (optional, beside the `.xex`) configures the controller→keyboard/mouse mapping.
+Controller→keyboard is on by default for every title, including games that use the native gamepad
+API; gamepad detection only logs and never disables it. Add `{"keyboardMapping": false}` to disable
+it for a specific game. Controller→mouse is opt-in through `mouseMapping`. The effective mapping is
+logged at startup. See `docs/COMPATIBILITY.md` §5 and `docs/DECISIONS.md` D-033 for the accepted keys
+and an example.
 
 ## 4. Host sanity build (no console toolchain)
 

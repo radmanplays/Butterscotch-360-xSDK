@@ -59,8 +59,8 @@ typedef struct {
     bool rumbleSupported;
     GamepadSlot slots[MAX_GAMEPADS];
     int connectedCount;
-    // Number of GML gamepad API calls made this session. A port that translates the pad into
-    // keyboard events uses this to avoid feeding the title both kinds of input at once.
+    // Diagnostic count of GML gamepad API calls made this session. No input-translation logic
+    // consumes it; keyboard emulation stays enabled regardless of gamepad API use.
     uint32_t apiUseCount;
 } RunnerGamepadState;
 

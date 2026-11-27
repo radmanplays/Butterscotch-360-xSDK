@@ -48,25 +48,28 @@ rendering, audio, and input remain visually/audibly unverified. See §"Emulator 
   `tools/xbox360/gm_video.sh` (`BUILDING.md` §2.2). The port plays MPEG-1 only.
 - Optionally, a `CONFIG.JSN` beside the `.xex` to change the controller→keyboard/mouse mapping
   (`BUILDING.md` §3.2). Without it the compiled-in default applies.
-- Either an RGH/JTAG Xbox 360 with an FTP dashboard, or Xenia Canary on Windows.
+- Either an RGH/JTAG Xbox 360 with an FTP dashboard, or a native AArch64 Xenia Edge build with
+  the local configuration and patches described below.
 
 ## Known environment limits
 
 - **Xenia Canary cannot run on this host.** Its official Quickstart requires an x86 CPU with
   AVX/AVX2 and its Linux AppImage is x86-64. x86 emulation with box64 fails at GTK startup.
-- **Xenia Edge (native AArch64 source build) runs the title**, but only with two local emulator
+- **Xenia Edge (native AArch64 source build) runs the title**, but only with three local emulator
   changes: `allow_game_relative_writes = true` (otherwise the guest log is silently downgraded to
-  read-only), and an emulated `DC_LUT_AUTOFILL` done bit (register `0x1928`, otherwise
-  `fill_lut()` times out). With those, the guest reaches the main loop. No hardware GPU is
+  read-only), an emulated `DC_LUT_AUTOFILL` done bit (register `0x1928`, otherwise `fill_lut()`
+  times out), and `postprocess_antialiasing` off (emulator-side FXAA is not a port feature and makes
+  software-rendered capture/presentation unreliable). With those, the guest reaches the main loop.
+  No hardware GPU is
   available: rendering runs through Mesa `llvmpipe` (software Vulkan) on a dummy X display. This
   is enough to capture real guest frames and check them pixel-by-pixel (see below), but it is not
   a substitute for a physical console.
 - **Xenia Edge is unstable here.** Repeated runs stop at different points (some at
   `XAudioRegisterRenderDriverClient` during audio init) and some end in an emulator SIGSEGV.
   Treat emulator results as smoke evidence only; the console is the real test.
-- **`xenia_scan` reports 694 skipped instructions** (692 `rldic` + 2 `mcrf`; wuffs, box2d, newlib
-  `_dtoa_r`, ~299 engine/VM functions). These are a Xenia limitation, not a port defect: the
-  console executes them correctly (D-022). Under Xenia the affected functions are unreliable.
+- **`xenia_scan` reports 698 skipped instructions** in the current engine image. These are a Xenia
+  limitation, not a port defect: the console executes them correctly (D-022). Under Xenia the
+  affected functions are unreliable.
 
 ## Emulator verification (2026-11-20)
 
@@ -187,8 +190,9 @@ ahead: a later pass with an earlier failure is not a pass.
 | DataWin parse | Log shows the game data loaded; no parse error |
 | First frame | A cleared frame is presented; on a console the screen is not black for long |
 
-Xenia note: `xbox360: xsdk_present_open failed: 0xC00000BB` is **expected** and ends the run. That
-still confirms the `.xex` and platform layer load.
+Xenia note: with the configuration above, reaching the main loop is expected. Older Xenia Canary
+or no-display-controller setups may still fail at `xsdk_present_open` (`0xC00000BB`); that only
+confirms the `.xex` and platform layer load.
 
 ### 2. Title screen
 
@@ -282,8 +286,8 @@ without that feature. Seeing the warning is expected; a crash is not.
   The Xbox 360 backend *does* support rumble, so seeing this there is a bug, not the expected path.
 
 Text/fonts, surfaces (create/use/free/resize/draw/copy/readback/write), textured primitives,
-`draw_vertex_buffer` (D-024–D-026), GameMaker shaders through the sidecar (D-027), fog (D-028), the
-application surface (D-029), `sprite_create_from_surface`, multi-sampler shaders
+`draw_vertex_buffer` (D-024–D-026), GameMaker shaders through the sidecar (D-027), fog state for
+GameMaker shaders (D-028; default-pair fog is disabled), the application surface (D-029), `sprite_create_from_surface`, multi-sampler shaders
 (`texture_set_stage` + `shader_get_sampler_index`), audio streaming (D-030), controller →
 keyboard/mouse (D-033) and rumble (D-034) are **implemented** and must be exercised, not expected to
 warn. Verify the shader pipeline first with
@@ -320,8 +324,9 @@ one-allocation Wuffs BZ2 decoder fix) and the xSDK pin moved to `9e6de98`.
 The port's own large decoder allocation was reconciled with the upstream fix:
 one heap decoder is now shared by every texture page, so the 4.2 MB struct no
 longer sits on the thread stack and is not reallocated per page. Decoded texture
-pages are kept in an LRU cache with a 96 MB budget and a 48 MB decode reserve;
-dynamic pages are never evicted.
+pages are kept in an LRU cache with a 96 MB budget and a 24 MB decode reserve;
+dynamic pages are never evicted. GM 2022.9's exact BZ2 length now sizes the scratch buffer, and the
+decompressed QOI stream is retained on each texture so an evicted page can reload without BZ2.
 
 The controller-to-keyboard translation was once suspected of making Undertale
 skip menu entries, so it was disabled automatically for titles that use the
@@ -331,9 +336,10 @@ key presses. The static `data.win` scan and the runtime gamepad-builtin counter
 are now used only for logging. Put `{"keyboardMapping": false}` in `CONFIG.JSN`
 beside the XEX to turn the translation off for a specific game.
 
-Two clean out-of-tree Release builds produced byte-identical XEX files with
-SHA-256 `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`. Undertale still boots into `room_introstory` and renders
-frames in Xenia Edge with no assertions in `butterscotch.log`.
+Two clean out-of-tree Release builds at that point produced byte-identical XEX files with SHA-256
+`d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`. The current working tree's
+two clean builds are byte-identical at
+`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`.
 
 ### Emulator recheck with five-minute runs (2026-11-26)
 
@@ -367,3 +373,40 @@ blank screenshot alone is not evidence of a stall. **The three games now boot
 in Xenia Edge**, but visible frame presentation and audible audio remain
 unverified on this host, and a physical-console retest is still required for
 Deltarune and Pizza Tower.
+
+## 2026-11-27: performance and multi-`data.win` fixes
+
+### Texture page working set
+
+The Pizza Tower log analysed above contained 60 TXTR page loads and 56 evictions but only 11
+unique page IDs. The old 48 MB decode reserve could hold just six 2048×2048 pages, so a short
+repeating page cycle evicted and fully decoded pages on every access. The reserve is now 24 MB
+(96 MB total budget stays unchanged), and every embedded `2zoq` page keeps its decompressed
+`fioq` stream after eviction. That removes BZ2 from reloads; the exact declared BZ2 length also
+reduces a 2048×2048 decode's scratch allocation from about 20 MB to the actual QOI size. RGB under
+alpha 0 is zeroed inside QOI decode instead of in a second full-page pass, and per-page/decode
+info logs are compile-time opt-in on the console (`X360_VERBOSE_PAGE_LOGS`,
+`X360_VERBOSE_TEXTURE_DECODE_LOGS`) because xSDK writes each line synchronously. No draw order,
+texture format or cache-eviction safety property was changed. These are real-console improvements,
+not Xenia-only workarounds; no new fps number has been measured on hardware.
+
+### Deltarune chapter handoff
+
+The selector WAD hands off to `chapterN_windows/data.win` through GML `game_change()` inside an
+`os_type` switch that only has a Windows case. The Xbox port reported `OS_XBOX360` (16), so no case
+ran and no second WAD was ever loaded. It now reports `OS_WINDOWS` to the VM, matching the Vita,
+Switch, webOS and embedded ports; the backend is selected at compile time, so no Xbox platform
+behavior depends on the reported value. `buildGameChangeTargetPath()` now normalizes separators,
+`.`/`..` and trailing slashes, maps root-relative `-game /data.win` to the current volume root,
+and accepts quoted or absolute `-game` values. The overlay filesystem recognizes `game:/` and
+other volume prefixes as absolute, and the copied game-argument array no longer aliases and grows
+itself forever. A standalone path check produced:
+
+```text
+game:/data.win + /chapter1_windows + data.win -> game:/chapter1_windows/data.win
+game:/chapter1_windows/data.win + /../ + data.win -> game:/data.win
+game:/chapter1_windows/data.win + /../chapter2_windows + data.win -> game:/chapter2_windows/data.win
+```
+
+The chapter handoff has been reasoned about and path-tested, but not yet driven through an
+in-game click on hardware.

@@ -17,7 +17,7 @@ sudo apt-get install -y --no-install-recommends \
 echo
 echo "Devcontainer ready. Next steps (see docs/BUILDING.md §Codespaces):"
 echo "  1. git clone https://github.com/xenosworks/xsdk \"\${XSDK_ROOT:-$HOME/xsdk}\""
-echo "  2. git -C \"\${XSDK_ROOT:-$HOME/xsdk}\" checkout ade2c81d914634834d77394c5d9f8c4575f395bc"
+echo "  2. git -C \"\${XSDK_ROOT:-$HOME/xsdk}\" checkout 9e6de98f6b5d737bce0fecd2864edae94bdd2637"
 echo "  3. PREFIX=\"\${XSDK_PREFIX:-$HOME/xsdk-gcc}\" WORK=\"\${XSDK_WORK:-$HOME/xsdk-gcc-work}\" JOBS=\$(nproc) bash \"\${XSDK_ROOT:-$HOME/xsdk}/tools/toolchain/build.sh\""
 echo "  4. make -C \"\${XSDK_ROOT:-$HOME/xsdk}\" -j\$(nproc) build/libxsdk.a build/host/libxsc.so"
 echo "  5. Configure/build probe or engine with -DCMAKE_TOOLCHAIN_FILE=\"\${XSDK_ROOT:-$HOME/xsdk}/cmake/xsdk.cmake\""

@@ -980,6 +980,9 @@ typedef struct {
     uint32_t blobOffset; // absolute file offset to PNG data
     uint32_t blobSize; // computed size of blob data
     uint8_t* blobData; // owned copy of PNG data
+    // Xbox 360 only: decompressed "fioq" stream cached so page evictions skip the BZip2 pass.
+    uint8_t* cachedQoiStream;
+    size_t cachedQoiStreamSize;
     char* externalPath;
 } Texture;
 

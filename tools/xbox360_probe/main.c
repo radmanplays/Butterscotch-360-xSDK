@@ -75,7 +75,8 @@ static void check_first_frame(uint32_t address, uint32_t width, uint32_t height)
 int main(void)
 {
 	xsdk_log_write("butterscotch-xbox360: probe start");
-	xsdk_log_write("butterscotch-xbox360: Butterscotch af7f70188d128815ca7ed8c52f9e93fb8d939d39, xSDK ade2c81d914634834d77394c5d9f8c4575f395bc");
+	// Keep in sync with src/xbox360/x360_platform.h and deps/xsdk.rev.
+	xsdk_log_write("butterscotch-xbox360: Butterscotch bef541a9b2dfb3240121ae79e95529473ff87c4f, xSDK 9e6de98f6b5d737bce0fecd2864edae94bdd2637");
 
 	const NTSTATUS splash = xsdk_splash_show(SPLASH_MS);
 	if (!NT_SUCCESS(splash))

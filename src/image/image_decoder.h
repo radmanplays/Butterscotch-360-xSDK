@@ -11,4 +11,13 @@
 // Caller is responsible for free()ing the returned buffer.
 uint8_t* ImageDecoder_decodeToRgba(const uint8_t* blob, size_t blobSize, bool gm2022_5, int* outW, int* outH);
 
+// Extended entry point used by the Xbox 360 renderer.
+// - zeroTransparentRgb forces RGB to zero wherever alpha is zero, avoiding Xenos sampling seams.
+// - When outQoiStream/outQoiStreamSize are non-null and the blob is BZip2+QOI, ownership of the
+//   decompressed "fioq" stream is transferred to the caller on success. The renderer caches it so
+//   evicting and reloading a page does not repeat the BZip2 pass. On failure both outputs are zero.
+uint8_t* ImageDecoder_decodeToRgbaEx(const uint8_t* blob, size_t blobSize, bool gm2022_5,
+                                      bool zeroTransparentRgb, uint8_t** outQoiStream,
+                                      size_t* outQoiStreamSize, int* outW, int* outH);
+
 #endif /* _BS_IMAGE_DECODER_H_ */
