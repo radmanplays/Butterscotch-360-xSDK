@@ -56,15 +56,21 @@ skips those cases otherwise.
 
 ## Verification limits
 
-Rendering and controller behavior were checked in Xenia Edge, not on a physical
-Xbox 360. Undertale, Deltarune and Pizza Tower boot far enough to write
+Maintainer verification was done in Xenia Edge; physical-console results below
+are user-reported and not independently verified here. On 2026-11-27 the user
+reported that Undertale runs fine on Xbox 360 hardware with only very small
+visual glitches, Deltarune runs but is buggy and still being worked on, and
+Pizza Tower is very slow/laggy with many visual bugs. No controlled fps figure
+has been measured for that report.
+
+Undertale, Deltarune and Pizza Tower boot far enough to write
 `butterscotch.log`. Deltarune reaches `PLACE_CHAPTER_SELECT_2x` and decodes a
 TXTR page through the fixed BZ2/QOI path; a clean Pizza Tower folder reached a
-76 KB log with repeated BZ2/QOI decodes, TXTR page loads and LRU evictions. The
-performance work reduces those repeated decodes but has not been measured as a
-new fps figure on hardware. Xenia Edge needs `allow_game_relative_writes = true`,
-a local `DC_LUT_AUTOFILL` patch and `postprocess_antialiasing` off. Root-window
-capture on this Xvfb/llvmpipe host can stay black while the guest log advances,
-so visible frame presentation and audible audio are not verified here. Deltarune
-and Pizza Tower still need a physical console retest; do not advertise hardware
-support for them on the basis of emulator runs.
+76 KB log with repeated BZ2/QOI decodes, TXTR page loads and LRU evictions. Real
+guest frames were captured from the Xenia Edge child window for Undertale and
+Deltarune. Xenia Edge needs `allow_game_relative_writes = true`, a local
+`DC_LUT_AUTOFILL` patch and `postprocess_antialiasing` off. Root-window capture
+on this Xvfb/llvmpipe host can stay black while the guest log advances, so
+audible audio and actual input effects remain unverified here. Do not advertise
+Deltarune or Pizza Tower as hardware-working: the user reports they still have
+significant bugs/performance problems.

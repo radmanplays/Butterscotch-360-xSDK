@@ -6,12 +6,13 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-27 (HEAD `fbcff01` plus the current hardening/performance work). Native
-AArch64 Xenia Edge, with local patches/config, boots Undertale, Deltarune and Pizza Tower; clean-folder
-Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU evictions. The current XEX SHA-256
-is `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. No corrected build has been
-verified on a physical console, and visible frames/audible audio remain unverified on this
-Xvfb/llvmpipe host.
+Last updated: 2026-11-27 (HEAD `0c775e0`). Native AArch64 Xenia Edge, with local patches/config,
+boots Undertale, Deltarune and Pizza Tower; clean-folder Deltarune/Pizza Tower runs exercise
+BZ2/QOI TXTR loads and LRU evictions. The current XEX SHA-256 is
+`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. Maintainer checks are in
+Xenia Edge; physical-console results on 2026-11-27 are user-reported and not independently
+verified here. Real Undertale and Deltarune frames were captured from the Xenia Edge child window;
+audible audio and actual input effects remain unverified on this Xvfb/llvmpipe host.
 
 ---
 
@@ -20,13 +21,27 @@ Xvfb/llvmpipe host.
 | Area | State |
 |---|---|
 | Build system (`PLATFORM=xbox360`) | full engine `.xex` cross-compiles reproducibly; current SHA-256 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04` |
-| Platform startup / display | emulator-launched in Xenia Edge with local config/patches at 1280x720; not console-tested |
-| Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale frames (room text, sprites and the letterboxed application surface) are drawn in Xenia Edge. Physical console rendering is still unverified |
+| Platform startup / display | emulator-launched in Xenia Edge with local config/patches at 1280x720; user reports console startup for all three test titles |
+| Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale/Deltarune frames are drawn in Xenia Edge. User reports Undertale has only very small visual glitches on console; Deltarune and Pizza Tower have significant visual bugs |
 | Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
 | Input | four-controller mapping plus controller→keyboard/mouse translation and rumble (D-033, D-034) compiled; key injection under software Vulkan could not be correlated to in-game state — **unverified** |
 | Game loading / VM | Undertale, Deltarune and Pizza Tower boot in Xenia Edge; Deltarune reaches `PLACE_CHAPTER_SELECT_2x`, and the chapter handoff now loads sibling `chapterN_windows/data.win` files through `game_change()` |
 | Video playback | MPEG-1 via vendored pl_mpeg (D-035) cross-compiled; not run; Undertale uses no video |
-| Physical console testing | no result for the corrected build; retest still required |
+| Physical console testing | **user-reported 2026-11-27**: Undertale runs fine with very small visual glitches; Deltarune runs but is buggy/under work; Pizza Tower is very slow/laggy with many visual bugs. No independent console verification by the maintainer |
+
+### 1.1 Physical-console reports (user-reported, 2026-11-27)
+
+The maintainer has no physical console and cannot independently confirm these results. The user
+reported:
+
+| Title | Console result |
+|---|---|
+| Undertale | Runs fine, with only very small visual glitches. |
+| Deltarune | Runs, but is too buggy and still being worked on. A blue triangular artifact is visible in the Xenia capture and is reported on hardware too; renderer A/B work ruled out POT address mode and local-UV wrapping, but the cause remains unresolved. |
+| Pizza Tower | Runs but is really slow/laggy and has many visual bugs. No controlled fps measurement was taken. |
+
+These are game-level reports, not per-feature certification. The per-feature rows below remain
+marked by what was independently observed in this workspace.
 
 ## 2. Engine and data
 
@@ -50,26 +65,27 @@ therefore applies, subject to the platform pieces below.
 ## 3. Renderer
 
 The renderer is cross-compiled into the engine `.xex` (Milestone 3). Every "implemented" row below
-is code-complete and compiles for PowerPC. Base rendering was observed in earlier Xenia Edge builds;
-rows with active emulator evidence say so, and nothing in this table has been verified on a physical
-console.
+is code-complete and compiles for PowerPC. Base rendering was observed in Xenia Edge and real frames
+were captured; rows with active emulator evidence say so. Nothing in this table has been
+independently verified by the maintainer on a physical console; the game-level console reports are
+in §1.1.
 
 | Feature | Status | Milestone |
 |---|---|---|
-| Clear / present | implemented; not console-tested | 3 |
-| Textured quad | implemented; not console-tested | 3 |
-| Texture page upload and sampling | implemented; not console-tested | 3 |
-| Point/linear filtering | implemented; not console-tested | 3 |
-| Sprite draw, origin, scale, rotation | implemented; not console-tested | 4 |
-| Partial sprite draw | implemented; not console-tested | 4 |
-| Sprite colours (four-corner tint) | implemented; not console-tested | 4 |
+| Clear / present | implemented; not independently console-tested by the maintainer | 3 |
+| Textured quad | implemented; not independently console-tested by the maintainer | 3 |
+| Texture page upload and sampling | implemented; not independently console-tested by the maintainer | 3 |
+| Point/linear filtering | implemented; not independently console-tested by the maintainer | 3 |
+| Sprite draw, origin, scale, rotation | implemented; not independently console-tested by the maintainer | 4 |
+| Partial sprite draw | implemented; not independently console-tested by the maintainer | 4 |
+| Sprite colours (four-corner tint) | implemented; not independently console-tested by the maintainer | 4 |
 | Nine-slice sprites | implemented via `drawSpritePart` defaults | 4 |
 | Tiles and tilemaps | implemented via `drawSpritePart` defaults | 4 |
 | Room backgrounds | implemented (same path) | 4 |
 | Fonts and text | implemented through the game font pipeline (D-024) | 4 |
-| Blending modes and alpha | implemented; not console-tested | 4 |
+| Blending modes and alpha | implemented; not independently console-tested by the maintainer | 4 |
 | Alpha test | implemented in the fragment shader | 4 |
-| Colour write mask | implemented; not console-tested | 4 |
+| Colour write mask | implemented; not independently console-tested by the maintainer | 4 |
 | Primitives (points/lines/triangles) | implemented, textured handles resolved, legacy UVs remapped (D-026) | 4 |
 | Vertex buffers (`drawVertexBuffer`) | implemented (D-026) | 4 |
 | Surfaces (create/use/free/resize) | implemented as eDRAM regions above the host framebuffer (D-025) | 4 |
@@ -78,7 +94,7 @@ console.
 | `drawSurface` / `surfaceCopy` | implemented (D-025) | 4 |
 | `draw_surface(application_surface)` | implemented: `application_surface` is a real sampleable surface (D-029); warns only on the eDRAM fallback | 4 |
 | User-surface render target | bound to its eDRAM region; refused (returns false) and logs once only when no region fits | 4 |
-| Viewports, scissor, cameras | implemented; not console-tested | 4 |
+| Viewports, scissor, cameras | implemented; not independently console-tested by the maintainer | 4 |
 | GUI layer | implemented; letterboxed into the port as GLCommon_beginGUI does (D-029); cross-compiled, unrun | 4 |
 | Depth state / 3D | depth test/write/cull implemented; **depth/stencil surfaces not implemented** (a surface shares one depth region with every other; depth testing is reachable only via the legacy `d3d_*` layer) and logged; the shared depth is cleared each frame by the present resolve | 4 |
 | GameMaker shaders | supported for the subset the pinned xsc compiles: `tools/xbox360/gm_shaders.py` compiles a user's `data.win` SHDR into a `data.x360shaders` sidecar the renderer loads; a shader the tool skipped is dropped at draw time, never silently replaced (D-027) | 4 |
@@ -93,8 +109,8 @@ console.
 | Case | Status |
 |---|---|
 | Present chain (eDRAM resolve to front buffer, vblank pacing) | implemented in `platform.c`; emulator-verified in Xenia Edge |
-| 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it in Xenia Edge; not console-tested |
-| 4:3 letterboxing (xSDK behaviour) | handled by xSDK; not console-tested |
+| 1280x720 on 16:9 | platform reports 1280x720; renderer draws to it in Xenia Edge; per-feature console behavior not independently verified |
+| 4:3 letterboxing (xSDK behaviour) | handled by xSDK; per-feature console behavior not independently verified |
 | Game logical resolutions other than 1280x720 | host room views are letterboxed/centred in pixel space; a real application surface is created lazily only when the title requests it and is letterbox-blitted to the 1280x720 host (D-029) |
 | GUI positioning under scaling | GUI layer implemented (mirrors GL projection); cross-compiled but unrun |
 | Resolution changes | none (xSDK exposes 720p only) |
@@ -128,10 +144,10 @@ an emulator or console.
 | Feature | Status | Notes |
 |---|---|---|
 | Buttons, sticks, triggers | implemented; gamepad detection observed in Xenia Edge; effects not verified | `XamInputGetState` mapping in `src/xbox360/x360_input.c` |
-| Rumble | implemented; not console-tested | `gamepad_set_vibration` (new GML builtin) records per-controller motor strengths; the platform pushes them through `XamInputSetState` when they change (D-034). A backend without rumble logs once that the request is recorded but no controller will vibrate |
-| Four controllers | implemented; not console-tested | slots 0–3 map to XAM users 0–3 |
+| Rumble | implemented; not independently console-tested by the maintainer | `gamepad_set_vibration` (new GML builtin) records per-controller motor strengths; the platform pushes them through `XamInputSetState` when they change (D-034). A backend without rumble logs once that the request is recorded but no controller will vibrate |
+| Four controllers | implemented; not independently console-tested by the maintainer | slots 0–3 map to XAM users 0–3 |
 | Controller → keyboard | implemented, on by default for every title | controller 1 is translated into GML key events so titles that read `keyboard_check*` respond. Gamepad-API detection only logs and never disables it. `{"keyboardMapping": false}` in `CONFIG.JSN` disables it; per-button overrides and the startup log remain (D-033). Effects not verified |
-| Controller → mouse | implemented; not console-tested | opt-in through `CONFIG.JSN` (`mouseMapping`): the right stick moves the cursor, RT/LT/RB/LB drive the buttons and wheel. Off by default because inventing clicks changes how a title behaves (D-033) |
+| Controller → mouse | implemented; not independently console-tested by the maintainer | opt-in through `CONFIG.JSN` (`mouseMapping`): the right stick moves the cursor, RT/LT/RB/LB drive the buttons and wheel. Off by default because inventing clicks changes how a title behaves (D-033) |
 | Keyboard / mouse hardware | unsupported | the console has none and xSDK exposes none; the port only fabricates input through the explicit mapping above, and never otherwise |
 | Chatpad, wheel, guitar | unsupported | xSDK lacks capabilities query |
 
@@ -194,7 +210,7 @@ an emulator or console.
 - The application surface is a real surface letterbox-blitted to the host (D-029), so a game whose
   room is smaller than 1280x720 fills the screen. The blit's orientation is corrected for Xenos's
   Y-up clip space and verified in Xenia Edge; letterbox geometry and physical-console rendering are
-  still unverified.
+  not independently verified by the maintainer.
 - Audio is a whole-asset mixer for ordinary sounds: a very large music track is decoded to PCM in
   full at first play. `audio_create_stream` is implemented with a per-voice incremental decoder and
   a bounded window (D-030), decoded on the feeder thread; the target title's embedded `AUDO` music
@@ -241,11 +257,14 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-19 | MPEG-1 video backend syntax check | the same flags plus `-isystem vendor/pl_mpeg`, on `src/video/mpeg1/mpeg1_video.c` | **success** after adding `(void) decoder;` to the empty `quit`; pl_mpeg itself compiles clean under `-Wall -Wextra -Wvla` |
 | 2026-11-19 | Clean reproducible engine build (input mapping, rumble, MPEG-1 video) | `rm -rf <workspace>/engine-video` then the exact configure/build in `PORTING_STATUS.md` §5.15 | **success**, 104/104 targets, no warnings; `butterscotch.xex` sha256 `6a0f071a…` (3,485,696 B), `butterscotch` ELF 5,423,288 B sha256 `92f2f569…`; a second clean build (`engine-video-b`) is byte-identical; `xenia_scan` still reports the same 694 skipped instructions (no new Xenia gaps) |
 | 2026-11-19 | `gm_video.sh` | `sh -n tools/xbox360/gm_video.sh` | **success** (syntax). It shells out to ffmpeg, which is not installed here, so a real transcode is not exercised in this environment |
+| 2026-11-27 | Real guest frame capture | Xenia Edge child-window capture with dialog dismissed and `postprocess_antialiasing` off | Undertale and Deltarune frames captured from the Xbox 360 renderer; saved as `undertale-x360.png` and `deltarune-x360.png` in the workspace |
+| 2026-11-27 | Physical console reports | user test on Xbox 360 hardware | Undertale runs fine with very small visual glitches; Deltarune runs but is buggy/under work; Pizza Tower is very slow/laggy with many visual bugs. User-reported, not independently verified here |
 
 ## 9. Regression targets
 
 When hardware or a working emulator is available, the following are the minimum
-regression set. None has run yet.
+regression set. Boot/room checks have run in Xenia Edge and the user has run the three games on
+hardware, but the full checklist (save, 30-minute stability, audio, scaling) has not been completed.
 
 1. Undertale 1.08: boot, title screen, first room, save, room transition, 30-minute run.
 2. DELTARUNE data: parser load and one room (parser regression only).

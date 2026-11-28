@@ -1,20 +1,24 @@
 # Porting Status
 
-**Last updated:** 2026-11-27 (HEAD `fbcff01` plus the current working-tree hardening/performance
-changes). The full engine cross-compiles reproducibly to SHA-256
+**Last updated:** 2026-11-27 (HEAD `0c775e0`, including the hardening/performance work). The full
+engine cross-compiles reproducibly to SHA-256
 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. Native AArch64 Xenia Edge,
 with local configuration and patches, boots Undertale, Deltarune and Pizza Tower; clean-folder
-Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU page evictions. No corrected build
-has been retested on physical Xbox 360 hardware, and audible audio, actual input effects and
-visible frames on this Xvfb/llvmpipe host remain unverified.
+Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU page evictions. Real Undertale and
+Deltarune frames were captured from the Xenia Edge child window. On physical hardware the user
+reports Undertale runs fine with very small visual glitches, Deltarune runs but is buggy/under
+work, and Pizza Tower is very slow/laggy with many visual bugs; these console results are
+user-reported, not independently verified here. Audible audio and actual input effects remain
+unverified on this host.
 **Branch:** `xbox360`
 **Current milestone:** 5 — runtime verification and hardening. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
 reproducibly (SHA-256 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`). On a
 native AArch64 Xenia Edge build it loads Undertale, Deltarune and Pizza Tower; Deltarune reaches
 `PLACE_CHAPTER_SELECT_2x` and the chapter `game_change()` handoff now reports Windows to the VM so
-sibling `chapterN_windows/data.win` files load. Audible audio, input effects and physical-console
-rendering remain unverified (sections 6–7; see `TESTING.md`).
+sibling `chapterN_windows/data.win` files load. Undertale and Deltarune frames were captured in
+Xenia Edge. Console results are user-reported as described above; audible audio and input effects
+are not independently verified (sections 6–7; see `TESTING.md`).
 
 ---
 
@@ -633,19 +637,26 @@ after `-ffast-math` on the compile line.
 
 ## 6. Blockers
 
-1. No physical console retest exists for the corrected build, Deltarune or Pizza Tower.
-2. Xenia Edge is only smoke evidence here and requires local config/patches plus
-   `postprocess_antialiasing` off; root-window capture can be black while the guest advances.
-3. Audible audio, actual input effects and current visible-frame presentation remain unverified.
-4. Release state is READY pending the repository PRIVATE-to-public flip.
+1. Physical-console results are user-reported only; the maintainer has not independently retested
+   the corrected build. The user reports Deltarune is buggy and Pizza Tower is very slow/laggy with
+   many visual bugs, so neither is ready to advertise as hardware-working.
+2. Xenia Edge is smoke/capture evidence here and requires local config/patches plus
+   `postprocess_antialiasing` off; root-window capture can be black while the guest advances, but
+   child-window capture works after dismissing the Xenia profile dialog.
+3. Audible audio and actual input effects remain unverified.
+4. A blue triangular artifact in the Deltarune chapter-selector capture is reported on hardware too.
+   POT wrap and local-UV `fract()` A/B builds leave it unchanged, so its source remains unresolved.
+5. Release state is READY pending the repository PRIVATE-to-public flip.
 
 ## 7. Next actions (in order)
 
-1. Retest the current XEX on physical Xbox 360 hardware, especially Deltarune chapter handoff and
-   Pizza Tower's BZ2/TXTR page-cache behavior.
-2. Verify audible audio and real button/stick effects on a usable emulator or console.
-3. Optionally capture an in-game screenshot on a host whose frame capture is known to work.
-4. Update these docs with the results, then flip the repository public if desired.
+1. Diagnose the Deltarune blue triangle from the game-side draw state or texture content (the
+   renderer A/B work ruled out POT addressing and local-UV wrapping), and fix the other reported
+   console visual bugs.
+2. Optimize Pizza Tower's console performance and re-measure with a controlled fps test.
+3. Verify Deltarune's chapter handoff with an in-game click and confirm the second `data.win` loads.
+4. Verify audible audio and real button/stick effects on a usable emulator or console.
+5. Update these docs with the results, then flip the repository public if desired.
 
 ## 8. Build and test commands (canonical)
 

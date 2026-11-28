@@ -751,8 +751,9 @@ causing repeated decode/upload cycles. Dynamic pages remain non-evictable and no
 The reserve change and stream cache remove most of that work on both console and emulator; the
 exact-length allocation and fused transparent-RGB zeroing remove large unnecessary memory passes.
 Verbose per-page/decode logs are compile-time opt-in on the console because xSDK writes each line
-synchronously. No new fps number has been measured on physical hardware, so this is a code-level
-improvement, not a claimed console benchmark.
+synchronously. No controlled fps number has been measured by the maintainer, and the user reports
+Pizza Tower is still very slow/laggy on console, so this is a code-level improvement, not a claimed
+console benchmark.
 
 ## D-037 — Multi-WAD titles report Windows to the VM and normalize `game_change()` paths
 
@@ -770,4 +771,5 @@ game-argument array is allocated separately instead of aliasing and growing the 
 **Why:** Without this change the chapter selector reached `PLACE_CHAPTER_SELECT_2x` but could never
 load `chapterN_windows/data.win`. The fix is minimal and keeps the WAD's own Windows handoff logic
 instead of adding a game-specific patch. Path construction was verified with a standalone path test;
-an in-game chapter click on physical hardware has not yet been performed.
+an in-game chapter click has not been performed by the maintainer, and the user reports Deltarune is
+still buggy on hardware.

@@ -1,8 +1,9 @@
 # Testing the Xbox 360 Port
 
 This is the ordered test plan for the Xbox 360 port, and the record of how far it has actually
-been verified. **A build that compiles is not a tested build.** Everything below the "currently
-verified" line still has to be run on hardware or a working emulator.
+been verified. **A build that compiles is not a tested build.** Maintainer checks are in Xenia Edge;
+hardware results in this file are user-reported unless explicitly said to be independently
+verified.
 
 ## Verification levels
 
@@ -26,15 +27,16 @@ Each level is a real, observable step. A claim must name the highest level it re
 | cross-compiled | **yes** — engine `.xex`, byte-identical on a clean rebuild |
 | packaged | **yes** — `tools/xbox360/package.sh` produces `.xex` + launcher + README |
 | emulator launched | **yes** — native AArch64 Xenia Edge, guest reaches `data.win` load and xSDK display open |
-| title menu reached | **partly** — first room loads and the main loop runs, including a room transition and texture-page uploads (Undertale has no separate title screen) |
-| gameplay reached | **yes (emulator only)** — room 0 → room 1 transition, instances run, ~2000 guest frames observed |
+| title menu reached | **partly** — first room loads and the main loop runs, including a room transition and texture-page uploads (Undertale has no separate title screen); Deltarune reaches `PLACE_CHAPTER_SELECT_2x` |
+| gameplay reached | **yes (emulator only)** — room 0 → room 1 transition, instances run, ~2000 guest frames observed; user reports all three games run on hardware |
 | input tested | **no** — key injection could not be correlated with in-game state under software Vulkan |
 | audio tested | **no** — mixer starts in one emulator run, but audible output cannot be validated headlessly |
-| console tested | **no** |
+| console tested | **user-reported** — Undertale runs fine with very small visual glitches; Deltarune runs but is buggy/under work; Pizza Tower is very slow/laggy with many visual bugs. Not independently verified here |
 
-The port is **runtime-verified in an emulator up to the main loop**, but not on hardware, and
-rendering, audio, and input remain visually/audibly unverified. See §"Emulator verification
-(2026-11-20)" below and `COMPATIBILITY.md` §1.
+The port is **runtime-verified in an emulator up to the main loop**, with real Undertale and
+Deltarune frames captured from Xenia Edge. Audible audio and actual input effects remain
+visually/audibly unverified. See §"Emulator verification (2026-11-20)", §"2026-11-27: guest frame
+capture and console reports" below, and `COMPATIBILITY.md` §1.1.
 
 ## What you need
 
@@ -103,7 +105,7 @@ Shader translation succeeded for four guest shader permutations; Xenia reported 
 swapchain and the guest dispatch loop ran ~2000 frames. **Audible audio and input mapping remain
 unverified** because the host has no audio device and input injection could not be correlated to
 game state. Visual output has since been checked in Xenia Edge (see the next section); physical
-console rendering of this build is still unverified.
+console rendering is user-reported as described below, not independently verified here.
 
 ## Black-screen diagnosis and fix (2026-11-20)
 
@@ -368,11 +370,11 @@ single screenshot, changed the picture:
 Xenia's `GuestScheduler: no guest frame presented in 2000 watchdog ticks`
 warning appears during slow software-rendered start-up and is not fatal; the
 guest keeps making progress afterwards. Under this Xvfb + llvmpipe host,
-Xenia's root-window capture is black even while the guest log advances, so a
-blank screenshot alone is not evidence of a stall. **The three games now boot
-in Xenia Edge**, but visible frame presentation and audible audio remain
-unverified on this host, and a physical-console retest is still required for
-Deltarune and Pizza Tower.
+Xenia's root-window capture can be black even while the guest log advances, so
+a blank root capture alone is not evidence of a stall; child-window capture
+works after the Xenia profile dialog is dismissed (see the 2026-11-27 capture
+section). **The three games now boot in Xenia Edge.** Audible audio and input
+effects remain unverified here; physical-console results are user-reported.
 
 ## 2026-11-27: performance and multi-`data.win` fixes
 
@@ -388,7 +390,9 @@ alpha 0 is zeroed inside QOI decode instead of in a second full-page pass, and p
 info logs are compile-time opt-in on the console (`X360_VERBOSE_PAGE_LOGS`,
 `X360_VERBOSE_TEXTURE_DECODE_LOGS`) because xSDK writes each line synchronously. No draw order,
 texture format or cache-eviction safety property was changed. These are real-console improvements,
-not Xenia-only workarounds; no new fps number has been measured on hardware.
+not Xenia-only workarounds; no controlled fps number has been measured on hardware. The user
+reports Pizza Tower is still very slow/laggy on console, so no improvement is claimed from these
+changes.
 
 ### Deltarune chapter handoff
 
@@ -408,5 +412,46 @@ game:/chapter1_windows/data.win + /../ + data.win -> game:/data.win
 game:/chapter1_windows/data.win + /../chapter2_windows + data.win -> game:/chapter2_windows/data.win
 ```
 
-The chapter handoff has been reasoned about and path-tested, but not yet driven through an
-in-game click on hardware.
+The chapter handoff has been reasoned about and path-tested; it has not been driven through an
+in-game click by the maintainer. The user reports Deltarune runs on hardware but is buggy and still
+being worked on.
+
+## 2026-11-27: guest frame capture and console reports
+
+Real guest frames were captured from the Xenia Edge **child** window (the "No Profiles Found"
+dialog was dismissed first; `postprocess_antialiasing` stayed off). Root-window capture on this
+Xvfb/llvmpipe host can remain black while the guest advances, so it is not used as evidence here.
+
+| Capture | Guest state | File |
+|---|---|---|
+| Undertale | `room_introstory` after room 0 → room 1 | `undertale-x360.png` |
+| Deltarune | `PLACE_CHAPTER_SELECT_2x`, chapter selector | `deltarune-x360.png` |
+
+Both captures come from the final XEX SHA-256
+`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. They are Xenia Edge evidence,
+not physical-console captures, and are workspace artifacts rather than repository files.
+
+The Deltarune capture contains a blue triangular wedge: 7,160 blue-dominant pixels with bounding
+box x=1120..1278, y=271..359 in the 1280×653 child-window image, growing from a 2-pixel edge at
+y=271 to 159 pixels at y=359. The same room captured with the Linux/GL renderer
+(`delshot.1200.0.png`, 640×480) has no blue-dominant pixels. The user reports seeing the blue
+triangle on physical hardware too, so it is not treated as a Xenia-only artifact.
+
+Two controlled A/B XEX builds were captured: one changed `x360ApplySampler()` from unconditional
+clamp to GL-matching wrap for POT pages, and one applied GL's `fract()` to `primLocalUV` before
+transforming local texture coordinates. Both produced the identical 7,160-pixel wedge at the
+identical bounding box, so POT address mode and local-UV wrapping are not the cause. Temporary
+renderer instrumentation found no separate blue-coloured triangle primitive or vertex-buffer draw
+in that screen region; nearby draws are ordinary white-tinted page-1 quads whose alpha ramps up
+over successive frames, so the blue is likely texture content or an unreproduced state-dependent
+draw rather than a sampled-addressing seam. The exact source remains unresolved.
+
+### User-reported physical console results (2026-11-27)
+
+Not independently verified by the maintainer.
+
+| Title | Result |
+|---|---|
+| Undertale | Runs fine, with only very small visual glitches. |
+| Deltarune | Runs, but is too buggy and still being worked on; blue triangle also reported on hardware. |
+| Pizza Tower | Really slow/laggy, with many visual bugs. No controlled fps figure was measured. |

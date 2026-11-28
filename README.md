@@ -182,28 +182,31 @@ It uses no Microsoft tooling and no leaked SDK material. The upstream VM, parser
 kept unmodified; the platform layer, renderer and audio backend live in `src/xbox360/` and
 `src/audio/xbox360/`.
 
-**Status — emulator-launched, not hardware-verified.** The engine cross-compiles to a valid `.xex`
-(two clean builds are byte-identical, SHA-256
+**Status — emulator-verified here; console results are user-reported.** The engine cross-compiles
+to a valid `.xex` (two clean builds are byte-identical, SHA-256
 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`). Native AArch64 Xenia Edge,
 with local configuration and patches, boots Undertale, Deltarune and Pizza Tower; clean-folder
-Deltarune/Pizza Tower runs exercise the BZ2/QOI TXTR path and LRU page evictions. No corrected
-build has been retested on physical Xbox 360 hardware, and audible audio, actual input effects and
-visible frames on this Xvfb/llvmpipe host remain unverified. See `docs/TESTING.md` for the
-verification levels and `docs/COMPATIBILITY.md` for what is implemented.
+Deltarune/Pizza Tower runs exercise the BZ2/QOI TXTR path and LRU page evictions. Real guest frames
+were captured from the Xenia Edge child window for Undertale and Deltarune. The user reports that
+Undertale runs fine on physical Xbox 360 hardware with only very small visual glitches, Deltarune
+runs but is still buggy and under work, and Pizza Tower is very slow/laggy with many visual bugs;
+these console results are user-reported, not independently verified here. Audible audio and actual
+input effects remain unverified on this host. See `docs/TESTING.md` for verification levels and
+`docs/COMPATIBILITY.md` for what is implemented.
 
 | Area | State |
 |---|---|
-| Platform startup / display (720p) | implemented; emulator-launched; not console-tested |
-| Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI); real Undertale frames were captured in an earlier Xenia Edge build; not console-tested |
-| Application surface | created lazily only when a title requests it; host room views are letterboxed/centred; not console-tested |
-| Text/fonts | implemented through the game font pipeline (D-024); not console-tested |
-| Surfaces / render targets | implemented as eDRAM regions above the host framebuffer (D-025); not console-tested |
-| `sprite_create_from_surface` | implemented; not console-tested |
+| Platform startup / display (720p) | implemented; emulator-launched; user reports console startup for all three test titles |
+| Xenos renderer | implemented (sprites, tiles, texturing, blending, alpha test, depth, views, GUI); real Undertale and Deltarune frames captured in Xenia Edge; user reports minor Undertale glitches and more serious Deltarune/Pizza Tower visual bugs on console |
+| Application surface | created lazily only when a title requests it; host room views are letterboxed/centred; per-feature console behavior not independently verified |
+| Text/fonts | implemented through the game font pipeline (D-024); per-feature console behavior not independently verified |
+| Surfaces / render targets | implemented as eDRAM regions above the host framebuffer (D-025); per-feature console behavior not independently verified |
+| `sprite_create_from_surface` | implemented; per-feature console behavior not independently verified |
 | GML shaders | compiled offline into `data.x360shaders`; a shader the tool skipped drops its draw; multi-sampler shaders (`texture_set_stage`) supported |
-| `draw_vertex_buffer`, textured primitives | implemented (D-026); not console-tested |
+| `draw_vertex_buffer`, textured primitives | implemented (D-026); per-feature console behavior not independently verified |
 | Fog | state is stored and sent to GameMaker shaders; the hand-assembled default vertex shader has no fog factor |
 | Audio | real mixer (Ogg Vorbis + WAV, resampling, 32 voices, feeder thread); mixer start logged in Xenia Edge, audible output unverified |
-| Audio streaming (`audio_create_stream`) | implemented with a per-voice incremental decoder (D-030); not console-tested |
+| Audio streaming (`audio_create_stream`) | implemented with a per-voice incremental decoder (D-030); audible/streaming behavior not independently verified |
 | Input | four controllers mapped, keyboard emulation on by default for every title, mouse opt-in, rumble implemented; gamepad API detection only logs; in-game effects not verified |
 | Unimplemented GML functions | logged once per call site to `<title>.log` (D-031) |
 | Depth/stencil surfaces, full-screen surfaces as render targets | unsupported; logged (D-029) |
@@ -297,7 +300,13 @@ the rumble motors.
 - `xenia_scan` reports 698 skipped instructions; this is a Xenia limitation, not a port defect
   (see `docs/DECISIONS.md` D-022).
 - Deltarune and Pizza Tower boot in Xenia Edge from clean folders and exercise BZ2/QOI TXTR loads
-  and LRU evictions; they still need physical-console retesting.
+  and LRU evictions. On physical hardware the user reports Deltarune runs but is buggy and still
+  being worked on, and Pizza Tower is very slow/laggy with many visual bugs; no controlled fps
+  number has been measured here.
+- A blue triangular patch is visible in the Deltarune chapter-selector capture and is reported to
+  occur on physical hardware too. Controlled Xenia A/B builds that switched POT pages to wrap
+  addressing and applied GL-style local-UV `fract()` left the patch unchanged, so neither is its
+  cause; the exact source is still unresolved.
 - The default shader has no fog factor; fog state is still supplied to GameMaker shaders.
 - Video is **MPEG-1 only**: the console has no H.264/WMV decoder, so a title's own video must be
   transcoded with `tools/xbox360/gm_video.sh`. A non-MPEG-1 file with no `.mpg`/`.mpeg` sibling logs
