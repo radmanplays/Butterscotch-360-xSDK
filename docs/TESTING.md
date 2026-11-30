@@ -427,24 +427,34 @@ Xvfb/llvmpipe host can remain black while the guest advances, so it is not used 
 | Undertale | `room_introstory` after room 0 → room 1 | `undertale-x360.png` |
 | Deltarune | `PLACE_CHAPTER_SELECT_2x`, chapter selector | `deltarune-x360.png` |
 
-Both captures come from the final XEX SHA-256
+The earlier captures came from XEX SHA-256
 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. They are Xenia Edge evidence,
-not physical-console captures, and are workspace artifacts rather than repository files.
-
-The Deltarune capture contains a blue triangular wedge: 7,160 blue-dominant pixels with bounding
+not physical-console captures, and are workspace artifacts rather than repository files. That build's
+Deltarune capture contained a blue triangular wedge: 7,160 blue-dominant pixels with bounding
 box x=1120..1278, y=271..359 in the 1280×653 child-window image, growing from a 2-pixel edge at
 y=271 to 159 pixels at y=359. The same room captured with the Linux/GL renderer
-(`delshot.1200.0.png`, 640×480) has no blue-dominant pixels. The user reports seeing the blue
-triangle on physical hardware too, so it is not treated as a Xenia-only artifact.
+(`delshot.1200.0.png`, 640×480) had no blue-dominant pixels. The user reported seeing the blue
+triangle on physical hardware too, so it was not treated as a Xenia-only artifact.
 
-Two controlled A/B XEX builds were captured: one changed `x360ApplySampler()` from unconditional
-clamp to GL-matching wrap for POT pages, and one applied GL's `fract()` to `primLocalUV` before
-transforming local texture coordinates. Both produced the identical 7,160-pixel wedge at the
-identical bounding box, so POT address mode and local-UV wrapping are not the cause. Temporary
-renderer instrumentation found no separate blue-coloured triangle primitive or vertex-buffer draw
-in that screen region; nearby draws are ordinary white-tinted page-1 quads whose alpha ramps up
-over successive frames, so the blue is likely texture content or an unreproduced state-dependent
-draw rather than a sampled-addressing seam. The exact source remains unresolved.
+Two controlled A/B XEX builds changed `x360ApplySampler()` from unconditional clamp to GL-matching
+wrap for POT pages, and applied GL's `fract()` to `primLocalUV` before transforming local texture
+coordinates. Both produced the identical 7,160-pixel wedge at the identical bounding box, so POT
+address mode and local-UV wrapping are not the cause. Temporary renderer instrumentation found no
+separate blue-coloured triangle primitive or vertex-buffer draw in that screen region; nearby draws
+were ordinary white-tinted page-1 quads whose alpha ramps up over successive frames.
+
+Removing the redundant frame-start full-screen black clear from `x360BeginFrame()` resolved the
+wedge in Xenia Edge. Every present already resolves eDRAM back to `X360_EDRAM_CLEAR_ARGB`, so the
+draw was repeated work; it is now issued only for the first frame. The current clean Release XEX is
+SHA-256 `9688866f5ce205ddbbee37c584928d777b830ee0dec2fd8ad1d1b906a2ed6d9e`. Child-window captures
+at 12 s, 20 s and 40 s after the main loop (`final-deltarune-12s.png`, `final-deltarune-20s.png`,
+`final-deltarune-40s.png` in the workspace) contain zero blue-dominant pixels. `final-undertale-12s.png`
+confirms Undertale still renders with the same build. These are Xenia Edge results; the user has not
+rechecked hardware since this change.
+
+A fixed 30-second Xenia Edge measurement with a lightweight frame counter (removed from the final
+build) advanced 120 frames before the change and 240 frames after it, i.e. about 4 fps to 8 fps
+under software Vulkan. This is an emulator-only measurement, not a physical-console benchmark.
 
 ### User-reported physical console results (2026-11-27)
 
@@ -455,3 +465,6 @@ Not independently verified by the maintainer.
 | Undertale | Runs fine, with only very small visual glitches. |
 | Deltarune | Runs, but is too buggy and still being worked on; blue triangle also reported on hardware. |
 | Pizza Tower | Really slow/laggy, with many visual bugs. No controlled fps figure was measured. |
+
+The user's Deltarune report predates the frame-start clear removal; physical-console verification of
+the wedge fix is still pending.

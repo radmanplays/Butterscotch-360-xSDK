@@ -22,7 +22,7 @@ audible audio and actual input effects remain unverified on this Xvfb/llvmpipe h
 |---|---|
 | Build system (`PLATFORM=xbox360`) | full engine `.xex` cross-compiles reproducibly; current SHA-256 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04` |
 | Platform startup / display | emulator-launched in Xenia Edge with local config/patches at 1280x720; user reports console startup for all three test titles |
-| Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale/Deltarune frames are drawn in Xenia Edge. User reports Undertale has only very small visual glitches on console; Deltarune and Pizza Tower have significant visual bugs |
+| Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale/Deltarune frames are drawn in Xenia Edge. The earlier Deltarune blue wedge is gone in current Xenia captures after removing a redundant frame-start clear; a controlled Xenia A/B measured 120 → 240 frames in a fixed 30 s window. User reports Undertale has only very small visual glitches on console; Deltarune and Pizza Tower have significant visual bugs; hardware recheck of the wedge fix is pending |
 | Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
 | Input | four-controller mapping plus controller→keyboard/mouse translation and rumble (D-033, D-034) compiled; key injection under software Vulkan could not be correlated to in-game state — **unverified** |
 | Game loading / VM | Undertale, Deltarune and Pizza Tower boot in Xenia Edge; Deltarune reaches `PLACE_CHAPTER_SELECT_2x`, and the chapter handoff now loads sibling `chapterN_windows/data.win` files through `game_change()` |
@@ -37,8 +37,12 @@ reported:
 | Title | Console result |
 |---|---|
 | Undertale | Runs fine, with only very small visual glitches. |
-| Deltarune | Runs, but is too buggy and still being worked on. A blue triangular artifact is visible in the Xenia capture and is reported on hardware too; renderer A/B work ruled out POT address mode and local-UV wrapping, but the cause remains unresolved. |
+| Deltarune | Runs, but is too buggy and still being worked on. A blue triangular artifact was visible in earlier Xenia captures and was reported on hardware too; it is gone in current Xenia captures after removing the redundant frame-start clear, but has not been rechecked on hardware. |
 | Pizza Tower | Runs but is really slow/laggy and has many visual bugs. No controlled fps measurement was taken. |
+
+The only controlled frame-count measurement so far is Xenia Edge software Vulkan, not hardware: a
+fixed 30-second Deltarune window advanced 120 frames before the frame-start clear removal and 240
+frames after it. No controlled Pizza Tower figure exists yet.
 
 These are game-level reports, not per-feature certification. The per-feature rows below remain
 marked by what was independently observed in this workspace.
@@ -259,6 +263,7 @@ Append-only. Every entry states the exact command and the real result.
 | 2026-11-19 | `gm_video.sh` | `sh -n tools/xbox360/gm_video.sh` | **success** (syntax). It shells out to ffmpeg, which is not installed here, so a real transcode is not exercised in this environment |
 | 2026-11-27 | Real guest frame capture | Xenia Edge child-window capture with dialog dismissed and `postprocess_antialiasing` off | Undertale and Deltarune frames captured from the Xbox 360 renderer; saved as `undertale-x360.png` and `deltarune-x360.png` in the workspace |
 | 2026-11-27 | Physical console reports | user test on Xbox 360 hardware | Undertale runs fine with very small visual glitches; Deltarune runs but is buggy/under work; Pizza Tower is very slow/laggy with many visual bugs. User-reported, not independently verified here |
+| 2026-11-30 | Deltarune wedge/fps A/B | Xenia Edge child-window capture and 30 s frame counter | Removing the redundant frame-start full-screen clear eliminated the blue wedge at 12 s, 20 s and 40 s capture points and advanced 240 frames vs 120 frames in a fixed 30 s window. Xenia-only; hardware recheck pending |
 
 ## 9. Regression targets
 

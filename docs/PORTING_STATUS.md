@@ -1,8 +1,8 @@
 # Porting Status
 
-**Last updated:** 2026-11-27 (HEAD `0c775e0`, including the hardening/performance work). The full
-engine cross-compiles reproducibly to SHA-256
-`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. Native AArch64 Xenia Edge,
+**Last updated:** 2026-11-30 (including removal of the redundant frame-start clear). A clean Release
+build of the full engine produces SHA-256
+`9688866f5ce205ddbbee37c584928d777b830ee0dec2fd8ad1d1b906a2ed6d9e`. Native AArch64 Xenia Edge,
 with local configuration and patches, boots Undertale, Deltarune and Pizza Tower; clean-folder
 Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU page evictions. Real Undertale and
 Deltarune frames were captured from the Xenia Edge child window. On physical hardware the user
@@ -13,7 +13,7 @@ unverified on this host.
 **Branch:** `xbox360`
 **Current milestone:** 5 — runtime verification and hardening. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-reproducibly (SHA-256 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`). On a
+(SHA-256 `9688866f5ce205ddbbee37c584928d777b830ee0dec2fd8ad1d1b906a2ed6d9e`). On a
 native AArch64 Xenia Edge build it loads Undertale, Deltarune and Pizza Tower; Deltarune reaches
 `PLACE_CHAPTER_SELECT_2x` and the chapter `game_change()` handoff now reports Windows to the VM so
 sibling `chapterN_windows/data.win` files load. Undertale and Deltarune frames were captured in
@@ -644,16 +644,18 @@ after `-ffast-math` on the compile line.
    `postprocess_antialiasing` off; root-window capture can be black while the guest advances, but
    child-window capture works after dismissing the Xenia profile dialog.
 3. Audible audio and actual input effects remain unverified.
-4. A blue triangular artifact in the Deltarune chapter-selector capture is reported on hardware too.
-   POT wrap and local-UV `fract()` A/B builds leave it unchanged, so its source remains unresolved.
+4. The blue triangular artifact in earlier Deltarune chapter-selector captures is gone in Xenia Edge
+   after removing the redundant frame-start clear. The user reported it on hardware before this
+   change, so a hardware recheck is still needed.
 5. Release state is READY pending the repository PRIVATE-to-public flip.
 
 ## 7. Next actions (in order)
 
-1. Diagnose the Deltarune blue triangle from the game-side draw state or texture content (the
-   renderer A/B work ruled out POT addressing and local-UV wrapping), and fix the other reported
-   console visual bugs.
-2. Optimize Pizza Tower's console performance and re-measure with a controlled fps test.
+1. Recheck Deltarune on physical hardware to confirm the blue wedge is gone there too, and fix the
+   other reported console visual bugs.
+2. Optimize Pizza Tower's console performance and re-measure with a controlled fps test. Deltarune's
+   fixed 30-second Xenia A/B (120 frames before, 240 after the frame-start clear removal) is an
+   emulator-only measurement.
 3. Verify Deltarune's chapter handoff with an in-game click and confirm the second `data.win` loads.
 4. Verify audible audio and real button/stick effects on a usable emulator or console.
 5. Update these docs with the results, then flip the repository public if desired.
@@ -723,13 +725,16 @@ This session (2026-11-17/18, commits on `xbox360`):
 - `docs/PORTING_STATUS.md`, `docs/COMPATIBILITY.md`, `docs/DECISIONS.md` (D-020–D-026),
   `docs/BUILDING.md`, `docs/TESTING.md` (new), `README.md` — this update.
 
-Hardening/performance changes in the current working tree (not yet committed at the time of this
-update): `src/xbox360/main.c` reports Windows to the VM for the Deltarune chapter handoff;
+Hardening/performance changes committed in `0c775e0`: `src/xbox360/main.c` reports Windows to the VM
+for the Deltarune chapter handoff;
 `src/loop.c` gained quote-aware `game_change` argument parsing, path normalization and an
 argument-array alias fix; `src/overlay_file_system.c` recognizes console volume prefixes;
 `src/image/image_decoder.c` uses exact BZ2 lengths, caches decompressed QOI streams and zeroes
 transparent RGB during decode; `src/xbox360/x360_renderer.c` lowers the decode reserve to 24 MB
-and caches QOI streams per texture; verbose decode/page logs are opt-in on the console.
+and caches QOI streams per texture; verbose decode/page logs are opt-in on the console. The 2026-11-30
+follow-up in `x360BeginFrame()` relies on the per-frame resolve clear and keeps only a first-frame
+full-screen clear; in Xenia Edge this removed the Deltarune blue wedge and doubled the fixed-window
+frame count (120 → 240 frames in 30 s). Hardware recheck is pending.
 
 No upstream VM, parser or core renderer implementations were modified. The probe build,
 `libxsdk.a` and the cross toolchain live outside the repository under `<workspace>/`.

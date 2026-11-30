@@ -751,9 +751,9 @@ causing repeated decode/upload cycles. Dynamic pages remain non-evictable and no
 The reserve change and stream cache remove most of that work on both console and emulator; the
 exact-length allocation and fused transparent-RGB zeroing remove large unnecessary memory passes.
 Verbose per-page/decode logs are compile-time opt-in on the console because xSDK writes each line
-synchronously. No controlled fps number has been measured by the maintainer, and the user reports
-Pizza Tower is still very slow/laggy on console, so this is a code-level improvement, not a claimed
-console benchmark.
+synchronously. No controlled Pizza Tower fps number has been measured by the maintainer, and the
+user reports it is still very slow/laggy on console, so this is a code-level improvement, not a
+claimed console benchmark.
 
 ## D-037 — Multi-WAD titles report Windows to the VM and normalize `game_change()` paths
 
@@ -773,3 +773,20 @@ load `chapterN_windows/data.win`. The fix is minimal and keeps the WAD's own Win
 instead of adding a game-specific patch. Path construction was verified with a standalone path test;
 an in-game chapter click has not been performed by the maintainer, and the user reports Deltarune is
 still buggy on hardware.
+
+## D-038 — Rely on the resolve clear instead of a per-frame full-screen clear quad
+
+**Status:** Accepted (2026-11-30)
+
+**Decision:** `x360BeginFrame()` still restores the full viewport/scissor and sets the resolve clear
+to `X360_EDRAM_CLEAR_ARGB`, but it draws the black full-screen quad only on the first frame. Later
+frames rely on the eDRAM clear performed by every present's resolve. No game draw order, texture
+state or resolve behavior changed.
+
+**Why:** Every frame was paying for two full-screen pixel-shader passes: the frame-start clear and
+the game's own `draw_clear`. Instrumentation found no extra blue triangle primitive, and the blue
+wedge persisted when right-side quads were suppressed, pointing at the repeated clear pass rather
+than texture addressing. Removing it made the wedge disappear in Xenia Edge captures at 12 s, 20 s
+and 40 s, and a fixed 30-second Xenia A/B advanced 120 → 240 frames. This is Xenia-only evidence;
+the user reported the wedge on physical hardware before this change, so a hardware recheck is
+required before claiming it is fixed there.

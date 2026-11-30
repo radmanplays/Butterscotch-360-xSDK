@@ -1520,14 +1520,22 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     r->frameActive = true;
 
     // Old-port architecture: clear the whole backbuffer at frame start (the old port used
-    // dev->Clear(TARGET | ZBUFFER, black)). This guarantees no stale pixels survive a frame
-    // where the game skips draw_clear, regardless of what the previous resolve left behind.
+    // dev->Clear(TARGET | ZBUFFER, black)). Every present resolves into the front buffer and clears
+    // eDRAM back to X360_EDRAM_CLEAR_ARGB, so a drawn full-screen black quad here is redundant from
+    // the second frame on. Keep it once for the first frame, where eDRAM may not have been cleared
+    // yet, then rely on the resolve clear. This removes one full-screen shader pass per frame.
     // The previous frame's last pass may have left a letterboxed viewport/scissor, so restore the
-    // full target first; otherwise the clear quad would miss the black bars.
+    // full target first; otherwise the first clear quad would miss the black bars.
     xsdk_gpu_set_viewport(0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f);
     xsdk_gpu_set_scissor(0, 0, (uint32_t)width, (uint32_t)height);
     X360_setResolveClear(X360_EDRAM_CLEAR_ARGB);
-    x360DrawFullTargetQuad(r, X360_EDRAM_CLEAR_ARGB, 0.0f);
+    {
+        static bool s_firstFrameCleared = false;
+        if (!s_firstFrameCleared) {
+            x360DrawFullTargetQuad(r, X360_EDRAM_CLEAR_ARGB, 0.0f);
+            s_firstFrameCleared = true;
+        }
+    }
     x360FlushBatch(r);
     xsdk_gpu_set_depth_clear(1.0f, 0);
 
