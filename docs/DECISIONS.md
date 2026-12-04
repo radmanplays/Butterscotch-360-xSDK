@@ -790,3 +790,82 @@ than texture addressing. Removing it made the wedge disappear in Xenia Edge capt
 and 40 s, and a fixed 30-second Xenia A/B advanced 120 → 240 frames. This is Xenia-only evidence;
 the user reported the wedge on physical hardware before this change, so a hardware recheck is
 required before claiming it is fixed there.
+
+## D-039 — Restore the application-surface contract separately from explicit surface targets
+
+**Status:** Accepted (2026-12-04)
+
+**Decision:** `x360SetRenderTarget()` treats an implicit reset to
+`runner->applicationSurfaceId` differently from an explicit GML
+`surface_set_target(application_surface)`. Before switching away from a user surface, the renderer
+saves the active view/projection/camera and CPort state. An implicit application-surface restore
+binds the real eDRAM region when it exists, restores the saved room view and projection, and uses
+the game's logical application dimensions for viewport, scissor and CPort instead of the padded
+texture dimensions. The host-framebuffer fallback restores the saved view, camera, viewport,
+scissor and CPort rather than inheriting state from the user surface. Explicit application-surface
+targeting still behaves like a normal user-surface bind. `SURFACE_CAMERA` is not left active after
+the reset.
+
+**Why:** This is the renderer contract implemented by `glSetRenderTarget` and
+`glLegacySetRenderTarget`; the Xbox path previously ignored `implicitApplicationSurface`, so an
+actual application-surface ID could take the generic padded-surface path and leave the room view
+behind. Muffet pet-scene and dying-Undyne effects rely on this path. The implementation was
+compiled and exercised in Xenia, but the actual game scenes were not reached, so the scene-level
+claim remains unverified and the physical-console claim remains pending.
+
+## D-040 — Use a full-pitch dynamic page plus TPAG offsets for GPU surface capture
+
+**Status:** Accepted (2026-12-04)
+
+**Decision:** `x360CreateSpriteFromSurface()` flushes the pending batch, requests a real
+eDRAM-backed application surface when it receives `APPLICATION_SURFACE_ID`, and resolves the
+requested region through the production Xenos path. The dynamic page remains full-width to the
+source target's eDRAM pitch (`s->targetWidth`) and the requested rectangle is represented by
+non-zero TPAG `sourceX/sourceY`; the page is not compacted a second time. The resolver restores the
+source target and its port afterward and disables resolve clears so it does not erase the surface
+it just read. `removeback` (bottom-left colour key) and `smooth` are handled; when the GPU resolve
+is not applicable, a CPU readback crops the requested rectangle into a compact page, leaves
+outside-surface pixels transparent, and uses zero TPAG offsets. The dynamic page, TPAG entry and
+sprite are allocated above the frozen `data.win` counts, and dynamic pages are excluded from the
+static TXTR LRU so a live captured sprite cannot be evicted.
+
+**Why:** A crop must be represented exactly once. The full-pitch representation avoids the
+scrambled rows caused by resolving with an undersized destination pitch and keeps the top-left
+orientation; the compact fallback is the safe path for out-of-bounds calls such as
+`obj_fakeborderdraw` at `(-68,250)`. A controlled self-test (0 pixel mismatches, correct non-zero
+crop, drawn sprite and recreate) and a temporary Xenia injection of `obj_fakeborderdraw` (770x143
+crop matched the 640x480 readback with 0 mismatches, outside pixels transparent) exercised both
+paths. The injection and dumps were removed. Actual Muffet and dying-Undyne scenes remain
+scene-unverified.
+
+## D-041 — Keep capture diagnostics and test hooks out of release gameplay
+
+**Status:** Accepted (2026-12-04)
+
+**Decision:** The deterministic capture self-test lives behind `X360_CAPTURE_SELFTEST`, whose
+define is commented out in the release source. Temporary playback, forced application-surface,
+scene-injection, framebuffer-dump and speed/exit harness edits were removed from `main.c`,
+`loop.c`, `platform.c` and `x360_renderer.c` before the clean build. The release XEX was built
+twice and produced identical SHA-256
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`; a smoke run reached
+`room_introstory` without capture-test or scene-inject log lines.
+
+**Why:** The previous diagnostic build forced application-surface behavior and wrote raw frames,
+which are not acceptable in normal gameplay. Keeping the self-test opt-in preserves a reproducible
+regression check without changing release behavior or exposing copyrighted captures.
+
+## D-042 — Treat the two reference implementations as algorithm references, not source to transplant
+
+**Status:** Accepted (2026-12-04)
+
+**Decision:** The David2dev commit
+`7123ecfc2177992ee3d3f8b80cee8a10dc602478` (dynamic page/TPAG/sprite and cache separation) and the
+Ral-sei `x360CreateSpriteFromSurface` CPU-readback implementation were inspected as behavioral
+references. Their D3D9/OXDK renderer APIs were not copied wholesale; the required behavior was
+adapted to the xSDK/Xenos renderer. No substantial source was transplanted, so no new third-party
+notice is added. The upstream `upstream-sync.yml` workflow was also corrected to create or update
+the `upstream` remote.
+
+**Why:** The reference repositories use a different graphics API and architecture. Adapting the
+algorithm keeps the existing xSDK renderer, preserves the project's licensing and attribution
+model, and avoids importing XDK/OXDK-specific code that cannot be maintained here.

@@ -6,13 +6,27 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-11-27 (HEAD `0c775e0`). Native AArch64 Xenia Edge, with local patches/config,
+Last updated: 2026-12-04 (HEAD `3be2ef0`). Native AArch64 Xenia Edge, with local patches/config,
 boots Undertale, Deltarune and Pizza Tower; clean-folder Deltarune/Pizza Tower runs exercise
 BZ2/QOI TXTR loads and LRU evictions. The current XEX SHA-256 is
-`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`. Maintainer checks are in
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`. Maintainer checks are in
 Xenia Edge; physical-console results on 2026-11-27 are user-reported and not independently
 verified here. Real Undertale and Deltarune frames were captured from the Xenia Edge child window;
 audible audio and actual input effects remain unverified on this Xvfb/llvmpipe host.
+
+**2026-12-04 surface/sprite-capture update:** the Xenos renderer now implements the renderer
+contract for implicit application-surface restores (separate from explicit
+`surface_set_target(application_surface)`) and a real `sprite_create_from_surface` path: pending
+batches are flushed, the eDRAM source is resolved into a dynamic texture page, TPAG source offsets
+retain a non-zero crop, and a dynamic sprite is registered. A CPU-readback fallback handles
+out-of-bounds rectangles such as the `obj_fakeborderdraw` caller's `(-68,250)` crop. Dynamic pages
+are excluded from static TXTR eviction. A disabled-by-default dev self-test passed on the real
+application-surface path (0 pixel mismatches, correct crop, drawn sprite and recreate). A temporary
+Xenia-only injection of `obj_fakeborderdraw` verified the generated `770x143` crop against the
+full application-surface readback with 0 mismatches, but the actual Muffet pet scene, dying Undyne,
+Hotland rooms, and physical console remain **unverified**. The clean Release XEX SHA-256 is
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`; no emulator/device MCP exists
+in this environment, so Xenia scene checks were local harness runs only.
 
 ---
 
@@ -20,9 +34,10 @@ audible audio and actual input effects remain unverified on this Xvfb/llvmpipe h
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | full engine `.xex` cross-compiles reproducibly; current SHA-256 `bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04` |
+| Build system (`PLATFORM=xbox360`) | full engine `.xex` cross-compiles reproducibly; current SHA-256 `f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6` |
 | Platform startup / display | emulator-launched in Xenia Edge with local config/patches at 1280x720; user reports console startup for all three test titles |
 | Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale/Deltarune frames are drawn in Xenia Edge. The earlier Deltarune blue wedge is gone in current Xenia captures after removing a redundant frame-start clear; a controlled Xenia A/B measured 120 → 240 frames in a fixed 30 s window. User reports Undertale has only very small visual glitches on console; Deltarune and Pizza Tower have significant visual bugs; hardware recheck of the wedge fix is pending |
+| Application-surface / captured sprites | **emulator-verified for controlled paths; scene-unverified**: implicit application-surface restore and `sprite_create_from_surface` resolve/readback, dynamic-page/TPAG/sprite creation were exercised in Xenia; the synthetic application-surface self-test and a temporary `obj_fakeborderdraw` capture matched their references with 0 pixel mismatches. Actual Muffet pet scene and dying Undyne were not reached; physical-console check pending |
 | Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
 | Input | four-controller mapping plus controller→keyboard/mouse translation and rumble (D-033, D-034) compiled; key injection under software Vulkan could not be correlated to in-game state — **unverified** |
 | Game loading / VM | Undertale, Deltarune and Pizza Tower boot in Xenia Edge; Deltarune reaches `PLACE_CHAPTER_SELECT_2x`, and the chapter handoff now loads sibling `chapterN_windows/data.win` files through `game_change()` |

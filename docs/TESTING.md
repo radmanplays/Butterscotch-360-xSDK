@@ -33,6 +33,62 @@ Each level is a real, observable step. A claim must name the highest level it re
 | audio tested | **no** — mixer starts in one emulator run, but audible output cannot be validated headlessly |
 | console tested | **user-reported** — Undertale runs fine with very small visual glitches; Deltarune runs but is buggy/under work; Pizza Tower is very slow/laggy with many visual bugs. Not independently verified here |
 
+### 2026-12-04: surface capture and `sprite_create_from_surface`
+
+**Highest validation reached:** build-verified (two clean Release builds), automated self-test
+verified in Xenia for the real application-surface path, and Xenia-verified for a controlled
+`obj_fakeborderdraw` capture plus a clean boot smoke test. **Not** physical-console verified, and
+the actual Muffet pet scene, dying Undyne, and Hotland rooms were not scene-verified.
+
+Clean build command (run twice into separate directories):
+
+```bash
+cmake -S /tmp/opencode/bs-src -B /tmp/opencode/engine-clean-N -G Ninja \
+  -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/opencode/engine-clean-N
+```
+
+Both builds produced `/tmp/opencode/engine-clean-{1,2}/butterscotch.xex` with identical SHA-256
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`.
+
+The dev-only capture self-test is guarded by `X360_CAPTURE_SELFTEST`; the define is commented out
+in the release source. When enabled against the real application surface it reported:
+
+- `X360 capture-test surface: readOk=1 mismatches=0`
+- `sprite_create_from_surface returned 2583`
+- `tpag src=240,180 160x120 tgt=0,0 160x120 page=26 pageSize=640x320`
+- `sprite-page: mismatches=0`
+- `drawn-sprite: mismatches=0`
+- recreate returned the same sprite id
+
+The test used a non-zero crop on a real eDRAM-backed application surface and checked the four
+corners, centre marker, borders, TPAG metadata, generated-page pixels, and the drawn sprite.
+Limitations: the host-target half of the deterministic test was not implemented, and the run did
+one recreate rather than a long create/draw/delete stress cycle.
+
+For the Muffet/Undyne-adjacent caller, a temporary Xenia-only injection created
+`obj_fakeborderdraw` at Undertale frame 2705 in `room_battle`. The guest log showed:
+
+- `X360 scene-inject: created obj_fakeborderdraw at frame 2705`
+- `X360: created sprite 2583 (770x143) from surface 0 at (-68,250) on page 26`
+
+The CPU fallback was then checked by dumping a 640x480 application-surface readback and the
+generated `770x143` crop; the valid region matched pixel-for-pixel (`mismatches=0`) and pixels
+outside the source surface were transparent. The scene injection and all framebuffer / capture
+dumps were removed before the clean build.
+
+A clean-XEX smoke run in Xenia reached `loop: entering main loop` and
+`Room changed: room_start (room 0) -> room_introstory (room 1)` with no `capture-test`,
+`scene-inject`, or surface-capture logs. Missing local config / music files produced the expected
+`NtCreateFile` and audio warnings. This is emulator-only evidence.
+
+Still not run: the actual Muffet pet scene, dying Undyne, Hotland reproductions, a long
+create/draw/delete stress test, dynamic-page cache pressure with live captured sprites,
+Deltarune/Pizza Tower profiling, and physical-console validation.
+
 The port is **runtime-verified in an emulator up to the main loop**, with real Undertale and
 Deltarune frames captured from Xenia Edge. Audible audio and actual input effects remain
 visually/audibly unverified. See §"Emulator verification (2026-11-20)", §"2026-11-27: guest frame
@@ -341,7 +397,7 @@ beside the XEX to turn the translation off for a specific game.
 Two clean out-of-tree Release builds at that point produced byte-identical XEX files with SHA-256
 `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`. The current working tree's
 two clean builds are byte-identical at
-`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`.
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`.
 
 ### Emulator recheck with five-minute runs (2026-11-26)
 
@@ -446,7 +502,7 @@ were ordinary white-tinted page-1 quads whose alpha ramps up over successive fra
 Removing the redundant frame-start full-screen black clear from `x360BeginFrame()` resolved the
 wedge in Xenia Edge. Every present already resolves eDRAM back to `X360_EDRAM_CLEAR_ARGB`, so the
 draw was repeated work; it is now issued only for the first frame. The current clean Release XEX is
-SHA-256 `9688866f5ce205ddbbee37c584928d777b830ee0dec2fd8ad1d1b906a2ed6d9e`. Child-window captures
+SHA-256 `f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`. Child-window captures
 at 12 s, 20 s and 40 s after the main loop (`final-deltarune-12s.png`, `final-deltarune-20s.png`,
 `final-deltarune-40s.png` in the workspace) contain zero blue-dominant pixels. `final-undertale-12s.png`
 confirms Undertale still renders with the same build. These are Xenia Edge results; the user has not

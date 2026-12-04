@@ -1,6 +1,10 @@
 #include "x360_renderer.h"
 
+// Development-only deterministic capture self-test. Leave undefined in release builds.
+// #define X360_CAPTURE_SELFTEST 1
+
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -336,6 +340,15 @@ typedef struct {
     bool savedDepthTest, savedDepthWrite, savedCull;
     Matrix4f savedGuiWorld;
 
+    // View state captured when a user surface becomes the target.  Returning to the implicit
+    // application surface must put the room camera, projection and logical viewport back, not
+    // leave the surface's SURFACE_CAMERA and padded target dimensions active.
+    Matrix4f savedViewMatrix;
+    Matrix4f savedProjectionMatrix;
+    int32_t savedCameraCurrent;
+    int32_t savedCPortX, savedCPortY, savedCPortW, savedCPortH;
+    bool viewStateSaved;
+
     // GameMaker shaders loaded from the data.x360shaders sidecar (empty when the title ships none).
     X360GmShader *gmShaders;
     uint32_t gmShaderCount;
@@ -361,7 +374,12 @@ static X360Surface *x360SurfaceAt(X360Renderer *r, int32_t surfaceID);
 static void x360ReleaseSurfaceStorage(X360Renderer *r, X360Surface *s);
 static void x360BindHostTarget(X360Renderer *r);
 static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surface *s);
+static bool x360BindApplicationSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surface *s);
 static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t height);
+static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID,
+    int32_t x, int32_t y, int32_t w, int32_t h, bool removeback, bool smooth,
+    int32_t xorig, int32_t yorig);
+static void x360DeleteSprite(Renderer *renderer, int32_t spriteIndex);
 static void x360SurfaceResize(Renderer *renderer, int32_t surfaceID, int32_t width, int32_t height);
 static void x360SurfaceFree(Renderer *renderer, int32_t surfaceID);
 static void x360BlitApplicationSurface(X360Renderer *r);
@@ -376,6 +394,10 @@ static void x360GmShadersLoad(X360Renderer *r);
 static void x360GmShadersFree(X360Renderer *r);
 static void x360WarnOnce(bool *flag, const char *feature);
 static bool x360SurfaceGetPixels(Renderer *renderer, int32_t surfaceID, uint8_t *outRGBA);
+static bool x360SurfaceSetPixels(Renderer *renderer, int32_t surfaceID, const uint8_t *rgba);
+static void x360SetPort(X360Renderer *r, int32_t x, int32_t y, int32_t w, int32_t h);
+static void x360ReapplyPort(X360Renderer *r);
+static void x360RunCaptureSelfTest(X360Renderer *r);
 
 // ===[ Small helpers ]===
 
@@ -1483,8 +1505,10 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
     r->batchPageIndex = -1;
     r->vertexArenaOffset = 0;
     r->guiActive = false;
-    // A new frame always starts on the host framebuffer.
+    // A new frame always starts on the host framebuffer, and any room-view snapshot from the
+    // previous frame is stale.
     r->boundSurface = -1;
+    r->viewStateSaved = false;
 
     int32_t width = windowW;
     int32_t height = windowH;
@@ -1547,6 +1571,10 @@ static void x360BeginFrame(Renderer *renderer, int32_t gameW, int32_t gameH, int
         if (app != NULL && app->hasRegion) {
             app->regionCleared = false;
             x360BindSurfaceTarget(r, r->appSurfaceId, app);
+            // This is the frame-start bind, not a user surface switch.  The room view is applied
+            // afterwards, so do not snapshot the not-yet-configured host state as the restore
+            // point for the first surface_reset_target.
+            r->viewStateSaved = false;
         }
     }
 }
@@ -1570,6 +1598,19 @@ static void x360BeginView(Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_
 {
     X360Renderer *r = (X360Renderer *)renderer;
     x360FlushBatch(r);
+
+#ifdef X360_CAPTURE_SELFTEST
+    {
+        static bool selftestDone = false;
+        if (!selftestDone && r->base.runner != NULL) {
+            if (r->appSurfaceId < 0) r->appSurfaceRequested = true;
+            if (r->base.runner->frameCount >= 10 && r->appSurfaceId >= 0 && r->boundSurface == r->appSurfaceId) {
+                selftestDone = true;
+                x360RunCaptureSelfTest(r);
+            }
+        }
+    }
+#endif
 
     // When the room draws straight to the host framebuffer (the old-port default), GameMaker still
     // reports ports in game-space pixels. Map them into the same centred, aspect-preserving rect
@@ -1614,7 +1655,9 @@ static void x360BeginView(Renderer *renderer, MAYBE_UNUSED int32_t viewX, MAYBE_
 }
 
 static void x360EndView(Renderer *renderer) {
-    x360FlushBatch((X360Renderer *)renderer);
+    X360Renderer *r = (X360Renderer *)renderer;
+    x360FlushBatch(r);
+    (void)r;
 }
 
 static void x360ApplyProjection(Renderer *renderer, const Matrix4f *viewMatrix, const Matrix4f *projectionMatrix) {
@@ -2058,6 +2101,233 @@ static void x360DrawFullTargetQuad(X360Renderer *r, uint32_t color, float alpha)
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 6);
 }
 
+#ifdef X360_CAPTURE_SELFTEST
+// Development-only deterministic capture test. Draws a known pattern through the production batch
+// path, captures via GPU resolve and CPU readback, verifies corners/marker/crop, and exercises
+// dynamic sprite create/draw/delete. Opt-in only; never enabled in normal gameplay.
+static bool x360CaptureTestPixel(const uint8_t *rgba, uint32_t strideBytes, int32_t x, int32_t y,
+    uint8_t er, uint8_t eg, uint8_t eb, uint8_t ea, const char *stage, const char *name,
+    int *mismatches)
+{
+    const uint8_t *p = rgba + (size_t)y * strideBytes + (size_t)x * 4u;
+    if (p[0] == er && p[1] == eg && p[2] == eb && p[3] == ea) return true;
+    if (*mismatches < 32)
+        logWarn("X360 capture-test %s %s (%d,%d): got %u,%u,%u,%u expected %u,%u,%u,%u\n",
+            stage, name, x, y, p[0], p[1], p[2], p[3], er, eg, eb, ea);
+    (*mismatches)++;
+    return false;
+}
+
+static void x360RunCaptureSelfTest(X360Renderer *r) {
+    Runner *runner = r->base.runner;
+    if (!r->frameActive || runner == NULL) return;
+    if (runner->frameCount < 10) return;
+
+    X360Surface *s = x360SurfaceAt(r, r->appSurfaceId);
+    if (s == NULL || !s->hasRegion || !s->textureReady) {
+        logWarn("X360 capture-test: app surface not ready\n");
+        return;
+    }
+    if (r->boundSurface != r->appSurfaceId) {
+        logWarn("X360 capture-test: app surface %d not bound (bound %d)\n",
+            r->appSurfaceId, r->boundSurface);
+        return;
+    }
+
+    const int32_t W = s->width;
+    const int32_t H = s->height;
+    if (W < 128 || H < 96) { logWarn("X360 capture-test: surface too small %dx%d\n", W, H); return; }
+
+    // Save state we mutate.
+    const int32_t savedBound = r->boundSurface;
+    const int32_t savedShader = r->base.currentShader;
+    const bool savedAlpha = r->alphaTestEnable;
+    const bool savedCull = r->cull;
+    const bool savedBlend = r->blendEnable;
+    const bool savedCR = r->colorWriteR, savedCG = r->colorWriteG, savedCB = r->colorWriteB, savedCA = r->colorWriteA;
+    const int32_t savedPortX = r->base.CPortX, savedPortY = r->base.CPortY;
+    const int32_t savedPortW = r->base.CPortW, savedPortH = r->base.CPortH;
+    const Matrix4f savedView = r->base.gmlMatrices[MATRIX_VIEW];
+    const Matrix4f savedProj = r->base.gmlMatrices[MATRIX_PROJECTION];
+    const Matrix4f savedWVP = r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION];
+
+    x360FlushBatch(r);
+    r->base.currentShader = -1;
+    r->alphaTestEnable = false;
+    r->cull = false;
+    r->blendEnable = false;
+    r->colorWriteR = r->colorWriteG = r->colorWriteB = r->colorWriteA = true;
+
+#define CT_CLIPX(px) (((float)(px) / (float)W) * 2.0f - 1.0f)
+#define CT_CLIPY(py) (1.0f - ((float)(py) / (float)H) * 2.0f)
+
+    // Draw pattern into app surface through production batch path (clip-space, no WVP transform).
+    // Quadrants: TL red, TR green, BL blue, BR yellow. Magenta border, cyan center marker.
+    const int32_t hx = W / 2, hy = H / 2;
+    r->batchSkipClipTransform = true;
+    // background dark gray
+    x360EmitColoredQuad(r, CT_CLIPX(0), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(H), CT_CLIPX(0), CT_CLIPY(H),
+        0x202020u, 0x202020u, 0x202020u, 0x202020u, 1.0f);
+    x360EmitColoredQuad(r, CT_CLIPX(0), CT_CLIPY(0), CT_CLIPX(hx), CT_CLIPY(0), CT_CLIPX(hx), CT_CLIPY(hy), CT_CLIPX(0), CT_CLIPY(hy),
+        0x0000FFu, 0x0000FFu, 0x0000FFu, 0x0000FFu, 1.0f); // TL red
+    x360EmitColoredQuad(r, CT_CLIPX(hx), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(hy), CT_CLIPX(hx), CT_CLIPY(hy),
+        0x00FF00u, 0x00FF00u, 0x00FF00u, 0x00FF00u, 1.0f); // TR green
+    x360EmitColoredQuad(r, CT_CLIPX(0), CT_CLIPY(hy), CT_CLIPX(hx), CT_CLIPY(hy), CT_CLIPX(hx), CT_CLIPY(H), CT_CLIPX(0), CT_CLIPY(H),
+        0xFF0000u, 0xFF0000u, 0xFF0000u, 0xFF0000u, 1.0f); // BL blue
+    x360EmitColoredQuad(r, CT_CLIPX(hx), CT_CLIPY(hy), CT_CLIPX(W), CT_CLIPY(hy), CT_CLIPX(W), CT_CLIPY(H), CT_CLIPX(hx), CT_CLIPY(H),
+        0x00FFFFu, 0x00FFFFu, 0x00FFFFu, 0x00FFFFu, 1.0f); // BR yellow
+    // border 2px magenta
+    x360EmitColoredQuad(r, CT_CLIPX(0), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(2), CT_CLIPX(0), CT_CLIPY(2),
+        0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 1.0f);
+    x360EmitColoredQuad(r, CT_CLIPX(0), CT_CLIPY(H-2), CT_CLIPX(W), CT_CLIPY(H-2), CT_CLIPX(W), CT_CLIPY(H), CT_CLIPX(0), CT_CLIPY(H),
+        0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 1.0f);
+    x360EmitColoredQuad(r, CT_CLIPX(0), CT_CLIPY(0), CT_CLIPX(2), CT_CLIPY(0), CT_CLIPX(2), CT_CLIPY(H), CT_CLIPX(0), CT_CLIPY(H),
+        0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 1.0f);
+    x360EmitColoredQuad(r, CT_CLIPX(W-2), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(0), CT_CLIPX(W), CT_CLIPY(H), CT_CLIPX(W-2), CT_CLIPY(H),
+        0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 0xFF00FFu, 1.0f);
+    // center 16x16 cyan
+    x360EmitColoredQuad(r, CT_CLIPX(hx-8), CT_CLIPY(hy-8), CT_CLIPX(hx+8), CT_CLIPY(hy-8), CT_CLIPX(hx+8), CT_CLIPY(hy+8), CT_CLIPX(hx-8), CT_CLIPY(hy+8),
+        0xFFFF00u, 0xFFFF00u, 0xFFFF00u, 0xFFFF00u, 1.0f);
+    x360FlushBatch(r);
+    r->batchSkipClipTransform = false;
+
+    // Resolve app surface and read back pixels (CPU reference path through surface texture).
+    uint8_t *surfaceRgba = (uint8_t *)safeMalloc((size_t)W * (size_t)H * 4u);
+    bool surfaceReadOk = surfaceRgba && x360SurfaceGetPixels((Renderer *)r, r->appSurfaceId, surfaceRgba);
+    int mismatches = 0;
+    if (surfaceReadOk) {
+        const uint32_t stride = (uint32_t)W * 4u;
+        x360CaptureTestPixel(surfaceRgba, stride, 4, 4, 255,0,0,255, "surface", "TL", &mismatches);
+        x360CaptureTestPixel(surfaceRgba, stride, W-5, 4, 0,255,0,255, "surface", "TR", &mismatches);
+        x360CaptureTestPixel(surfaceRgba, stride, 4, H-5, 0,0,255,255, "surface", "BL", &mismatches);
+        x360CaptureTestPixel(surfaceRgba, stride, W-5, H-5, 255,255,0,255, "surface", "BR", &mismatches);
+        x360CaptureTestPixel(surfaceRgba, stride, hx, hy, 0,255,255,255, "surface", "center", &mismatches);
+        x360CaptureTestPixel(surfaceRgba, stride, 0, 0, 255,0,255,255, "surface", "borderTL", &mismatches);
+        logInfo("X360 capture-test surface: readOk=%d mismatches=%d\n", (int)surfaceReadOk, mismatches);
+    } else {
+        logWarn("X360 capture-test: failed to read back app surface\n");
+    }
+
+    // GPU resolve path: create sprite from app surface with nonzero crop.
+    const int32_t cropW = (W >= 320) ? 160 : W / 2;
+    const int32_t cropH = (H >= 240) ? 120 : H / 2;
+    const int32_t cropX = (W - cropW) / 2, cropY = (H - cropH) / 2;
+    mismatches = 0;
+    const int32_t spriteId = x360CreateSpriteFromSurface((Renderer *)r, APPLICATION_SURFACE_ID,
+        cropX, cropY, cropW, cropH, false, false, 0, 0);
+    logInfo("X360 capture-test: sprite_create_from_surface returned %d\n", spriteId);
+    if (spriteId >= 0) {
+        DataWin *dw = r->base.dataWin;
+        Sprite *sprite = &dw->sprt.sprites[spriteId];
+        TexturePageItem *tpag = &dw->tpag.items[sprite->tpagIndices[0]];
+        X360Page *page = x360PageAt(r, tpag->texturePageId);
+        logInfo("X360 capture-test sprite: %dx%d tpag src=%d,%d %dx%d tgt=%d,%d %dx%d page=%d pageSize=%dx%d\n",
+            (int)sprite->width, (int)sprite->height,
+            (int)tpag->sourceX, (int)tpag->sourceY, (int)tpag->sourceWidth, (int)tpag->sourceHeight,
+            (int)tpag->targetX, (int)tpag->targetY, (int)tpag->targetWidth, (int)tpag->targetHeight,
+            (int)tpag->texturePageId, page ? page->width : -1, page ? page->height : -1);
+
+        // Download the page and verify crop corners/marker.
+        if (page && page->loaded) {
+            const uint32_t pPitch = (uint32_t)page->width * 4u;
+            uint8_t *pageBuf = (uint8_t *)safeMalloc((size_t)pPitch * (size_t)page->height);
+            if (pageBuf) {
+                const uint32_t fence = xsdk_gpu_fence();
+                xsdk_gpu_wait(fence, 1000);
+                xsdk_texture_download_rows(&page->texture, 0, 0, (uint32_t)page->height, pageBuf, pPitch);
+                const int32_t ox = tpag->sourceX, oy = tpag->sourceY;
+                // Sample points relative to crop. Expected colors from pattern:
+                int cropMismatches = 0;
+                struct { int32_t lx, ly; const char *name; } pts[] = {
+                    {4,4,"cropTL"}, {cropW-5,4,"cropTR"}, {4,cropH-5,"cropBL"}, {cropW-5,cropH-5,"cropBR"},
+                    {cropW/2,cropH/2,"cropCenter"}
+                };
+                for (size_t pi = 0; pi < sizeof(pts)/sizeof(pts[0]); pi++) {
+                    const int32_t px = cropX + pts[pi].lx, py = cropY + pts[pi].ly;
+                    uint8_t er=32, eg=32, eb=32;
+                    if (px < hx && py < hy) { er=255; eg=0; eb=0; }
+                    else if (px >= hx && py < hy) { er=0; eg=255; eb=0; }
+                    else if (px < hx && py >= hy) { er=0; eg=0; eb=255; }
+                    else { er=255; eg=255; eb=0; }
+                    if (px < 2 || py < 2 || px >= W-2 || py >= H-2) { er=255; eg=0; eb=255; }
+                    if (px >= hx-8 && px < hx+8 && py >= hy-8 && py < hy+8) { er=0; eg=255; eb=255; }
+                    x360CaptureTestPixel(pageBuf, pPitch, ox + pts[pi].lx, oy + pts[pi].ly, er,eg,eb,255, "sprite-page", pts[pi].name, &cropMismatches);
+                }
+                logInfo("X360 capture-test sprite-page: mismatches=%d (0=pass)\n", cropMismatches);
+                free(pageBuf);
+            }
+        }
+
+        // Draw the generated sprite through the production sprite path and verify that sampling
+        // the dynamic page lands the crop in the expected orientation.
+        {
+            uint8_t *drawn = (uint8_t *)safeMalloc((size_t)W * (size_t)H * 4u);
+            r->batchSkipClipTransform = true;
+            x360DrawSprite((Renderer *)r, sprite->tpagIndices[0], -1.0f, 1.0f, 0.0f, 0.0f,
+                2.0f / (float)cropW, -2.0f / (float)cropH, 0.0f, 0xFFFFFFu, 1.0f);
+            x360FlushBatch(r);
+            r->batchSkipClipTransform = false;
+            int drawMismatches = 0;
+            if (drawn && x360SurfaceGetPixels((Renderer *)r, r->appSurfaceId, drawn)) {
+                struct { int32_t lx, ly; const char *name; } pts2[] = {
+                    {8,8,"drawnTL"}, {cropW-9,8,"drawnTR"}, {8,cropH-9,"drawnBL"}, {cropW-9,cropH-9,"drawnBR"},
+                    {cropW/2,cropH/2,"drawnCenter"}
+                };
+                for (size_t pi = 0; pi < sizeof(pts2)/sizeof(pts2[0]); pi++) {
+                    const int32_t px = cropX + pts2[pi].lx, py = cropY + pts2[pi].ly;
+                    uint8_t er=32, eg=32, eb=32;
+                    if (px < hx && py < hy) { er=255; eg=0; eb=0; }
+                    else if (px >= hx && py < hy) { er=0; eg=255; eb=0; }
+                    else if (px < hx && py >= hy) { er=0; eg=0; eb=255; }
+                    else { er=255; eg=255; eb=0; }
+                    if (px < 2 || py < 2 || px >= W-2 || py >= H-2) { er=255; eg=0; eb=255; }
+                    if (px >= hx-8 && px < hx+8 && py >= hy-8 && py < hy+8) { er=0; eg=255; eb=255; }
+                    const int32_t sx = (int32_t)(((float)pts2[pi].lx + 0.5f) * (float)W / (float)cropW);
+                    const int32_t sy = (int32_t)(((float)pts2[pi].ly + 0.5f) * (float)H / (float)cropH);
+                    x360CaptureTestPixel(drawn, (uint32_t)W * 4u, sx, sy, er,eg,eb,255, "drawn-sprite", pts2[pi].name, &drawMismatches);
+                }
+                logInfo("X360 capture-test drawn-sprite: mismatches=%d (0=pass)\n", drawMismatches);
+            } else {
+                logWarn("X360 capture-test: failed to read back sprite draw\n");
+            }
+            if (drawn) free(drawn);
+        }
+
+        // Delete and recreate to exercise dynamic slot reuse.
+        x360DeleteSprite((Renderer *)r, spriteId);
+        const int32_t spriteId2 = x360CreateSpriteFromSurface((Renderer *)r, r->appSurfaceId,
+            cropX, cropY, cropW, cropH, false, false, 0, 0);
+        logInfo("X360 capture-test: recreate returned %d (first was %d)\n", spriteId2, spriteId);
+        if (spriteId2 >= 0) x360DeleteSprite((Renderer *)r, spriteId2);
+    } else {
+        logWarn("X360 capture-test: sprite_create_from_surface failed; capture path broken\n");
+    }
+
+    // Restore state
+    if (surfaceRgba) free(surfaceRgba);
+    r->base.currentShader = savedShader;
+    r->alphaTestEnable = savedAlpha;
+    r->cull = savedCull;
+    r->blendEnable = savedBlend;
+    r->colorWriteR = savedCR; r->colorWriteG = savedCG; r->colorWriteB = savedCB; r->colorWriteA = savedCA;
+    r->batchSkipClipTransform = false;
+    // Restore target/view/port if we changed anything
+    if (r->boundSurface != savedBound) {
+        if (savedBound == r->appSurfaceId) {
+            X360Surface *as = x360SurfaceAt(r, r->appSurfaceId);
+            if (as) x360BindApplicationSurfaceTarget(r, r->appSurfaceId, as);
+        } else if (savedBound < 0) x360BindHostTarget(r);
+    }
+    x360SetPort(r, savedPortX, savedPortY, savedPortW, savedPortH);
+    r->base.gmlMatrices[MATRIX_VIEW] = savedView;
+    r->base.gmlMatrices[MATRIX_PROJECTION] = savedProj;
+    r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION] = savedWVP;
+    x360ApplyProjection((Renderer *)r, &savedView, &savedProj);
+    r->boundShader = -2;
+    logInfo("X360 capture-test: done\n");
+}
+#endif
+
 static void x360ClearScreen(Renderer *renderer, uint32_t color, float alpha) {
     X360Renderer *r = (X360Renderer *)renderer;
 
@@ -2181,6 +2451,66 @@ static void x360ReapplyPort(X360Renderer *r) {
         (uint32_t)renderer->CPortW, (uint32_t)renderer->CPortH);
 }
 
+static void x360SetPort(X360Renderer *r, int32_t x, int32_t y, int32_t w, int32_t h) {
+    Renderer *renderer = (Renderer *)r;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    renderer->CPortX = x;
+    renderer->CPortY = y;
+    renderer->CPortW = w;
+    renderer->CPortH = h;
+    xsdk_gpu_set_viewport((float)x, (float)y, (float)w, (float)h, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor((uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+}
+
+static GMLCamera *x360ActiveViewCamera(Renderer *renderer, int32_t *outCameraCurrent) {
+    Runner *runner = renderer->runner;
+    int32_t viewCurrent = 0;
+    if (runner != NULL && runner->viewsEnabled) viewCurrent = runner->viewCurrent;
+    if (runner == NULL) {
+        *outCameraCurrent = renderer->cameraCurrent;
+        return NULL;
+    }
+    RuntimeView *view = &runner->views[viewCurrent];
+    *outCameraCurrent = view->cameraId;
+    return Runner_getCameraById(runner, view->cameraId);
+}
+
+// Capture the view the game was using before it switched away from the application surface.
+// Only the first switch needs to save it; nested user surfaces share the same room view.
+static void x360SaveTargetViewState(X360Renderer *r) {
+    if (r->viewStateSaved) return;
+    Renderer *renderer = (Renderer *)r;
+    r->savedViewMatrix = renderer->gmlMatrices[MATRIX_VIEW];
+    r->savedProjectionMatrix = renderer->gmlMatrices[MATRIX_PROJECTION];
+    r->savedCameraCurrent = renderer->cameraCurrent;
+    r->savedCPortX = renderer->CPortX;
+    r->savedCPortY = renderer->CPortY;
+    r->savedCPortW = renderer->CPortW;
+    r->savedCPortH = renderer->CPortH;
+    r->viewStateSaved = true;
+}
+
+// Restore the saved room view, or the active view camera when the game never left the host target
+// (for example a reset before any user surface was bound).  This mirrors the GL renderers, which
+// re-apply the active view camera projection instead of leaving SURFACE_CAMERA selected.
+static void x360RestoreViewProjection(X360Renderer *r) {
+    Renderer *renderer = (Renderer *)r;
+    if (r->viewStateSaved) {
+        renderer->cameraCurrent = r->savedCameraCurrent;
+        x360ApplyProjection(renderer, &r->savedViewMatrix, &r->savedProjectionMatrix);
+        r->viewStateSaved = false;
+        return;
+    }
+
+    int32_t cameraCurrent = renderer->cameraCurrent;
+    GMLCamera *camera = x360ActiveViewCamera(renderer, &cameraCurrent);
+    if (camera != NULL) {
+        renderer->cameraCurrent = cameraCurrent;
+        Runner_applyCameraProjection(renderer->runner, camera);
+    }
+}
+
 // Resolves the bound surface's region into its texture and leaves no surface bound. The resolve
 // drops the shaders and texture slot 0 and undoes the target, so the caller must set them again
 // before drawing.
@@ -2213,9 +2543,10 @@ static void x360BindHostTarget(X360Renderer *r) {
 
 // Binds a user surface as the target, resolving whatever was bound before it.
 static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surface *s) {
-    if (r->boundSurface == surfaceID) return true;
+    const bool alreadyBound = (r->boundSurface == surfaceID);
+    x360SaveTargetViewState(r);
     x360FlushBatch(r);
-    if (r->boundSurface >= 0) x360ResolveBoundSurface(r);
+    if (r->boundSurface >= 0 && !alreadyBound) x360ResolveBoundSurface(r);
 
     r->boundSurface = surfaceID;
     if (!r->frameActive || !r->shadersReady) return true;
@@ -2224,8 +2555,10 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
     // The depth tile is the host's own depth base (the second half of its tiles), not 0: 0 would
     // place the surface's depth over the host's colour tiles, so any depth write while the
     // surface is bound would corrupt the frame being drawn.
-    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, r->hostTileEnd / 2);
-    r->boundShader = -2;
+    if (!alreadyBound) {
+        xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, r->hostTileEnd / 2);
+        r->boundShader = -2;
+    }
 
     // A surface's own projection: an orthographic view over it with (0,0) at its top-left.
     // Runner_updateCameraViewSimple uses a negative height for its Y-down world projection;
@@ -2247,10 +2580,10 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
     Matrix4f_LookAt(&camera->viewMatrix, cx, cy, -16000.0f, cx, cy, 16000.0f, 0.0f, 1.0f, 0.0f);
     x360ApplyProjection(renderer, &camera->viewMatrix, &camera->projectionMatrix);
 
-    xsdk_gpu_set_viewport(0.0f, 0.0f, (float)s->targetWidth, (float)s->targetHeight, 0.0f, 1.0f);
-    xsdk_gpu_set_scissor(0, 0, s->targetWidth, s->targetHeight);
+    xsdk_gpu_set_viewport(0.0f, 0.0f, (float)s->width, (float)s->height, 0.0f, 1.0f);
+    xsdk_gpu_set_scissor(0, 0, s->width, s->height);
     renderer->CPortX = 0; renderer->CPortY = 0;
-    renderer->CPortW = (int32_t)s->targetWidth; renderer->CPortH = (int32_t)s->targetHeight;
+    renderer->CPortW = (int32_t)s->width; renderer->CPortH = (int32_t)s->height;
 
     // Clear after the surface's own viewport and scissor are installed. When this ran before them
     // the quad was rasterised with the host framebuffer's rectangle, so stale texels outside that
@@ -2259,6 +2592,45 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
         x360DrawFullTargetQuad(r, 0x000000, 0.0f);
         s->regionCleared = true;
     }
+    return true;
+}
+
+// Restores the application surface as the target.  This is deliberately separate from the generic
+// user-surface path: when the target is restored implicitly (surface_reset_target with an empty
+// stack) the room camera and logical viewport must come back, even though the application surface
+// itself is eDRAM-backed and padded to a POT texture size.  Explicit
+// surface_set_target(application_surface) keeps using x360BindSurfaceTarget and SURFACE_CAMERA.
+static bool x360BindApplicationSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surface *s) {
+    x360FlushBatch(r);
+
+    // Remember whether this is a host-framebuffer fallback and what port to restore before the
+    // saved state is consumed.  App-surface rendering uses logical dimensions, not the previous
+    // (possibly letterboxed) host port.
+    const bool savedState = r->viewStateSaved;
+    const int32_t savedX = r->savedCPortX;
+    const int32_t savedY = r->savedCPortY;
+    const int32_t savedW = r->savedCPortW;
+    const int32_t savedH = r->savedCPortH;
+
+    if (s != NULL && s->hasRegion) {
+        if (r->boundSurface != surfaceID) {
+            if (r->boundSurface >= 0) x360ResolveBoundSurface(r);
+            if (r->frameActive && r->shadersReady) {
+                xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile,
+                    r->hostTileEnd / 2);
+                r->boundShader = -2;
+            }
+        }
+        r->boundSurface = surfaceID;
+        x360SetPort(r, 0, 0, s->width, s->height);
+    } else {
+        // No eDRAM-backed application surface: the host framebuffer is the application surface.
+        x360BindHostTarget(r);
+        if (savedState) x360SetPort(r, savedX, savedY, savedW, savedH);
+        else x360ReapplyPort(r);
+    }
+
+    x360RestoreViewProjection(r);
     return true;
 }
 
@@ -2420,6 +2792,67 @@ static int32_t x360AllocTpagSlot(X360Renderer *r) {
     return (int32_t)index;
 }
 
+// Captures the top-left aligned part of a bound eDRAM surface into a tiled dynamic page with a
+// GPU resolve. The resolve copies the source region into the page at the same coordinates, so the
+// TPAG crops the requested rectangle with sourceX/sourceY. This is the path the old port proved on
+// hardware for the Muffet and Undying Undyne screen effects; it avoids the slow CPU readback and
+// re-upload and cannot invert or re-pitch the captured rows.
+static bool x360ResolveSurfaceRegion(X360Renderer *r, int32_t surfaceID, X360Surface *s,
+    int32_t x, int32_t y, int32_t w, int32_t h, uint32_t *outPageIndex,
+    int32_t *outPageW, int32_t *outPageH)
+{
+    if (!r->frameActive || !r->shadersReady) return false;
+    if (!s->hasRegion || !s->textureReady) return false;
+    // A resolve reads the current colour target. The screen effects run while the room still
+    // draws into the application surface; a capture after the target moved elsewhere is left to
+    // the CPU fallback, which reads the surface's resolved texture instead.
+    if (r->boundSurface != surfaceID) return false;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0) return false;
+    if (x >= s->width || y >= s->height) return false;
+
+    // The resolve API lays the source surface out with the destination texture's whole pitch, not
+    // the bound target's. The page must therefore be as wide as the source target (its eDRAM
+    // pitch), or rows after the first 32 address the wrong tiles and the capture is scrambled. The
+    // requested rectangle is cropped through the TPAG's sourceX/sourceY rather than by shrinking
+    // the page.
+    int32_t pageW = (int32_t)s->targetWidth;
+    int32_t pageH = (y + h + 31) & ~31;
+    if (pageW > (int32_t)s->targetWidth) pageW = (int32_t)s->targetWidth;
+    if (pageH > (int32_t)s->targetHeight) pageH = (int32_t)s->targetHeight;
+    if (pageW <= 0 || pageH <= 0) return false;
+
+    const uint32_t pageIndex = x360AllocDynamicPage(r);
+    if (pageIndex == UINT32_MAX) return false;
+    X360Page *page = &r->pages[pageIndex];
+    const NTSTATUS status = xsdk_texture_create(
+        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)pageW, (uint32_t)pageH, 1, true);
+    if (!NT_SUCCESS(status)) {
+        logWarn("X360: sprite_create_from_surface resolve texture creation failed: 0x%08X\n",
+            (unsigned)status);
+        return false;
+    }
+
+    // Do not let the capture clear the surface it is reading. The resolve undoes the target, so
+    // put the surface back exactly as the room had it before returning to the caller.
+    xsdk_gpu_set_resolve_clears(false, false);
+    xsdk_gpu_resolve_texture_rect(
+        &page->texture, 0, 0, (uint32_t)pageW, (uint32_t)pageH, 0);
+    xsdk_gpu_set_resolve_clears(true, true);
+    xsdk_gpu_set_target_at(s->targetWidth, s->targetHeight, s->colorTile, r->hostTileEnd / 2);
+    r->boundShader = -2;
+    x360ReapplyPort(r);
+
+    page->loaded = true;
+    page->failed = false;
+    page->width = pageW;
+    page->height = pageH;
+    page->pot = ((pageW & (pageW - 1)) == 0) && ((pageH & (pageH - 1)) == 0);
+    *outPageIndex = pageIndex;
+    *outPageW = pageW;
+    *outPageH = pageH;
+    return true;
+}
+
 // sprite_create_from_surface: bakes a rectangle of a surface into a new sprite. The pixels get a
 // texture page of their own (a dynamic page), a TPAG item and a SPRT entry, all above the counts
 // the data.win supplied, so a later sprite_delete can free exactly what this made.
@@ -2437,73 +2870,96 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
     // A pending batch may reference a page this call is about to reuse, so drain it first.
     x360FlushBatch(r);
 
-    X360Surface *s = x360SurfaceAt(r, surfaceID);
+    // application_surface is the sentinel while the host framebuffer serves as it. Ask for a real
+    // eDRAM-backed application surface, and capture that instead: the sprite coordinates are in
+    // the game's logical space, which the letterboxed host framebuffer does not share. The first
+    // call after the request still sees the sentinel and returns -1; the effect that uses it
+    // retries every Draw, so it recovers on the next frame once the surface exists.
+    int32_t targetID = surfaceID;
+    if (surfaceID == APPLICATION_SURFACE_ID) {
+        r->appSurfaceRequested = true;
+        targetID = r->appSurfaceId;
+    }
+
+    X360Surface *s = (targetID >= 0) ? x360SurfaceAt(r, targetID) : NULL;
     if (s == NULL || !s->textureReady) {
         logWarn("X360: sprite_create_from_surface on a surface that cannot be read\n");
         return -1;
     }
 
-    // Read the whole surface (x360SurfaceGetPixels resolves it first if it is bound), then crop
-    // the requested rectangle. The surface texture is top-left addressed, as GameMaker's source
-    // rectangle is, so the crop is a straight copy.
-    uint8_t *full = (uint8_t *)safeMalloc((size_t)s->width * (size_t)s->height * 4u);
-    if (full == NULL) return -1;
-    if (!x360SurfaceGetPixels(renderer, surfaceID, full)) {
-        free(full);
-        return -1;
-    }
-
-    uint8_t *pixels = (uint8_t *)safeCalloc((size_t)w * (size_t)h, 4u);
-    if (pixels == NULL) {
-        free(full);
-        return -1;
-    }
-    for (int32_t row = 0; row < h; row++) {
-        const int32_t sy = y + row;
-        uint8_t *dstRow = pixels + (size_t)row * (size_t)w * 4u;
-        if (sy < 0 || sy >= s->height) continue; // outside the surface: leave transparent black
-        for (int32_t col = 0; col < w; col++) {
-            const int32_t sx = x + col;
-            if (sx < 0 || sx >= s->width) continue;
-            memcpy(dstRow + (size_t)col * 4u, full + ((size_t)sy * (size_t)s->width + (size_t)sx) * 4u, 4);
+    uint32_t pageIndex = UINT32_MAX;
+    int32_t pageW = w, pageH = h;
+    int32_t sourceX = 0, sourceY = 0;
+    if (!removeback && x360ResolveSurfaceRegion(
+            r, targetID, s, x, y, w, h, &pageIndex, &pageW, &pageH)) {
+        sourceX = x;
+        sourceY = y;
+    } else {
+        // Read the whole surface (x360SurfaceGetPixels resolves it first if it is bound), then
+        // crop the requested rectangle. The surface texture is top-left addressed, as GameMaker's
+        // source rectangle is, so the crop is a straight copy.
+        uint8_t *full = (uint8_t *)safeMalloc((size_t)s->width * (size_t)s->height * 4u);
+        if (full == NULL) return -1;
+        if (!x360SurfaceGetPixels(renderer, targetID, full)) {
+            free(full);
+            return -1;
         }
-    }
-    free(full);
 
-    if (removeback) {
-        // GameMaker keys on the region's bottom-left pixel: every pixel of that colour becomes
-        // fully transparent. The region is top-left addressed, so bottom-left is (0, h - 1).
-        const uint8_t *key = pixels + (size_t)(h - 1) * (size_t)w * 4u;
-        const uint8_t kr = key[0], kg = key[1], kb = key[2];
-        for (int32_t i = 0; i < w * h; i++) {
-            uint8_t *p = pixels + (size_t)i * 4u;
-            if (p[0] == kr && p[1] == kg && p[2] == kb) p[3] = 0;
+        uint8_t *pixels = (uint8_t *)safeCalloc((size_t)w * (size_t)h, 4u);
+        if (pixels == NULL) {
+            free(full);
+            return -1;
         }
-    }
+        for (int32_t row = 0; row < h; row++) {
+            const int32_t sy = y + row;
+            uint8_t *dstRow = pixels + (size_t)row * (size_t)w * 4u;
+            if (sy < 0 || sy >= s->height) continue; // outside the surface: leave transparent black
+            for (int32_t col = 0; col < w; col++) {
+                const int32_t sx = x + col;
+                if (sx < 0 || sx >= s->width) continue;
+                memcpy(dstRow + (size_t)col * 4u,
+                    full + ((size_t)sy * (size_t)s->width + (size_t)sx) * 4u, 4);
+            }
+        }
+        free(full);
 
-    const uint32_t pageIndex = x360AllocDynamicPage(r);
-    if (pageIndex == UINT32_MAX) {
+        if (removeback) {
+            // GameMaker keys on the region's bottom-left pixel: every pixel of that colour becomes
+            // fully transparent. The region is top-left addressed, so bottom-left is (0, h - 1).
+            const uint8_t *key = pixels + (size_t)(h - 1) * (size_t)w * 4u;
+            const uint8_t kr = key[0], kg = key[1], kb = key[2];
+            for (int32_t i = 0; i < w * h; i++) {
+                uint8_t *p = pixels + (size_t)i * 4u;
+                if (p[0] == kr && p[1] == kg && p[2] == kb) p[3] = 0;
+            }
+        }
+
+        pageIndex = x360AllocDynamicPage(r);
+        if (pageIndex == UINT32_MAX) {
+            free(pixels);
+            return -1;
+        }
+        X360Page *page = &r->pages[pageIndex];
+        const NTSTATUS status = xsdk_texture_create(
+            &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, false);
+        if (!NT_SUCCESS(status)) {
+            free(pixels);
+            logWarn("X360: sprite_create_from_surface texture creation failed: 0x%08X\n",
+                (unsigned)status);
+            return -1;
+        }
+        x360ClearTransparentRgb(pixels, (size_t)w * (size_t)h);
+        xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
+        xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
         free(pixels);
-        return -1;
+
+        page->loaded = true;
+        page->failed = false;
+        page->width = w;
+        page->height = h;
+        page->pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
     }
     X360Page *page = &r->pages[pageIndex];
-    const NTSTATUS status = xsdk_texture_create(
-        &page->texture, XSDK_FORMAT_R8G8B8A8, (uint32_t)w, (uint32_t)h, 1, false);
-    if (!NT_SUCCESS(status)) {
-        free(pixels);
-        logWarn("X360: sprite_create_from_surface texture creation failed: 0x%08X\n", (unsigned)status);
-        return -1;
-    }
-    x360ClearTransparentRgb(pixels, (size_t)w * (size_t)h);
-    xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
-    xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
-    free(pixels);
-
-    page->loaded = true;
-    page->failed = false;
-    page->width = w;
-    page->height = h;
-    page->pot = ((w & (w - 1)) == 0) && ((h & (h - 1)) == 0);
 
     const int32_t tpagIndex = x360AllocTpagSlot(r);
     if (tpagIndex < 0) {
@@ -2513,8 +2969,8 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
     }
     TexturePageItem *tpag = &dw->tpag.items[tpagIndex];
     tpag->present = true;
-    tpag->sourceX = 0;
-    tpag->sourceY = 0;
+    tpag->sourceX = (uint16_t)sourceX;
+    tpag->sourceY = (uint16_t)sourceY;
     tpag->sourceWidth = (uint16_t)w;
     tpag->sourceHeight = (uint16_t)h;
     tpag->targetX = 0;
@@ -2623,6 +3079,21 @@ static bool x360SurfaceExists(Renderer *renderer, int32_t surfaceID) {
 
 static bool x360SetRenderTarget(Renderer *renderer, int32_t surfaceID, bool implicitApplicationSurface) {
     X360Renderer *r = (X360Renderer *)renderer;
+    Runner *runner = renderer->runner;
+
+    // An implicit application-surface restore is not the same operation as an explicit
+    // surface_set_target(application_surface).  The former returns from a user surface to the
+    // room view; the latter treats the application surface as a drawable user target.
+    if (implicitApplicationSurface && surfaceID == APPLICATION_SURFACE_ID &&
+        (runner == NULL || runner->applicationSurfaceId == APPLICATION_SURFACE_ID)) {
+        return x360BindApplicationSurfaceTarget(r, surfaceID, NULL);
+    }
+    if (implicitApplicationSurface && runner != NULL &&
+        surfaceID == runner->applicationSurfaceId && surfaceID >= 0) {
+        X360Surface *app = x360SurfaceAt(r, surfaceID);
+        return x360BindApplicationSurfaceTarget(r, surfaceID, app);
+    }
+
     if (surfaceID == APPLICATION_SURFACE_ID && !implicitApplicationSurface) {
         // Explicit GML surface_set_target(application_surface): the title needs it as a target.
         r->appSurfaceRequested = true;

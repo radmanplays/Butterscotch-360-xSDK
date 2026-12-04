@@ -1,8 +1,8 @@
 # Porting Status
 
-**Last updated:** 2026-11-30 (including removal of the redundant frame-start clear). A clean Release
+**Last updated:** 2026-12-04 (surface capture / application-surface contract). A clean Release
 build of the full engine produces SHA-256
-`9688866f5ce205ddbbee37c584928d777b830ee0dec2fd8ad1d1b906a2ed6d9e`. Native AArch64 Xenia Edge,
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`. Native AArch64 Xenia Edge,
 with local configuration and patches, boots Undertale, Deltarune and Pizza Tower; clean-folder
 Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU page evictions. Real Undertale and
 Deltarune frames were captured from the Xenia Edge child window. On physical hardware the user
@@ -10,10 +10,28 @@ reports Undertale runs fine with very small visual glitches, Deltarune runs but 
 work, and Pizza Tower is very slow/laggy with many visual bugs; these console results are
 user-reported, not independently verified here. Audible audio and actual input effects remain
 unverified on this host.
+
+**2026-12-04 surface-capture update:** `x360SetRenderTarget()` now distinguishes an implicit
+application-surface restore from an explicit `surface_set_target(application_surface)` and saves /
+restores view, projection, camera and CPort state when switching targets. `x360CreateSpriteFromSurface()`
+resolves the real eDRAM-backed application surface into a dynamic texture page and TPAG/sprite, with
+a CPU-readback fallback for out-of-bounds rectangles; dynamic pages are kept out of the static TXTR
+LRU so live captured sprites cannot be evicted. A dev-only self-test (disabled in the release build)
+passed on the real application surface: `readOk=1 mismatches=0`, sprite `2583`, TPAG `src=240,180
+160x120`, page `26` (`640x320`), `sprite-page: mismatches=0`, `drawn-sprite: mismatches=0`, and a
+recreate returned the same sprite id. A temporary Xenia-only `obj_fakeborderdraw` injection at
+Undertale frame 2705 produced a `770x143` capture from `(-68,250)`; the generated crop matched the
+640x480 application-surface readback pixel-for-pixel (`mismatches=0`), with outside-surface pixels
+transparent. Those injections and raw dumps were removed before the clean build. The actual Muffet
+pet scene and dying Undyne were not reached through normal gameplay, Hotland's triangle corruption
+was not reproduced, and no physical-console verification was possible. No emulator/device MCP was
+available; verification used local builds and Xenia Edge scripts only. The pre-existing 164 deletions
+remain untouched, and `docs/PORTING_SPEC.md` was not modified.
+
 **Branch:** `xbox360`
 **Current milestone:** 5 — runtime verification and hardening. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-(SHA-256 `9688866f5ce205ddbbee37c584928d777b830ee0dec2fd8ad1d1b906a2ed6d9e`). On a
+(SHA-256 `f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`). On a
 native AArch64 Xenia Edge build it loads Undertale, Deltarune and Pizza Tower; Deltarune reaches
 `PLACE_CHAPTER_SELECT_2x` and the chapter `game_change()` handoff now reports Windows to the VM so
 sibling `chapterN_windows/data.win` files load. Undertale and Deltarune frames were captured in
@@ -624,7 +642,7 @@ difference), confirming reproducibility.
 | `butterscotch.xex` | 3,485,696 bytes | `6a0f071ab3e80e19f820f9cefb2b738ab380bd8e45cbf56a90b2f70fe09ca788` |
 
 That table is the historical Milestone 5 video build. The current branch tip builds SHA-256
-`bb8d3f026b9cbca605a5f3c1fce29ee4507304d9658678d4a26bc5943c890e04`.
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`.
 
 `tools/xbox360/package.sh <workspace>/engine-video <workspace>/dist-video` was run against this
 build, and `dist-video/butterscotch.xex` hashes to `6a0f071a…` — the package holds exactly this

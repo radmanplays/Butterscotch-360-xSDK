@@ -27,6 +27,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  UPSTREAM_URL: https://github.com/ButterscotchRunner/Butterscotch.git
   XSDK_URL: https://github.com/xenosworks/xsdk
   SYNC_BRANCH: automation/upstream-sync
   AUTHOR_NAME: radmanplays
@@ -53,7 +54,15 @@ jobs:
 
       - name: Fetch upstream Butterscotch
         run: |
-          git fetch upstream main
+          # actions/checkout only configures the fork's origin remote. The scheduled
+          # runner is a fresh clone, so upstream must be added here instead of
+          # assuming it exists in the local git config.
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "$UPSTREAM_URL"
+          else
+            git remote add upstream "$UPSTREAM_URL"
+          fi
+          git fetch --no-tags upstream main
           echo "base=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "upstream=$(git rev-parse upstream/main)" >> "$GITHUB_ENV"
           echo "new_upstream=$(git rev-list --count HEAD..upstream/main)" >> "$GITHUB_ENV"
