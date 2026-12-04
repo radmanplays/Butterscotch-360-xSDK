@@ -12,6 +12,7 @@ name: Upstream and xSDK sync check
 #     being re-created, so the workflow cannot spam PRs on subsequent runs.
 #   * Nothing is auto-merged: a human reviews the PR. No force pushes are made to
 #     the protected base branch, only to the dedicated automation branch.
+#   * This fork owns `.github/workflows/`; upstream changes there are not imported.
 
 on:
   schedule:
@@ -111,8 +112,18 @@ jobs:
             echo "### Butterscotch upstream ($base -> $upstream)" >> "$RUNNER_TEMP/sync-body.md"
             git log --format='- %h %s' "$base..upstream/main" | head -n 40 >> "$RUNNER_TEMP/sync-body.md"
             echo >> "$RUNNER_TEMP/sync-body.md"
-            if git merge --no-ff --no-edit upstream/main; then
-              applied=yes
+            # Stop before committing so this fork's workflow directory can be restored
+            # after taking all other upstream changes. The restore updates both the
+            # index and the working tree, including removing upstream-added workflows.
+            if git merge --no-commit --no-ff upstream/main; then
+              if git restore --source="$base" --staged --worktree -- .github/workflows/; then
+                applied=yes
+              else
+                git merge --abort
+                echo "Upstream merge succeeded, but restoring this fork's workflows failed; merge aborted." >> "$GITHUB_STEP_SUMMARY"
+                echo "**Upstream merge aborted:** could not restore this fork's workflow files." >> "$RUNNER_TEMP/sync-body.md"
+                echo >> "$RUNNER_TEMP/sync-body.md"
+              fi
             else
               conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
               git merge --abort
