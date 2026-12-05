@@ -869,3 +869,64 @@ the `upstream` remote.
 **Why:** The reference repositories use a different graphics API and architecture. Adapting the
 algorithm keeps the existing xSDK renderer, preserves the project's licensing and attribution
 model, and avoids importing XDK/OXDK-specific code that cannot be maintained here.
+
+## D-043 — Reserve the whole local-slot range on the fixed VM locals stack
+
+**Status:** Accepted (2026-12-05)
+
+**Decision:** `resolveLocalSlot()` calls `reserveLocalSlots(ctx, slot)`. The helper verifies that
+the frame is the topmost frame, that `localsTop` still equals the frame's base plus
+`localVarsCount`, and that the requested end fits in `VM_LOCALS_STACK_SIZE`. It grows the frame by
+the actual `slot + 1 - localVarsCount` entries, initialises every added `RValue` with
+`RValue_makeUndefined()`, and advances `localVarsCount` and `localsTop` by that same amount.
+Capacity failure, non-topmost growth and inconsistent frame state are hard VM errors rather than
+assertions that disappear in Release. The call-frame entry path also checks capacity with
+`requireMessageFormatted`.
+
+**Why:** Commit `e72eb14` replaced the old heap-grown local array with a fixed stack but advanced
+the count by one for any out-of-range slot. A nested call to the same code can extend the shared
+slot map by several entries while the outer frame is suspended. When the outer frame resumes, its
+map entry can be several positions past its recorded `localVarsCount`; the old code then returned a
+slot outside the frame's reserved range and advanced the stack top by one, letting the frame read
+or write another frame's locals. The deterministic self-test fails on the old behaviour for WAD 14,
+16 and 17 and passes after this change. `c987546` is the first known good revision in the surface
+sequence; `9f1907e` is the first bad revision because it merges `e72eb14`.
+
+## D-044 — Reject right/bottom-overflowing capture rectangles at the GPU resolver
+
+**Status:** Accepted (2026-12-05)
+
+**Decision:** `x360ResolveSurfaceRegion()` rejects negative origins, zero/negative sizes, origins
+outside the surface and any rectangle for which `x + w > width` or `y + h > height`, using signed
+64-bit arithmetic. Rejected rectangles go through the CPU readback path, which already clips
+per pixel and leaves outside-surface pixels transparent. The CPU crop adds the source coordinate
+and destination row/column in 64-bit arithmetic before narrowing, and the readback/page
+allocations reject 32-bit `size_t` and pitch overflow. The page-height calculation is also done in
+64-bit arithmetic before being clamped to the target height.
+
+**Why:** The Xenos resolve has no source clipping; a rectangle crossing the logical surface edge
+would capture eDRAM padding or stale texels. The CPU fallback is slower but correct for these
+call sites, including `obj_fakeborderdraw`'s negative/overhanging crop. The development capture
+self-test now exercises negative and right/bottom-out-of-bounds crops in addition to the original
+in-bounds crop, and passed in Xenia Edge at `room_introstory`.
+
+## D-045 — Keep VM and capture diagnostics behind explicit development build options
+
+**Status:** Accepted (2026-12-05)
+
+**Decision:** `ENABLE_VM_SELFTESTS` (compile definition `ENABLE_VM_SELFTESTS`) adds the
+`--selftest-vm-locals` entry point. `ENABLE_X360_SELFTESTS` defines `X360_CAPTURE_SELFTEST=1` for
+the deterministic renderer test. `ENABLE_X360_CAPTURE_PROFILE` defines `X360_CAPTURE_PROFILE=1` for
+aggregate capture/resolve/readback/fence/allocation/upload/flush counters, logged every 60
+captures. `X360_PROFILER_FRAMES` enables the existing GML profiler at a chosen frame interval. All
+are off in the clean Release build.
+
+**Why:** These hooks are valuable for reproducing the regression and for future bisects, but the
+renderer self-test changes draw state and the capture profiler writes to the synchronous console
+log. Keeping them behind CMake options preserves normal gameplay and makes the release build
+reproducible. The clean Release XEX built twice with SHA-256
+`4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14`; the diagnostic build that
+enables all hooks also compiles, and its renderer self-test reported `PASS (0 failure(s))` in Xenia
+Edge at `room_introstory`. The actual Muffet, dying-Undyne, Hotland and frame-time checks remain
+unverified because the local Xenia Edge host did not present a guest frame and the scenes were not
+reached.

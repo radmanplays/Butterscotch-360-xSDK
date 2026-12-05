@@ -330,6 +330,13 @@ static inline char* VM_createDedupKey(const char* callerName, const char* funcNa
     return dedupKey;
 }
 
+#ifdef ENABLE_VM_SELFTESTS
+// Development-only deterministic regression test for local-slot growth across nested calls.
+bool VM_runLocalSlotSelfTest(void);
+// Development-only deterministic regression test for the argument/default-slot stack contract.
+bool VM_runArgumentSelfTest(void);
+#endif
+
 // ===[ Trace Helpers ]===
 
 #ifdef ENABLE_VM_TRACING

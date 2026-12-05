@@ -6,13 +6,17 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-12-04 (HEAD `3be2ef0`). Native AArch64 Xenia Edge, with local patches/config,
-boots Undertale, Deltarune and Pizza Tower; clean-folder Deltarune/Pizza Tower runs exercise
-BZ2/QOI TXTR loads and LRU evictions. The current XEX SHA-256 is
-`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`. Maintainer checks are in
+Last updated: 2026-12-05 (branch tip `9f1907e` plus uncommitted Issue #1 fixes). Native AArch64
+Xenia Edge, with local patches/config, previously booted Undertale, Deltarune and Pizza Tower; the
+local Xenia Edge build now fails before presentation (`no guest frame presented in 2000 watchdog
+ticks`; some earlier runs also ended in SIGSEGV) even for an older XEX. A fresh clean-build run
+loaded `room_introstory` and then stalled for 75 seconds without a presented frame, so this pass has
+no new emulator scene evidence. The
+current clean Release XEX SHA-256 is
+`4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14`. Maintainer checks are in
 Xenia Edge; physical-console results on 2026-11-27 are user-reported and not independently
-verified here. Real Undertale and Deltarune frames were captured from the Xenia Edge child window;
-audible audio and actual input effects remain unverified on this Xvfb/llvmpipe host.
+verified here. Real Undertale and Deltarune frames were captured from the Xenia Edge child window in
+earlier passes; audible audio and actual input effects remain unverified on this Xvfb/llvmpipe host.
 
 **2026-12-04 surface/sprite-capture update:** the Xenos renderer now implements the renderer
 contract for implicit application-surface restores (separate from explicit
@@ -28,19 +32,34 @@ Hotland rooms, and physical console remain **unverified**. The clean Release XEX
 `f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`; no emulator/device MCP exists
 in this environment, so Xenia scene checks were local harness runs only.
 
+**2026-12-05 Issue #1 update:** the new rendering artifacts and severe slowdown are attributed to
+the fixed-VM-locals regression from upstream commit `e72eb14`, first included in the `9f1907e`
+merge. `c987546` is the first known good revision in the surface sequence; `3be2ef0` is the
+pre-surface baseline. The fixed VM reserves every requested local slot, initialises added values as
+undefined, counts the real addition and aborts on fixed-stack overflow. Nested-call and argument
+self-tests pass on WAD 14, 16 and 17. The capture resolver now rejects right/bottom-out-of-bounds
+rectangles using 64-bit arithmetic and routes them to the CPU clipping fallback. The deterministic
+renderer self-test now also covers negative and out-of-bounds crops, `removeback`, `smooth`, sprite
+origin and app-surface restoration. The diagnostic XEX executed it at `room_introstory` in Xenia
+Edge and reported `PASS (0 failure(s))`, but the emulator still stalled before presenting a guest
+frame (watchdog, with SIGSEGV in some earlier runs). Actual Muffet, dying Undyne, Hotland and
+performance results remain unverified, and no physical-console test was possible.
+
 ---
 
 ## 1. Current headline
 
 | Area | State |
 |---|---|
-| Build system (`PLATFORM=xbox360`) | full engine `.xex` cross-compiles reproducibly; current SHA-256 `f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6` |
+| Build system (`PLATFORM=xbox360`) | full engine `.xex` cross-compiles reproducibly; current SHA-256 `4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14` |
 | Platform startup / display | emulator-launched in Xenia Edge with local config/patches at 1280x720; user reports console startup for all three test titles |
 | Xenos renderer | **emulator-verified (software Vulkan)**: initialization completes, texture pages upload, and real Undertale/Deltarune frames are drawn in Xenia Edge. The earlier Deltarune blue wedge is gone in current Xenia captures after removing a redundant frame-start clear; a controlled Xenia A/B measured 120 → 240 frames in a fixed 30 s window. User reports Undertale has only very small visual glitches on console; Deltarune and Pizza Tower have significant visual bugs; hardware recheck of the wedge fix is pending |
 | Application-surface / captured sprites | **emulator-verified for controlled paths; scene-unverified**: implicit application-surface restore and `sprite_create_from_surface` resolve/readback, dynamic-page/TPAG/sprite creation were exercised in Xenia; the synthetic application-surface self-test and a temporary `obj_fakeborderdraw` capture matched their references with 0 pixel mismatches. Actual Muffet pet scene and dying Undyne were not reached; physical-console check pending |
 | Audio backend | **emulator-launched**: mixer starts at 48 kHz / 6 channels / 32 voices in one clean run. Audible output, pitch, looping and streaming not verified; some emulator runs stall in Xenia's `XAudioRegisterRenderDriverClient` emulation |
 | Input | four-controller mapping plus controller→keyboard/mouse translation and rumble (D-033, D-034) compiled; key injection under software Vulkan could not be correlated to in-game state — **unverified** |
 | Game loading / VM | Undertale, Deltarune and Pizza Tower boot in Xenia Edge; Deltarune reaches `PLACE_CHAPTER_SELECT_2x`, and the chapter handoff now loads sibling `chapterN_windows/data.win` files through `game_change()` |
+| VM local slots / arguments | **automated-test verified on host, not scene-verified**: the fixed stack reserves non-contiguous slots, initialises them as undefined and aborts instead of overflowing; nested growth and argument/default-slot self-tests pass for WAD 14/16/17. The `e72eb14` one-slot growth fails the same nested test in the temporary prefix tree |
+| Surface capture bounds | **automated-test verified in Xenia Edge; scene-unverified**: right/bottom overflows use 64-bit arithmetic and CPU clipping; the dev capture self-test adds negative, out-of-bounds, `removeback`, `smooth`, origin and app-surface restoration checks and reported `PASS (0 failure(s))` at `room_introstory`. The emulator did not present a guest frame |
 | Video playback | MPEG-1 via vendored pl_mpeg (D-035) cross-compiled; not run; Undertale uses no video |
 | Physical console testing | **user-reported 2026-11-27**: Undertale runs fine with very small visual glitches; Deltarune runs but is buggy/under work; Pizza Tower is very slow/laggy with many visual bugs. No independent console verification by the maintainer |
 

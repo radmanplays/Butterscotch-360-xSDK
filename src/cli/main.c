@@ -2,6 +2,9 @@
 #include "menu.h"
 #include <loop.h>
 #include <getopt.h>
+#ifdef ENABLE_VM_SELFTESTS
+#include <vm.h>
+#endif
 #if defined(__linux__) || defined(__APPLE__)
 #include <limits.h>
 #include <spawn.h>
@@ -126,6 +129,16 @@ void platformLog(const logType type, const char *format, va_list va) {
 
 int main(int argc, char* argv[]) {
     setbuf(stderr, NULL);
+
+#ifdef ENABLE_VM_SELFTESTS
+    // Development builds only (configure with -DENABLE_VM_SELFTESTS=ON). Not compiled into the
+    // normal release executables.
+    if (argc == 2 && strcmp(argv[1], "--selftest-vm-locals") == 0) {
+        bool ok = VM_runLocalSlotSelfTest();
+        ok = VM_runArgumentSelfTest() && ok;
+        return ok ? 0 : 1;
+    }
+#endif
 
     char** menuArguments = NULL;
     int menuArgumentCount = 0;

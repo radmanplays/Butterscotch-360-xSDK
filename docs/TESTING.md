@@ -52,10 +52,14 @@ cmake --build /tmp/opencode/engine-clean-N
 ```
 
 Both builds produced `/tmp/opencode/engine-clean-{1,2}/butterscotch.xex` with identical SHA-256
-`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`.
+`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`. The Issue #1 fix tree was
+later built twice from clean directories into `/tmp/opencode/engine-issue1-clean{3,4}`; both XEX
+files are byte-identical at SHA-256
+`4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14` (3,506,176 bytes).
 
-The dev-only capture self-test is guarded by `X360_CAPTURE_SELFTEST`; the define is commented out
-in the release source. When enabled against the real application surface it reported:
+The dev-only capture self-test is guarded by the `ENABLE_X360_SELFTESTS` CMake option (which
+defines `X360_CAPTURE_SELFTEST=1`); it is `OFF` by default and not compiled into the clean Release
+build. When enabled against the real application surface it reported:
 
 - `X360 capture-test surface: readOk=1 mismatches=0`
 - `sprite_create_from_surface returned 2583`
@@ -397,7 +401,7 @@ beside the XEX to turn the translation off for a specific game.
 Two clean out-of-tree Release builds at that point produced byte-identical XEX files with SHA-256
 `d7d39c4208783f9899b00aa4197df8d04813c4eaa600b9a16cdacba5b5e25446`. The current working tree's
 two clean builds are byte-identical at
-`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`.
+`4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14`.
 
 ### Emulator recheck with five-minute runs (2026-11-26)
 
@@ -524,3 +528,109 @@ Not independently verified by the maintainer.
 
 The user's Deltarune report predates the frame-start clear removal; physical-console verification of
 the wedge fix is still pending.
+
+## 2026-12-05: Issue #1 VM regression, capture bounds and build verification
+
+This pass tested the branch tip `9f1907e` with uncommitted fixes in a detached worktree. No commit,
+push, stage or workspace reset was performed; the 164 pre-existing deletions in `/tmp/opencode/bs-src`
+and `docs/PORTING_SPEC.md` were not touched.
+
+### Revision bisect and VM regression
+
+| Revision | Role | Observed behaviour |
+|---|---|---|
+| `3be2ef0` | Pre-surface baseline | Old heap-grown `localVars` implementation allocates `slot + 1`; no new fixed-stack regression |
+| `c987546` | Surface implementation, before the upstream VM merge | Contains the same old heap-grown local implementation; first known good revision in this sequence |
+| `e72eb14` | Upstream “Change local variable allocation strategy” | Introduces fixed VM locals stack and one-slot growth; this is the introducing commit |
+| `9f1907e` | Upstream-sync merge (branch tip) | First bad revision; includes `e72eb14` but no later `x360_renderer.c` change |
+
+The synthetic nested-call test expands the same code's local-slot map from two to six entries in an
+inner call, then resumes the outer frame and accesses slots 2–5. On the pre-fix `9f1907e` logic in
+`/tmp/opencode/wt-prefix` it fails for every enabled WAD:
+
+```text
+Error: VM locals self-test failed at line 85 (WAD 14): outer.localVarsCount == 6 && ctx.localsTop == 6
+Error: VM locals self-test failed at line 85 (WAD 16): outer.localVarsCount == 6 && ctx.localsTop == 6
+Error: VM locals self-test failed at line 85 (WAD 17): outer.localVarsCount == 6 && ctx.localsTop == 6
+prefix-selftest-exit=1
+```
+
+The fixed tree passes the same test and the argument/default-slot test:
+
+```text
+$ /tmp/opencode/vm-selftest-build/butterscotch --selftest-vm-locals
+VM locals self-test: PASS
+VM argument self-test: PASS
+selftest-exit=0
+```
+
+The argument test executes a synthetic `return 42` script with two declared parameters for WAD 14,
+16 and 17. It checks that no-argument calls leave two undefined default slots, a supplied string
+argument survives as an independent copy, defaults remain undefined, and callee locals are freed.
+The test is compiled only with `-DENABLE_VM_SELFTESTS=ON`.
+
+### Renderer capture bounds and self-test extensions
+
+`x360ResolveSurfaceRegion()` now rejects rectangles whose `x + w` or `y + h` exceeds the logical
+surface using 64-bit arithmetic, so the GPU resolve never reads eDRAM padding. Such rectangles use
+the CPU readback/clipping path, which leaves outside-surface pixels transparent; that path also
+performs crop-coordinate addition and readback/page-buffer size checks in 64-bit arithmetic so
+extreme coordinates or dimensions cannot overflow. The development
+self-test was extended to check a negative-coordinate crop, a right/bottom out-of-bounds crop,
+`removeback` colour keying, `smooth`, `xorig`/`yorig`, and restoration of the application surface,
+CPort and view state. The `ENABLE_X360_SELFTESTS=ON` diagnostic XEX
+(SHA-256 `5b2a41d161c0305f9ea25f3f1c463d28d309e83708ef6096ecad876a70699d38`) executed the test at
+`room_introstory` in Xenia Edge before the emulator presented a guest frame. It passed:
+
+```text
+X360 capture-test surface: readOk=1 mismatches=0
+X360 capture-test sprite: 160x120 tpag src=240,180 160x120 tgt=0,0 160x120 page=26 pageSize=640x320
+X360 capture-test sprite-page: mismatches=0 (0=pass)
+X360 capture-test drawn-sprite: mismatches=0 (0=pass)
+X360 capture-test: recreate returned 2583 (first was 2583)
+X360 capture-test: PASS (0 failure(s))
+```
+
+The silent negative-coordinate and right/bottom CPU-fallback cases, `removeback`, `smooth`, origin
+and state-restoration checks all completed without a failure message. This is synthetic renderer
+evidence, not proof that the real Muffet or dying-Undyne scenes are fixed.
+
+### Build and tool results
+
+`git diff --check` exited 0. Clean Release builds into `/tmp/opencode/engine-issue1-clean3` and
+`/tmp/opencode/engine-issue1-clean4` both succeeded and produced the identical XEX:
+
+```text
+4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14  butterscotch.xex
+```
+
+The first parallel build hit a transient toolchain internal compiler error under host memory
+pressure; rebuilding with `-j2` completed with exit 0. The clean build uses the standard command:
+
+```bash
+cmake -S /tmp/opencode/wt-fix -B /tmp/opencode/engine-issue1-cleanN -G Ninja \
+  -DPLATFORM=xbox360 -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+  -DENABLE_XBOX360_RENDERER=ON \
+  -DCMAKE_TOOLCHAIN_FILE=/tmp/opencode/ref/xsdk/cmake/xsdk.cmake \
+  -DXSDK_TOOLCHAIN=/tmp/opencode/xsdk-gcc -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/opencode/engine-issue1-cleanN -j2
+```
+
+The diagnostic Xbox build with `-DENABLE_X360_SELFTESTS=ON -DENABLE_VM_SELFTESTS=ON
+-DENABLE_X360_CAPTURE_PROFILE=ON -DX360_PROFILER_FRAMES=60` also compiled with exit 0 and produced
+the self-test XEX above. Its run confirmed that the GML profiler interval is active, but the
+profiler output is from `room_introstory`, not a valid before/after scene benchmark.
+
+### Xenia and scene status
+
+The local Xenia Edge environment now stops before presentation with
+`no guest frame presented in 2000 watchdog ticks`, and some earlier runs also ended in a SIGSEGV,
+including a previously working XEX. A fresh 75-second clean-build smoke run loaded `data.win`,
+initialised the renderer and audio, loaded `room_introstory`, and then stalled without presenting a
+guest frame; the process was stopped by `timeout` (exit 124), not by a clean game exit. Consequently
+this pass did **not** scene-verify Muffet's pet stage, dying Undyne, Hotland, or post-scene gameplay,
+and it has no valid new before/after frame-time numbers. The diagnostic run did execute the
+synthetic capture self-test and passed it, and an earlier diagnostic Xenia run reached `room_battle`,
+but neither is evidence that the actual scenes are fixed. No physical Xbox 360 was available. All
+rendering/performance claims above are limited to build, host VM and Xenia synthetic self-test
+verification unless explicitly labelled otherwise.

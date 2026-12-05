@@ -1,13 +1,16 @@
 # Porting Status
 
-**Last updated:** 2026-12-04 (surface capture / application-surface contract). A clean Release
-build of the full engine produces SHA-256
-`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`. Native AArch64 Xenia Edge,
-with local configuration and patches, boots Undertale, Deltarune and Pizza Tower; clean-folder
-Deltarune/Pizza Tower runs exercise BZ2/QOI TXTR loads and LRU page evictions. Real Undertale and
-Deltarune frames were captured from the Xenia Edge child window. On physical hardware the user
-reports Undertale runs fine with very small visual glitches, Deltarune runs but is buggy/under
-work, and Pizza Tower is very slow/laggy with many visual bugs; these console results are
+**Last updated:** 2026-12-05 (VM local-slot regression, capture bounds and opt-in profiling). A clean
+Release build of the full engine produces SHA-256
+`4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14`. Native AArch64 Xenia Edge,
+with local configuration and patches, previously booted Undertale, Deltarune and Pizza Tower; during
+this pass the installed Xenia Edge build failed before presentation (watchdog
+`no guest frame presented in 2000 watchdog ticks`; some earlier runs also ended in SIGSEGV),
+including an older XEX that had previously run. A fresh clean-build run loaded `room_introstory` and
+then stalled without presenting a frame for 75 seconds. The emulator blocker therefore prevents new
+scene evidence in this pass. On physical
+hardware the user reports Undertale runs fine with very small visual glitches, Deltarune runs but is
+buggy/under work, and Pizza Tower is very slow/laggy with many visual bugs; these console results are
 user-reported, not independently verified here. Audible audio and actual input effects remain
 unverified on this host.
 
@@ -28,10 +31,29 @@ was not reproduced, and no physical-console verification was possible. No emulat
 available; verification used local builds and Xenia Edge scripts only. The pre-existing 164 deletions
 remain untouched, and `docs/PORTING_SPEC.md` was not modified.
 
+**2026-12-05 regression update (branch tip `9f1907e`):** the new large-scale artifacts and slowdown
+were traced to a VM local-slot regression introduced by `e72eb14` and first present in the
+`9f1907e` upstream-sync merge, not to a later change in `x360_renderer.c`. `c987546`, which contains
+the surface implementation but not `e72eb14`, is the first known good revision in this sequence;
+`3be2ef0` is the earlier pre-surface baseline. The new fixed VM locals stack must reserve every slot
+through the requested index, initialise the added RValues as undefined, and advance
+`localVarsCount`/`localsTop` by the real amount; overflow now aborts instead of writing past the
+fixed stack. A deterministic nested-call self-test fails on the old one-slot growth for WAD 14, 16
+and 17 and passes on the fixed code. The argument/default-slot stack contract also has a synthetic
+`return 42` self-test, and callback argument-region leaks in `array_sort` and `json_load` were
+fixed. Surface capture now rejects right/bottom-overflowing regions with 64-bit arithmetic and
+routes them to the CPU clipping fallback; the dev-only capture self-test was extended for negative
+and out-of-bounds crops, `removeback`, `smooth`, origin and app-surface restoration. The diagnostic
+XEX executed that test at `room_introstory` in Xenia Edge and reported `PASS (0 failure(s))`, with
+0 mismatches for the application surface, GPU crop, drawn sprite and recreate. The emulator then
+stalled before presenting a guest frame (watchdog, with SIGSEGV in some earlier runs), so Muffet,
+dying Undyne, Hotland and performance remain scene-unverified. The opt-in
+`ENABLE_X360_CAPTURE_PROFILE` counters are compiled but have no valid scene measurement to report.
+
 **Branch:** `xbox360`
 **Current milestone:** 5 — runtime verification and hardening. The engine `.xex`
 (`PLATFORM=xbox360`, `BUTTERSCOTCH_XBOX360_ENGINE=ON`, `ENABLE_XBOX360_RENDERER=ON`) builds
-(SHA-256 `f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`). On a
+(SHA-256 `4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14`). On a
 native AArch64 Xenia Edge build it loads Undertale, Deltarune and Pizza Tower; Deltarune reaches
 `PLACE_CHAPTER_SELECT_2x` and the chapter `game_change()` handoff now reports Windows to the VM so
 sibling `chapterN_windows/data.win` files load. Undertale and Deltarune frames were captured in
@@ -642,7 +664,7 @@ difference), confirming reproducibility.
 | `butterscotch.xex` | 3,485,696 bytes | `6a0f071ab3e80e19f820f9cefb2b738ab380bd8e45cbf56a90b2f70fe09ca788` |
 
 That table is the historical Milestone 5 video build. The current branch tip builds SHA-256
-`f2fa9847532801f8acac905906d3a3438254a8bc0755d2fa73042b8ea11628b6`.
+`4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14`.
 
 `tools/xbox360/package.sh <workspace>/engine-video <workspace>/dist-video` was run against this
 build, and `dist-video/butterscotch.xex` hashes to `6a0f071a…` — the package holds exactly this

@@ -7372,7 +7372,8 @@ static BuiltinFunc g_arraySortBuiltin;
 
 static int arraySortCompareCustom(const void* a, const void* b) {
     assert(g_arraySortCtx->stack.top + 2 <= VM_STACK_SIZE);
-    RValue* callArgs = &g_arraySortCtx->stack.slots[g_arraySortCtx->stack.top];
+    const int32_t savedTop = g_arraySortCtx->stack.top;
+    RValue* callArgs = &g_arraySortCtx->stack.slots[savedTop];
     g_arraySortCtx->stack.top += 2;
     callArgs[0] = *(const RValue*) a;
     callArgs[1] = *(const RValue*) b;
@@ -7393,7 +7394,13 @@ static int arraySortCompareCustom(const void* a, const void* b) {
         result = g_arraySortBuiltin(g_arraySortCtx, callArgs, 2);
     }
 
-    g_arraySortCtx->stack.top -= 2;
+    // VM_executeCode leaves the callee's arguments (and any default-argument placeholders) on
+    // the operand stack for the caller to release. Free the whole region, not just the two
+    // slots this comparator pushed: a callback with default parameters pushes more than two.
+    for (int32_t i = savedTop; g_arraySortCtx->stack.top > i; i++) {
+        RValue_free(&g_arraySortCtx->stack.slots[i]);
+    }
+    g_arraySortCtx->stack.top = savedTop;
     int32_t cmp = RValue_toInt32(result);
     RValue_free(&result);
     return cmp;
@@ -19592,7 +19599,8 @@ typedef struct {
 
 static RValue jsonReviverCall(JsonReviver* reviver, const char* key, RValue value) {
     assert(reviver->ctx->stack.top + 2 <= VM_STACK_SIZE);
-    RValue* callArgs = &reviver->ctx->stack.slots[reviver->ctx->stack.top];
+    const int32_t savedTop = reviver->ctx->stack.top;
+    RValue* callArgs = &reviver->ctx->stack.slots[savedTop];
     reviver->ctx->stack.top += 2;
     callArgs[0] = RValue_makeOwnedString(safeStrdup(key != nullptr ? key : ""));
     callArgs[1] = RValue_makeIndependent(value);
@@ -19614,9 +19622,13 @@ static RValue jsonReviverCall(JsonReviver* reviver, const char* key, RValue valu
     } else {
         result = reviver->builtin(reviver->ctx, callArgs, 2);
     }
-    reviver->ctx->stack.top -= 2;
-    RValue_free(&callArgs[0]);
-    RValue_free(&callArgs[1]);
+    // As above, VM_executeCode leaves the callback's arguments and default placeholders on the
+    // stack. Free the entire pushed region so a callback with default parameters cannot grow the
+    // operand stack on every JSON value.
+    for (int32_t i = savedTop; reviver->ctx->stack.top > i; i++) {
+        RValue_free(&reviver->ctx->stack.slots[i]);
+    }
+    reviver->ctx->stack.top = savedTop;
     return result;
 }
 

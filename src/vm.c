@@ -19,8 +19,209 @@
 #include "stb_ds.h"
 
 #include <assert.h>
+#include <stddef.h>
 
 // ===[ Stack Operations ]===
+
+static bool reserveLocalSlots(VMContext* ctx, uint32_t slot);
+static uint32_t resolveLocalSlot(VMContext* ctx, int32_t varID);
+static void stackPush(VMContext* ctx, RValue val);
+
+#ifdef ENABLE_VM_SELFTESTS
+static bool localSlotSelfTestForWad(uint32_t wadVersion) {
+    bool ok = true;
+    VMContext ctx = {0};
+    DataWin dataWin = {0};
+    dataWin.gen8.wadVersion = wadVersion;
+    ctx.dataWin = &dataWin;
+    ctx.localsStack = (RValue*) safeCalloc(VM_LOCALS_STACK_SIZE, sizeof(RValue));
+
+    IntIntHashMap map = {0};
+    CallFrame outer = {0};
+    CallFrame inner = {0};
+    outer.codeIndex = 1;
+    outer.currentCodeLocalsSlotMap = &map;
+    outer.localVars = &ctx.localsStack[0];
+    ctx.currentCallFrame = &outer;
+
+    #define VM_LOCAL_TEST_CHECK(expr) do { \
+        if (!(expr)) { \
+            logError("VM locals self-test failed at line %d (WAD %u): %s\n", __LINE__, wadVersion, #expr); \
+            ok = false; \
+            goto cleanup; \
+        } \
+    } while (0)
+
+    // Outer frame starts with two locals.
+    VM_LOCAL_TEST_CHECK(resolveLocalSlot(&ctx, 0) == 0);
+    VM_LOCAL_TEST_CHECK(resolveLocalSlot(&ctx, 1) == 1);
+    outer.localVars[0] = RValue_makeReal(11.0);
+    outer.localVars[1] = RValue_makeReal(22.0);
+    VM_LOCAL_TEST_CHECK(outer.localVarsCount == 2 && ctx.localsTop == 2);
+
+    // A nested invocation of the same code grows the shared map to six slots.
+    uint32_t innerStart = ctx.localsTop;
+    inner.codeIndex = 2;
+    inner.currentCodeLocalsSlotMap = &map;
+    inner.localVars = &ctx.localsStack[innerStart];
+    ctx.currentCallFrame = &inner;
+    for (int32_t varID = 0; 6 > varID; varID++) {
+        VM_LOCAL_TEST_CHECK(resolveLocalSlot(&ctx, varID) == (uint32_t) varID);
+    }
+    VM_LOCAL_TEST_CHECK(inner.localVarsCount == 6 && ctx.localsTop == innerStart + 6);
+    for (uint32_t i = 0; 6 > i; i++) {
+        VM_LOCAL_TEST_CHECK(inner.localVars[i].type == RVALUE_UNDEFINED);
+        VM_LOCAL_TEST_CHECK(inner.localVars[i].gmlStackType == GML_TYPE_VARIABLE);
+    }
+
+    // Pop the nested frame exactly as VM_executeCode does.
+    repeat(inner.localVarsCount, i) RValue_free(&inner.localVars[i]);
+    ctx.localsTop -= inner.localVarsCount;
+    ctx.currentCallFrame = &outer;
+    VM_LOCAL_TEST_CHECK(ctx.localsTop == innerStart);
+
+    // The outer frame must now reserve slots 2..5 contiguously. Its values 0 and 1 must survive,
+    // and every newly reserved slot must be a proper undefined, not zeroed garbage.
+    VM_LOCAL_TEST_CHECK(resolveLocalSlot(&ctx, 5) == 5);
+    VM_LOCAL_TEST_CHECK(outer.localVarsCount == 6 && ctx.localsTop == 6);
+    VM_LOCAL_TEST_CHECK(RValue_toReal(outer.localVars[0]) == 11.0);
+    VM_LOCAL_TEST_CHECK(RValue_toReal(outer.localVars[1]) == 22.0);
+    for (uint32_t i = 2; 6 > i; i++) {
+        VM_LOCAL_TEST_CHECK(outer.localVars[i].type == RVALUE_UNDEFINED);
+        VM_LOCAL_TEST_CHECK(outer.localVars[i].gmlStackType == GML_TYPE_VARIABLE);
+    }
+
+    repeat(outer.localVarsCount, i) RValue_free(&outer.localVars[i]);
+    ctx.localsTop -= outer.localVarsCount;
+    VM_LOCAL_TEST_CHECK(ctx.localsTop == 0);
+
+    // Stack-capacity boundary: the last slot is usable, the next one is rejected without changing state.
+    outer.localVars = &ctx.localsStack[VM_LOCALS_STACK_SIZE - 1];
+    outer.localVarsCount = 0;
+    ctx.localsTop = VM_LOCALS_STACK_SIZE - 1;
+    VM_LOCAL_TEST_CHECK(reserveLocalSlots(&ctx, 0));
+    VM_LOCAL_TEST_CHECK(outer.localVarsCount == 1 && ctx.localsTop == VM_LOCALS_STACK_SIZE);
+    VM_LOCAL_TEST_CHECK(!reserveLocalSlots(&ctx, 1));
+    VM_LOCAL_TEST_CHECK(outer.localVarsCount == 1 && ctx.localsTop == VM_LOCALS_STACK_SIZE);
+    RValue_free(&outer.localVars[0]);
+
+cleanup:
+    IntIntHashMap_free(&map);
+    free(ctx.localsStack);
+    #undef VM_LOCAL_TEST_CHECK
+    return ok;
+}
+
+bool VM_runLocalSlotSelfTest(void) {
+    bool ok = true;
+#if defined(ENABLE_WAD14)
+    ok = localSlotSelfTestForWad(14) && ok;
+#endif
+#if defined(ENABLE_WAD16)
+    ok = localSlotSelfTestForWad(16) && ok;
+#endif
+#if defined(ENABLE_WAD17)
+    ok = localSlotSelfTestForWad(17) && ok;
+#endif
+    if (ok) logInfo("VM locals self-test: PASS\n");
+    return ok;
+}
+
+// Runs a tiny synthetic script: `return 42;` with two declared parameters. It verifies that
+// VM_executeCode leaves exactly the supplied arguments plus the undefined default slots on the
+// operand stack for the caller to release, that supplied arguments survive the independent-copy
+// step, and that callee locals are freed. That is the stack contract handleCall, array_sort's
+// comparator and the JSON reviver rely on.
+static bool argumentStackSelfTestForWad(uint32_t wadVersion) {
+    bool ok = true;
+    VMContext *ctx = (VMContext *)safeCalloc(1, sizeof(VMContext));
+    DataWin *dw = (DataWin *)safeCalloc(1, sizeof(DataWin));
+    uint8_t *bytecode = (uint8_t *)safeMalloc(8);
+    CodeEntry entry = {0};
+    IntIntHashMap map = {0};
+
+    dw->gen8.wadVersion = wadVersion;
+    dw->bytecodeBuffer = bytecode;
+    dw->bytecodeBufferBase = 0;
+    dw->code.count = 1;
+    dw->code.entries = &entry;
+    entry.name = "__argument_selftest";
+    entry.length = 8;
+    entry.localsCount = 2;
+    entry.argumentsCount = 2;
+    entry.bytecodeAbsoluteOffset = 0;
+    entry.offset = 0;
+    // PushI.e 42; Ret.
+    const uint32_t push = ((uint32_t) OP_PUSH_IMMEDIATE << 24) | ((uint32_t) GML_TYPE_INT16 << 16) | 42u;
+    const uint32_t ret = (uint32_t) OP_RET << 24;
+    memcpy(bytecode, &push, 4);
+    memcpy(bytecode + 4, &ret, 4);
+    ctx->dataWin = dw;
+    ctx->codeLocalsSlotMaps = &map;
+    ctx->localsStack = (RValue *)safeCalloc(VM_LOCALS_STACK_SIZE, sizeof(RValue));
+
+    #define VM_ARG_TEST_CHECK(expr) do { \
+        if (!(expr)) { \
+            logError("VM argument self-test failed at line %d (WAD %u): %s\n", __LINE__, wadVersion, #expr); \
+            ok = false; \
+            goto cleanup; \
+        } \
+    } while (0)
+
+    // No supplied arguments: two undefined defaults remain above the caller's stack top.
+    int32_t savedTop = ctx->stack.top;
+    RValue result = VM_executeCode(ctx, 0, nullptr, nullptr, -1, 0, 0, 0);
+    VM_ARG_TEST_CHECK(RValue_toInt32(result) == 42);
+    RValue_free(&result);
+    VM_ARG_TEST_CHECK(ctx->localsTop == 0);
+    VM_ARG_TEST_CHECK(ctx->stack.top == savedTop + 2);
+    VM_ARG_TEST_CHECK(ctx->stack.slots[savedTop].type == RVALUE_UNDEFINED);
+    VM_ARG_TEST_CHECK(ctx->stack.slots[savedTop + 1].type == RVALUE_UNDEFINED);
+    repeat(ctx->stack.top - savedTop, i) RValue_free(&ctx->stack.slots[savedTop + i]);
+    ctx->stack.top = savedTop;
+
+    // One supplied string argument and one default: both stay on the stack, the supplied value
+    // must be an independent copy (VM_executeCode frees the caller's original), and the default
+    // must be undefined.
+    stackPush(ctx, RValue_makeOwnedString(safeStrdup("argument")));
+    savedTop = ctx->stack.top - 1;
+    result = VM_executeCode(ctx, 0, nullptr, nullptr, -1, 0, 0, 1);
+    VM_ARG_TEST_CHECK(RValue_toInt32(result) == 42);
+    RValue_free(&result);
+    VM_ARG_TEST_CHECK(ctx->localsTop == 0);
+    VM_ARG_TEST_CHECK(ctx->stack.top == savedTop + 2);
+    VM_ARG_TEST_CHECK(ctx->stack.slots[savedTop].type == RVALUE_STRING);
+    VM_ARG_TEST_CHECK(ctx->stack.slots[savedTop].string != nullptr &&
+        strcmp(ctx->stack.slots[savedTop].string, "argument") == 0);
+    VM_ARG_TEST_CHECK(ctx->stack.slots[savedTop + 1].type == RVALUE_UNDEFINED);
+    repeat(ctx->stack.top - savedTop, i) RValue_free(&ctx->stack.slots[savedTop + i]);
+    ctx->stack.top = savedTop;
+
+cleanup:
+    IntIntHashMap_free(&map);
+    free(ctx->localsStack);
+    free(bytecode);
+    free(dw);
+    free(ctx);
+    #undef VM_ARG_TEST_CHECK
+    return ok;
+}
+
+bool VM_runArgumentSelfTest(void) {
+    bool ok = true;
+#if defined(ENABLE_WAD14)
+    ok = argumentStackSelfTestForWad(14) && ok;
+#endif
+#if defined(ENABLE_WAD16)
+    ok = argumentStackSelfTestForWad(16) && ok;
+#endif
+#if defined(ENABLE_WAD17)
+    ok = argumentStackSelfTestForWad(17) && ok;
+#endif
+    if (ok) logInfo("VM argument self-test: PASS\n");
+    return ok;
+}
+#endif
 
 #ifdef ENABLE_VM_TRACING
 static bool shouldTraceStack(VMContext* ctx) {
@@ -440,6 +641,43 @@ static Variable* resolveVarDef(VMContext* ctx, uint32_t varRef) {
 //
 // BC13/BC14, BC17+: a single GML local can surface as several VARI chunk entries that share a varID (BC17+) or has no pre-assigned slot at all (BC13/BC14).
 // We key by varID/varIdx via the per-code currentCodeLocalsSlotMap so reads/writes via any reference agree on the same localVars slot.
+// Reserves every local slot through `slot` for the current call frame.
+//
+// A nested invocation of the same code can grow the shared varID -> slot map while an outer frame
+// is suspended. When that outer frame resumes it may see a map entry whose slot is several places
+// beyond the localVarsCount it captured at call entry. The frame therefore has to claim the whole
+// [localVarsCount, slot] range, not merely one slot.
+//
+// Returns false without modifying anything if the request does not fit in the fixed locals stack,
+// or if the frame is not the stack's topmost frame. The caller turns that into a hard VM error.
+static bool reserveLocalSlots(VMContext* ctx, uint32_t slot) {
+    CallFrame* frame = ctx->currentCallFrame;
+    if (slot >= VM_LOCALS_STACK_SIZE) return false;
+
+    uint32_t requiredCount = slot + 1;
+    if (requiredCount <= frame->localVarsCount) return true;
+
+    if (frame->localVars == nullptr || ctx->localsStack == nullptr) return false;
+    ptrdiff_t frameStart = frame->localVars - ctx->localsStack;
+    if (frameStart < 0 || (uintptr_t) frameStart > VM_LOCALS_STACK_SIZE) return false;
+    if (frame->localVarsCount > VM_LOCALS_STACK_SIZE) return false;
+    if ((uint32_t) frameStart > VM_LOCALS_STACK_SIZE - frame->localVarsCount) return false;
+    // resolveLocalSlot() only ever runs for the active (topmost) frame. If localsTop is not the
+    // end of this frame's window, growing it here would overwrite another frame's locals.
+    if ((uint32_t) frameStart + frame->localVarsCount != ctx->localsTop) return false;
+    if (ctx->localsTop > VM_LOCALS_STACK_SIZE) return false;
+
+    uint32_t additional = requiredCount - frame->localVarsCount;
+    if (additional > VM_LOCALS_STACK_SIZE - ctx->localsTop) return false;
+
+    for (uint32_t i = frame->localVarsCount; requiredCount > i; i++) {
+        frame->localVars[i] = RValue_makeUndefined();
+    }
+    frame->localVarsCount = requiredCount;
+    ctx->localsTop += additional;
+    return true;
+}
+
 static uint32_t resolveLocalSlot(VMContext* ctx, int32_t varID) {
     uint32_t slot;
     if (IS_WAD15_OR_HIGHER(ctx) && IS_WAD16_OR_BELOW(ctx)) {
@@ -449,13 +687,14 @@ static uint32_t resolveLocalSlot(VMContext* ctx, int32_t varID) {
         slot = IntIntHashMap_getOrInsertSequential(ctx->currentCallFrame->currentCodeLocalsSlotMap, varID);
     }
 
-    // Grow this frame's localVars window to cover `slot` whether the entry is pre-existing or freshly allocated.
-    // Pre-existing entries can still be past ctx->currentCallFrame->localVarsCount if a nested call to the same code extended the slot map while the outer frame was suspended (the outer frame's localVarCount is captured at call entry and doesn't follow later growth).
-    if (slot >= ctx->currentCallFrame->localVarsCount) {
-        assert(ctx->localsTop < VM_LOCALS_STACK_SIZE);
-        ctx->currentCallFrame->localVarsCount += 1;
-        ctx->localsTop += 1;
-    }
+    requireMessageFormatted(__FILE__, __LINE__, reserveLocalSlots(ctx, slot),
+        "VM locals stack exhausted while reserving local slot %u (frameStart=%td frameCount=%u top=%u capacity=%u code=%u). Increase VM_LOCALS_STACK_SIZE or reduce recursive local usage.",
+        slot,
+        (ctx->currentCallFrame->localVars != nullptr && ctx->localsStack != nullptr)
+            ? ctx->currentCallFrame->localVars - ctx->localsStack
+            : (ptrdiff_t) -1,
+        ctx->currentCallFrame->localVarsCount,
+        ctx->localsTop, (uint32_t) VM_LOCALS_STACK_SIZE, ctx->currentCallFrame->codeIndex);
     return slot;
 }
 
@@ -3667,7 +3906,10 @@ RValue VM_executeCode(VMContext* ctx, int32_t codeIndex, Instance* selfInstance,
         // It is NOT the "right" localsCount because it may increase during runtime, but for now, this shall do
         localsCount = IntIntHashMap_count(callFrame.currentCodeLocalsSlotMap);
     }
-    assert(ctx->localsTop + localsCount <= VM_LOCALS_STACK_SIZE);
+    requireMessageFormatted(__FILE__, __LINE__,
+        ctx->localsTop <= VM_LOCALS_STACK_SIZE && localsCount <= VM_LOCALS_STACK_SIZE - ctx->localsTop,
+        "VM locals stack exhausted while creating call frame (top=%u count=%u capacity=%u code=%u). Increase VM_LOCALS_STACK_SIZE or reduce call depth/local usage.",
+        ctx->localsTop, localsCount, (uint32_t) VM_LOCALS_STACK_SIZE, (uint32_t) codeIndex);
     RValue* localVars = &ctx->localsStack[ctx->localsTop];
     callFrame.localVars = localVars;
     callFrame.localVarsCount = localsCount;

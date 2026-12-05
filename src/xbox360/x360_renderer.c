@@ -44,6 +44,54 @@
 // into clip space by x360TransformToClip before upload.
 #include "butterscotch_shaders.h"
 
+#ifdef X360_CAPTURE_PROFILE
+#include "gettime.h"
+// Development-only aggregate profiling for the surface-capture path. It intentionally logs only
+// every 60 captures so enabling it does not turn into a per-frame file-write benchmark itself.
+typedef struct {
+    uint64_t captures, gpuCaptures, cpuCaptures;
+    uint64_t resolves, resolveNanos;
+    uint64_t readbacks, readbackNanos;
+    uint64_t fenceWaits, fenceNanos;
+    uint64_t dynamicPages, tpagAllocs, spritesCreated, spritesDeleted;
+    uint64_t flushes, targetTransitions, uploads, uploadBytes, uploadNanos;
+    uint64_t totalNanos;
+} X360CaptureProfileStats;
+static X360CaptureProfileStats g_x360CaptureProfile;
+
+static void x360CaptureProfileLog(void) {
+    if (g_x360CaptureProfile.captures == 0 || (g_x360CaptureProfile.captures % 60u) != 0) return;
+    logInfo("X360 capture-profile: captures=%llu gpu=%llu cpu=%llu total=%llu.%03llums "
+        "resolve=%llu/%llu.%03llums readback=%llu/%llu.%03llums fence=%llu/%llu.%03llums "
+        "flushes=%llu transitions=%llu pages=%llu tpag=%llu sprites=%llu deleted=%llu "
+        "uploads=%llu/%lluKiB/%llu.%03llums\n",
+        (unsigned long long)g_x360CaptureProfile.captures,
+        (unsigned long long)g_x360CaptureProfile.gpuCaptures,
+        (unsigned long long)g_x360CaptureProfile.cpuCaptures,
+        (unsigned long long)(g_x360CaptureProfile.totalNanos / 1000000u),
+        (unsigned long long)((g_x360CaptureProfile.totalNanos / 1000u) % 1000u),
+        (unsigned long long)g_x360CaptureProfile.resolves,
+        (unsigned long long)(g_x360CaptureProfile.resolveNanos / 1000000u),
+        (unsigned long long)((g_x360CaptureProfile.resolveNanos / 1000u) % 1000u),
+        (unsigned long long)g_x360CaptureProfile.readbacks,
+        (unsigned long long)(g_x360CaptureProfile.readbackNanos / 1000000u),
+        (unsigned long long)((g_x360CaptureProfile.readbackNanos / 1000u) % 1000u),
+        (unsigned long long)g_x360CaptureProfile.fenceWaits,
+        (unsigned long long)(g_x360CaptureProfile.fenceNanos / 1000000u),
+        (unsigned long long)((g_x360CaptureProfile.fenceNanos / 1000u) % 1000u),
+        (unsigned long long)g_x360CaptureProfile.flushes,
+        (unsigned long long)g_x360CaptureProfile.targetTransitions,
+        (unsigned long long)g_x360CaptureProfile.dynamicPages,
+        (unsigned long long)g_x360CaptureProfile.tpagAllocs,
+        (unsigned long long)g_x360CaptureProfile.spritesCreated,
+        (unsigned long long)g_x360CaptureProfile.spritesDeleted,
+        (unsigned long long)g_x360CaptureProfile.uploads,
+        (unsigned long long)(g_x360CaptureProfile.uploadBytes / 1024u),
+        (unsigned long long)(g_x360CaptureProfile.uploadNanos / 1000000u),
+        (unsigned long long)((g_x360CaptureProfile.uploadNanos / 1000u) % 1000u));
+}
+#endif
+
 // Native Xbox 360 (Xenos) renderer.
 //
 // Draws through the Xenos with a fixed vertex format: one vertex carries a position, a colour
@@ -397,7 +445,9 @@ static bool x360SurfaceGetPixels(Renderer *renderer, int32_t surfaceID, uint8_t 
 static bool x360SurfaceSetPixels(Renderer *renderer, int32_t surfaceID, const uint8_t *rgba);
 static void x360SetPort(X360Renderer *r, int32_t x, int32_t y, int32_t w, int32_t h);
 static void x360ReapplyPort(X360Renderer *r);
+#ifdef X360_CAPTURE_SELFTEST
 static void x360RunCaptureSelfTest(X360Renderer *r);
+#endif
 
 // ===[ Small helpers ]===
 
@@ -2118,6 +2168,25 @@ static bool x360CaptureTestPixel(const uint8_t *rgba, uint32_t strideBytes, int3
     return false;
 }
 
+// Downloads a dynamic page for the capture self-test. The caller frees the returned buffer.
+static uint8_t *x360CaptureTestDownloadPage(X360Renderer *r, int32_t pageIndex, uint32_t *outPitch) {
+    X360Page *page = x360PageAt(r, pageIndex);
+    if (page == NULL || !page->loaded || page->width <= 0 || page->height <= 0) return NULL;
+    const uint64_t pitch64 = (uint64_t)page->width * 4u;
+    if (pitch64 > UINT32_MAX ||
+        (uint64_t)page->width * (uint64_t)page->height > (uint64_t)((size_t)-1) / 4u) {
+        return NULL;
+    }
+    const uint32_t pitch = (uint32_t)pitch64;
+    uint8_t *buf = (uint8_t *)safeMalloc((size_t)pitch * (size_t)page->height);
+    if (buf == NULL) return NULL;
+    const uint32_t fence = xsdk_gpu_fence();
+    xsdk_gpu_wait(fence, 1000);
+    xsdk_texture_download_rows(&page->texture, 0, 0, (uint32_t)page->height, buf, pitch);
+    *outPitch = pitch;
+    return buf;
+}
+
 static void x360RunCaptureSelfTest(X360Renderer *r) {
     Runner *runner = r->base.runner;
     if (!r->frameActive || runner == NULL) return;
@@ -2150,6 +2219,14 @@ static void x360RunCaptureSelfTest(X360Renderer *r) {
     const Matrix4f savedView = r->base.gmlMatrices[MATRIX_VIEW];
     const Matrix4f savedProj = r->base.gmlMatrices[MATRIX_PROJECTION];
     const Matrix4f savedWVP = r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION];
+
+    int failures = 0;
+#define CT_CHECK(expr, message) do { \
+    if (!(expr)) { \
+        logWarn("X360 capture-test: %s\n", message); \
+        failures++; \
+    } \
+} while (0)
 
     x360FlushBatch(r);
     r->base.currentShader = -1;
@@ -2204,8 +2281,10 @@ static void x360RunCaptureSelfTest(X360Renderer *r) {
         x360CaptureTestPixel(surfaceRgba, stride, hx, hy, 0,255,255,255, "surface", "center", &mismatches);
         x360CaptureTestPixel(surfaceRgba, stride, 0, 0, 255,0,255,255, "surface", "borderTL", &mismatches);
         logInfo("X360 capture-test surface: readOk=%d mismatches=%d\n", (int)surfaceReadOk, mismatches);
+        if (mismatches != 0) failures++;
     } else {
         logWarn("X360 capture-test: failed to read back app surface\n");
+        failures++;
     }
 
     // GPU resolve path: create sprite from app surface with nonzero crop.
@@ -2254,7 +2333,86 @@ static void x360RunCaptureSelfTest(X360Renderer *r) {
                     x360CaptureTestPixel(pageBuf, pPitch, ox + pts[pi].lx, oy + pts[pi].ly, er,eg,eb,255, "sprite-page", pts[pi].name, &cropMismatches);
                 }
                 logInfo("X360 capture-test sprite-page: mismatches=%d (0=pass)\n", cropMismatches);
+                if (cropMismatches != 0) failures++;
                 free(pageBuf);
+            }
+        }
+
+        // CPU fallback: a rectangle starting at a negative coordinate must clip instead of asking
+        // the GPU resolve to read outside the target. The returned sprite is a compact w x h page
+        // with TPAG source offsets at zero (the other valid capture representation).
+        {
+            const int32_t spriteClip = x360CreateSpriteFromSurface((Renderer *)r, r->appSurfaceId,
+                -8, -8, 32, 32, false, false, 3, 5);
+            CT_CHECK(spriteClip >= 0, "negative-coordinate CPU fallback did not create a sprite");
+            if (spriteClip >= 0) {
+                Sprite *sprite = &r->base.dataWin->sprt.sprites[spriteClip];
+                TexturePageItem *tpag = &r->base.dataWin->tpag.items[sprite->tpagIndices[0]];
+                CT_CHECK(sprite->originX == 3 && sprite->originY == 5, "negative-coordinate origin was not preserved");
+                CT_CHECK(!sprite->smooth, "negative-coordinate smooth flag was not preserved");
+                CT_CHECK(tpag->sourceX == 0 && tpag->sourceY == 0, "negative-coordinate sprite was not compact");
+                uint32_t pitch = 0;
+                uint8_t *buf = x360CaptureTestDownloadPage(r, tpag->texturePageId, &pitch);
+                CT_CHECK(buf != NULL, "negative-coordinate sprite page could not be read");
+                if (buf != NULL) {
+                    int pixelMismatches = 0;
+                    x360CaptureTestPixel(buf, pitch, 0, 0, 0,0,0,0, "cpu-negative", "outside", &pixelMismatches);
+                    x360CaptureTestPixel(buf, pitch, 8, 8, 255,0,255,255, "cpu-negative", "inside", &pixelMismatches);
+                    if (pixelMismatches != 0) failures++;
+                    free(buf);
+                }
+                x360DeleteSprite((Renderer *)r, spriteClip);
+            }
+        }
+
+        // CPU fallback: a rectangle crossing the right/bottom edge must also clip. Its corner is
+        // inside the surface (the bottom-right yellow quadrant) while the far corner is
+        // transparent black.
+        {
+            const int32_t spriteClip = x360CreateSpriteFromSurface((Renderer *)r, r->appSurfaceId,
+                W - 8, H - 8, 32, 32, false, true, 0, 0);
+            CT_CHECK(spriteClip >= 0, "out-of-bounds CPU fallback did not create a sprite");
+            if (spriteClip >= 0) {
+                Sprite *sprite = &r->base.dataWin->sprt.sprites[spriteClip];
+                TexturePageItem *tpag = &r->base.dataWin->tpag.items[sprite->tpagIndices[0]];
+                CT_CHECK(sprite->smooth, "out-of-bounds smooth flag was not preserved");
+                CT_CHECK(tpag->sourceX == 0 && tpag->sourceY == 0, "out-of-bounds sprite was not compact");
+                uint32_t pitch = 0;
+                uint8_t *buf = x360CaptureTestDownloadPage(r, tpag->texturePageId, &pitch);
+                CT_CHECK(buf != NULL, "out-of-bounds sprite page could not be read");
+                if (buf != NULL) {
+                    int pixelMismatches = 0;
+                    x360CaptureTestPixel(buf, pitch, 0, 0, 255,255,0,255, "cpu-oob", "inside", &pixelMismatches);
+                    x360CaptureTestPixel(buf, pitch, 16, 16, 0,0,0,0, "cpu-oob", "outside", &pixelMismatches);
+                    if (pixelMismatches != 0) failures++;
+                    free(buf);
+                }
+                x360DeleteSprite((Renderer *)r, spriteClip);
+            }
+        }
+
+        // removeback: the bottom-left pixel (magenta border here) is the colour key. Every magenta
+        // pixel must become transparent while the red top-left quadrant stays opaque.
+        {
+            const int32_t spriteKeyed = x360CreateSpriteFromSurface((Renderer *)r, r->appSurfaceId,
+                0, 0, 32, 32, true, false, 0, 0);
+            CT_CHECK(spriteKeyed >= 0, "removeback CPU capture did not create a sprite");
+            if (spriteKeyed >= 0) {
+                Sprite *sprite = &r->base.dataWin->sprt.sprites[spriteKeyed];
+                TexturePageItem *tpag = &r->base.dataWin->tpag.items[sprite->tpagIndices[0]];
+                uint32_t pitch = 0;
+                uint8_t *buf = x360CaptureTestDownloadPage(r, tpag->texturePageId, &pitch);
+                CT_CHECK(buf != NULL, "removeback sprite page could not be read");
+                if (buf != NULL) {
+                    int pixelMismatches = 0;
+                    // x360ClearTransparentRgb zeroes RGB under alpha 0 before upload.
+                    x360CaptureTestPixel(buf, pitch, 0, 0, 0,0,0,0, "removeback", "key", &pixelMismatches);
+                    x360CaptureTestPixel(buf, pitch, 0, 31, 0,0,0,0, "removeback", "bottom-left", &pixelMismatches);
+                    x360CaptureTestPixel(buf, pitch, 8, 8, 255,0,0,255, "removeback", "opaque", &pixelMismatches);
+                    if (pixelMismatches != 0) failures++;
+                    free(buf);
+                }
+                x360DeleteSprite((Renderer *)r, spriteKeyed);
             }
         }
 
@@ -2287,8 +2445,10 @@ static void x360RunCaptureSelfTest(X360Renderer *r) {
                     x360CaptureTestPixel(drawn, (uint32_t)W * 4u, sx, sy, er,eg,eb,255, "drawn-sprite", pts2[pi].name, &drawMismatches);
                 }
                 logInfo("X360 capture-test drawn-sprite: mismatches=%d (0=pass)\n", drawMismatches);
+                if (drawMismatches != 0) failures++;
             } else {
                 logWarn("X360 capture-test: failed to read back sprite draw\n");
+                failures++;
             }
             if (drawn) free(drawn);
         }
@@ -2324,7 +2484,12 @@ static void x360RunCaptureSelfTest(X360Renderer *r) {
     r->base.gmlMatrices[MATRIX_WORLD_VIEW_PROJECTION] = savedWVP;
     x360ApplyProjection((Renderer *)r, &savedView, &savedProj);
     r->boundShader = -2;
-    logInfo("X360 capture-test: done\n");
+    CT_CHECK(r->boundSurface == savedBound, "application surface target was not restored");
+    CT_CHECK(r->base.CPortX == savedPortX && r->base.CPortY == savedPortY &&
+             r->base.CPortW == savedPortW && r->base.CPortH == savedPortH,
+        "application surface port was not restored");
+    logInfo("X360 capture-test: %s (%d failure(s))\n", failures == 0 ? "PASS" : "FAIL", failures);
+#undef CT_CHECK
 }
 #endif
 
@@ -2769,9 +2934,17 @@ static bool x360TextureSizeForPage(X360Renderer *r, int32_t index, int32_t *outW
 // index r->pages again after this returns.
 static uint32_t x360AllocDynamicPage(X360Renderer *r) {
     for (uint32_t i = r->originalPageCount; i < r->pageCount; i++)
-        if (!r->pages[i].loaded) return i;
+        if (!r->pages[i].loaded) {
+#ifdef X360_CAPTURE_PROFILE
+            g_x360CaptureProfile.dynamicPages++;
+#endif
+            return i;
+        }
     const uint32_t index = r->pageCount;
     if (!x360EnsurePageCapacity(r, index + 1)) return UINT32_MAX;
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.dynamicPages++;
+#endif
     return index;
 }
 
@@ -2780,7 +2953,12 @@ static uint32_t x360AllocDynamicPage(X360Renderer *r) {
 static int32_t x360AllocTpagSlot(X360Renderer *r) {
     DataWin *dw = r->base.dataWin;
     for (uint32_t i = r->originalTpagCount; i < dw->tpag.count; i++)
-        if (dw->tpag.items[i].texturePageId == -1) return (int32_t)i;
+        if (dw->tpag.items[i].texturePageId == -1) {
+#ifdef X360_CAPTURE_PROFILE
+            g_x360CaptureProfile.tpagAllocs++;
+#endif
+            return (int32_t)i;
+        }
     const uint32_t index = dw->tpag.count;
     TexturePageItem *items = (TexturePageItem *)safeRealloc(
         dw->tpag.items, (index + 1) * sizeof(TexturePageItem));
@@ -2789,6 +2967,9 @@ static int32_t x360AllocTpagSlot(X360Renderer *r) {
     dw->tpag.count = index + 1;
     memset(&dw->tpag.items[index], 0, sizeof(TexturePageItem));
     dw->tpag.items[index].texturePageId = -1;
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.tpagAllocs++;
+#endif
     return (int32_t)index;
 }
 
@@ -2809,15 +2990,26 @@ static bool x360ResolveSurfaceRegion(X360Renderer *r, int32_t surfaceID, X360Sur
     if (r->boundSurface != surfaceID) return false;
     if (x < 0 || y < 0 || w <= 0 || h <= 0) return false;
     if (x >= s->width || y >= s->height) return false;
+    // A resolve reads the target rectangle at the same coordinates. It has no source clipping, so
+    // a rectangle crossing the logical right/bottom edge would capture eDRAM padding or stale
+    // texels. Route that to the CPU fallback, which clips against the surface. Use 64-bit
+    // arithmetic so x + w / y + h cannot overflow INT32_MAX.
+    if ((int64_t)x + (int64_t)w > (int64_t)s->width ||
+        (int64_t)y + (int64_t)h > (int64_t)s->height) return false;
+
+#ifdef X360_CAPTURE_PROFILE
+    const uint64_t profileStart = nowNanos();
+#endif
 
     // The resolve API lays the source surface out with the destination texture's whole pitch, not
     // the bound target's. The page must therefore be as wide as the source target (its eDRAM
     // pitch), or rows after the first 32 address the wrong tiles and the capture is scrambled. The
     // requested rectangle is cropped through the TPAG's sourceX/sourceY rather than by shrinking
     // the page.
-    int32_t pageW = (int32_t)s->targetWidth;
-    int32_t pageH = (y + h + 31) & ~31;
-    if (pageW > (int32_t)s->targetWidth) pageW = (int32_t)s->targetWidth;
+    const int32_t pageW = (int32_t)s->targetWidth;
+    const int64_t bottom = (int64_t)y + (int64_t)h;
+    if (bottom > (int64_t)INT32_MAX - 31) return false;
+    int32_t pageH = (int32_t)((bottom + 31) & ~(int64_t)31);
     if (pageH > (int32_t)s->targetHeight) pageH = (int32_t)s->targetHeight;
     if (pageW <= 0 || pageH <= 0) return false;
 
@@ -2850,6 +3042,11 @@ static bool x360ResolveSurfaceRegion(X360Renderer *r, int32_t surfaceID, X360Sur
     *outPageIndex = pageIndex;
     *outPageW = pageW;
     *outPageH = pageH;
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.resolves++;
+    g_x360CaptureProfile.resolveNanos += nowNanos() - profileStart;
+    g_x360CaptureProfile.targetTransitions++;
+#endif
     return true;
 }
 
@@ -2866,9 +3063,17 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
         logWarn("X360: sprite_create_from_surface with a non-positive size %dx%d\n", w, h);
         return -1;
     }
+#ifdef X360_CAPTURE_PROFILE
+    const uint64_t profileStart = nowNanos();
+    bool profileGpu = false;
+    bool profileCpu = false;
+#endif
 
     // A pending batch may reference a page this call is about to reuse, so drain it first.
     x360FlushBatch(r);
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.flushes++;
+#endif
 
     // application_surface is the sentinel while the host framebuffer serves as it. Ask for a real
     // eDRAM-backed application surface, and capture that instead: the sprite coordinates are in
@@ -2894,10 +3099,15 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
             r, targetID, s, x, y, w, h, &pageIndex, &pageW, &pageH)) {
         sourceX = x;
         sourceY = y;
+#ifdef X360_CAPTURE_PROFILE
+        profileGpu = true;
+#endif
     } else {
         // Read the whole surface (x360SurfaceGetPixels resolves it first if it is bound), then
         // crop the requested rectangle. The surface texture is top-left addressed, as GameMaker's
         // source rectangle is, so the crop is a straight copy.
+        if ((uint64_t)s->width * (uint64_t)s->height > (uint64_t)((size_t)-1) / 4u) return -1;
+        if ((uint64_t)w * (uint64_t)h > (uint64_t)((size_t)-1) / 4u) return -1;
         uint8_t *full = (uint8_t *)safeMalloc((size_t)s->width * (size_t)s->height * 4u);
         if (full == NULL) return -1;
         if (!x360SurfaceGetPixels(renderer, targetID, full)) {
@@ -2911,12 +3121,17 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
             return -1;
         }
         for (int32_t row = 0; row < h; row++) {
-            const int32_t sy = y + row;
+            // Do not add to x/y in int32_t: a game can pass coordinates near INT32_MAX, and the
+            // addition would be undefined before the bounds test. Only narrow after proving the
+            // coordinate is inside the surface.
+            const int64_t sy64 = (int64_t)y + (int64_t)row;
             uint8_t *dstRow = pixels + (size_t)row * (size_t)w * 4u;
-            if (sy < 0 || sy >= s->height) continue; // outside the surface: leave transparent black
+            if (sy64 < 0 || sy64 >= (int64_t)s->height) continue; // outside: leave transparent black
+            const int32_t sy = (int32_t)sy64;
             for (int32_t col = 0; col < w; col++) {
-                const int32_t sx = x + col;
-                if (sx < 0 || sx >= s->width) continue;
+                const int64_t sx64 = (int64_t)x + (int64_t)col;
+                if (sx64 < 0 || sx64 >= (int64_t)s->width) continue;
+                const int32_t sx = (int32_t)sx64;
                 memcpy(dstRow + (size_t)col * 4u,
                     full + ((size_t)sy * (size_t)s->width + (size_t)sx) * 4u, 4);
             }
@@ -2928,8 +3143,9 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
             // fully transparent. The region is top-left addressed, so bottom-left is (0, h - 1).
             const uint8_t *key = pixels + (size_t)(h - 1) * (size_t)w * 4u;
             const uint8_t kr = key[0], kg = key[1], kb = key[2];
-            for (int32_t i = 0; i < w * h; i++) {
-                uint8_t *p = pixels + (size_t)i * 4u;
+            const size_t pixelCount = (size_t)w * (size_t)h;
+            for (size_t i = 0; pixelCount > i; i++) {
+                uint8_t *p = pixels + i * 4u;
                 if (p[0] == kr && p[1] == kg && p[2] == kb) p[3] = 0;
             }
         }
@@ -2949,8 +3165,17 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
             return -1;
         }
         x360ClearTransparentRgb(pixels, (size_t)w * (size_t)h);
+#ifdef X360_CAPTURE_PROFILE
+        const uint64_t uploadStart = nowNanos();
+#endif
         xsdk_texture_upload(&page->texture, 0, pixels, (uint32_t)w * 4u);
         xsdk_gpu_invalidate(page->texture.address, page->texture.size_bytes);
+#ifdef X360_CAPTURE_PROFILE
+        g_x360CaptureProfile.uploads++;
+        g_x360CaptureProfile.uploadBytes += (uint64_t)w * (uint64_t)h * 4u;
+        g_x360CaptureProfile.uploadNanos += nowNanos() - uploadStart;
+        profileCpu = true;
+#endif
         free(pixels);
 
         page->loaded = true;
@@ -2994,6 +3219,15 @@ static int32_t x360CreateSpriteFromSurface(Renderer *renderer, int32_t surfaceID
     sprite->tpagIndices[0] = tpagIndex;
     sprite->maskCount = 0;
     sprite->masks = NULL;
+
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.captures++;
+    if (profileGpu) g_x360CaptureProfile.gpuCaptures++;
+    if (profileCpu) g_x360CaptureProfile.cpuCaptures++;
+    g_x360CaptureProfile.spritesCreated++;
+    g_x360CaptureProfile.totalNanos += nowNanos() - profileStart;
+    x360CaptureProfileLog();
+#endif
 
     logInfo("X360: created sprite %u (%dx%d) from surface %d at (%d,%d) on page %u\n",
         spriteIndex, w, h, surfaceID, x, y, pageIndex);
@@ -3042,6 +3276,9 @@ static void x360DeleteSprite(Renderer *renderer, int32_t spriteIndex) {
     const char *keepName = sprite->name;
     memset(sprite, 0, sizeof(Sprite));
     sprite->name = keepName;
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.spritesDeleted++;
+#endif
     logInfo("X360: deleted sprite %d\n", spriteIndex);
 }
 
@@ -3332,21 +3569,41 @@ static bool x360SurfaceGetPixels(Renderer *renderer, int32_t surfaceID, uint8_t 
     if (surfaceID == APPLICATION_SURFACE_ID) r->appSurfaceRequested = true;
     X360Surface *s = x360SurfaceAt(r, surfaceID);
     if (s == NULL || !s->textureReady || outRGBA == NULL) return false;
+#ifdef X360_CAPTURE_PROFILE
+    const uint64_t profileStart = nowNanos();
+#endif
     x360EnsureSurfaceTextureCurrent(r, surfaceID, s);
 
-    const uint32_t pitch = s->targetWidth * 4u;
-    uint8_t *tmp = (uint8_t *)safeMalloc((size_t)pitch * s->targetHeight);
+    const uint64_t pitch64 = (uint64_t)s->targetWidth * 4u;
+    if (pitch64 > UINT32_MAX ||
+        (uint64_t)s->targetWidth * (uint64_t)s->targetHeight > (uint64_t)((size_t)-1) / 4u) {
+        return false;
+    }
+    const uint32_t pitch = (uint32_t)pitch64;
+    uint8_t *tmp = (uint8_t *)safeMalloc((size_t)pitch * (size_t)s->targetHeight);
     if (tmp == NULL) return false;
 
     // The resolve that produced the texture must have finished before the CPU reads it.
+#ifdef X360_CAPTURE_PROFILE
+    const uint64_t fenceStart = nowNanos();
+#endif
     const uint32_t fence = xsdk_gpu_fence();
     xsdk_gpu_wait(fence, 1000);
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.fenceWaits++;
+    g_x360CaptureProfile.fenceNanos += nowNanos() - fenceStart;
+    g_x360CaptureProfile.targetTransitions++;
+#endif
     xsdk_texture_download_rows(&s->texture, 0, 0, s->targetHeight, tmp, pitch);
 
     // The texture is R8G8B8A8, so its rows are already RGBA bytes; only the padding is dropped.
     for (int32_t y = 0; y < s->height; y++)
         memcpy(outRGBA + (size_t)y * (size_t)s->width * 4u, tmp + (size_t)y * pitch, (size_t)s->width * 4u);
     free(tmp);
+#ifdef X360_CAPTURE_PROFILE
+    g_x360CaptureProfile.readbacks++;
+    g_x360CaptureProfile.readbackNanos += nowNanos() - profileStart;
+#endif
     return true;
 }
 
