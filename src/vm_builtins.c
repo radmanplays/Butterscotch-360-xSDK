@@ -7371,7 +7371,11 @@ static bool resolveFunctionRef(VMContext* ctx, RValue funcRef, int32_t* outCodeI
 static BuiltinFunc g_arraySortBuiltin;
 
 static int arraySortCompareCustom(const void* a, const void* b) {
-    assert(g_arraySortCtx->stack.top + 2 <= VM_STACK_SIZE);
+    if (g_arraySortCtx->stack.top < 0 || g_arraySortCtx->stack.top > VM_STACK_SIZE - 2) {
+        logError("VM: array_sort callback operand stack overflow (top=%d, capacity=%d)\n",
+            g_arraySortCtx->stack.top, VM_STACK_SIZE);
+        abort();
+    }
     const int32_t savedTop = g_arraySortCtx->stack.top;
     RValue* callArgs = &g_arraySortCtx->stack.slots[savedTop];
     g_arraySortCtx->stack.top += 2;
@@ -7418,7 +7422,9 @@ static RValue builtin_array_sort(MAYBE_UNUSED VMContext* ctx, RValue* args, int3
 
     int (*compare)(const void*, const void*) = nullptr;
     bool useCallback = false;
-    g_arraySortSelf = ctx->currentCallFrame->self;
+    Instance* sortSelf = ctx->currentCallFrame->self;
+    int32_t sortCodeIndex = -1;
+    BuiltinFunc sortBuiltin = nullptr;
 
     if (args[1].type == RVALUE_BOOL) {
         compare = RValue_toBool(args[1]) ? arraySortCompareAsc : arraySortCompareDesc;
@@ -7426,19 +7432,19 @@ static RValue builtin_array_sort(MAYBE_UNUSED VMContext* ctx, RValue* args, int3
 #if IS_WAD17_OR_HIGHER_ENABLED
     else if (args[1].type == RVALUE_METHOD && args[1].method != nullptr) {
         useCallback = true;
-        if (!resolveFunctionRef(ctx, args[1], &g_arraySortCodeIndex, &g_arraySortBuiltin)) {
+        if (!resolveFunctionRef(ctx, args[1], &sortCodeIndex, &sortBuiltin)) {
             logWarn("[array_sort] Invalid method reference\n");
             return RValue_makeUndefined();
         }
         if (args[1].method->boundInstanceId >= 0) {
             Instance* bound = hmget(ctx->runner->instancesById, args[1].method->boundInstanceId);
-            if (bound != nullptr) g_arraySortSelf = bound;
+            if (bound != nullptr) sortSelf = bound;
         }
     }
 #endif
     else if (args[1].type == RVALUE_INT32 || args[1].type == RVALUE_INT64 || args[1].type == RVALUE_REAL) {
         useCallback = true;
-        if (!resolveFunctionRef(ctx, args[1], &g_arraySortCodeIndex, &g_arraySortBuiltin)) {
+        if (!resolveFunctionRef(ctx, args[1], &sortCodeIndex, &sortBuiltin)) {
             logWarn("[array_sort] Invalid script index %d\n", RValue_toInt32(args[1]));
             return RValue_makeUndefined();
         }
@@ -7451,9 +7457,23 @@ static RValue builtin_array_sort(MAYBE_UNUSED VMContext* ctx, RValue* args, int3
     repeat(len, i) { tmp[i] = data[i]; tmp[i].ownsReference = false; }
 
     if (useCallback) {
+        // qsort has no context argument. Save the previous comparator state so an array_sort
+        // called from inside the callback cannot overwrite the outer sort's VM context.
+        VMContext* savedCtx = g_arraySortCtx;
+        int32_t savedCodeIndex = g_arraySortCodeIndex;
+        Instance* savedSelf = g_arraySortSelf;
+        BuiltinFunc savedBuiltin = g_arraySortBuiltin;
+
         g_arraySortCtx = ctx;
+        g_arraySortCodeIndex = sortCodeIndex;
+        g_arraySortSelf = sortSelf;
+        g_arraySortBuiltin = sortBuiltin;
         qsort(tmp, (size_t) len, sizeof(RValue), arraySortCompareCustom);
-        g_arraySortCtx = nullptr;
+
+        g_arraySortCtx = savedCtx;
+        g_arraySortCodeIndex = savedCodeIndex;
+        g_arraySortSelf = savedSelf;
+        g_arraySortBuiltin = savedBuiltin;
     } else {
         qsort(tmp, (size_t) len, sizeof(RValue), compare);
     }
@@ -19598,7 +19618,11 @@ typedef struct {
 } JsonReviver;
 
 static RValue jsonReviverCall(JsonReviver* reviver, const char* key, RValue value) {
-    assert(reviver->ctx->stack.top + 2 <= VM_STACK_SIZE);
+    if (reviver->ctx->stack.top < 0 || reviver->ctx->stack.top > VM_STACK_SIZE - 2) {
+        logError("VM: JSON reviver operand stack overflow (top=%d, capacity=%d)\n",
+            reviver->ctx->stack.top, VM_STACK_SIZE);
+        abort();
+    }
     const int32_t savedTop = reviver->ctx->stack.top;
     RValue* callArgs = &reviver->ctx->stack.slots[savedTop];
     reviver->ctx->stack.top += 2;

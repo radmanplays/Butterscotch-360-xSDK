@@ -2,9 +2,9 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, xbox360]
   pull_request:
-    branches: [main]
+    branches: [main, xbox360]
 
 jobs:
   butterscotch-linux-x86_64:
@@ -31,10 +31,13 @@ jobs:
           key: ccache-tests-linux-x86_64
 
       - name: Configure
-        run: cmake -B build -G Ninja -DBACKEND=glfw3 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache "-DBUTTERSCOTCH_COMMIT_HASH=${{ steps.commit-info.outputs.hash }}" "-DBUTTERSCOTCH_COMMIT_DATE=${{ steps.commit-info.outputs.date }}"
+        run: cmake -B build -G Ninja -DBACKEND=glfw3 -DCMAKE_BUILD_TYPE=Release -DENABLE_VM_SELFTESTS=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache "-DBUTTERSCOTCH_COMMIT_HASH=${{ steps.commit-info.outputs.hash }}" "-DBUTTERSCOTCH_COMMIT_DATE=${{ steps.commit-info.outputs.date }}"
 
       - name: Build Butterscotch
         run: cmake --build build
+
+      - name: Run VM regression self-tests
+        run: ./build/butterscotch --selftest-vm-locals
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4

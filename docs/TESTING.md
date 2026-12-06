@@ -634,3 +634,26 @@ synthetic capture self-test and passed it, and an earlier diagnostic Xenia run r
 but neither is evidence that the actual scenes are fixed. No physical Xbox 360 was available. All
 rendering/performance claims above are limited to build, host VM and Xenia synthetic self-test
 verification unless explicitly labelled otherwise.
+
+
+## Issue #1: Muffet and dying-Undyne surface-capture regression
+
+Issue [#1](https://github.com/radmanplays/Butterscotch-360-xSDK/issues/1) remains open until both
+real scenes below have been exercised on the same candidate XEX. The deterministic capture
+self-test is useful coverage of allocation, crop bounds, page contents and state restoration, but
+it does not reproduce the games' complete draw-call sequences.
+
+Before recording a pass, capture the XEX commit and SHA-256, game/data.win version, console or
+emulator build, and the test result. Use the same settings and scene progression for the
+before/after comparison.
+
+| Scene | Required verification |
+|---|---|
+| Undertale — Muffet pet stage | Reach the pet stage; trigger the surface-backed sprite/capture effect; confirm the captured image is complete, correctly oriented and stable across repeated frames. |
+| Undertale — dying Undyne | Reach the dying sequence; confirm each surface-backed effect renders without stale rows, tiled corruption, flicker or unexpected frame-rate collapse. |
+| After each scene | Continue gameplay, leave/re-enter the room where possible, and confirm dynamic texture pages are released/reused without corrupting later draws. |
+
+Record separate outcomes for physical Xbox 360 and Xenia Edge. An emulator pass does not establish a
+hardware pass, and a synthetic renderer self-test does not establish either scene pass. Do not close
+Issue #1 or describe it as fixed until both scenes pass on the intended hardware; attach fresh
+captures and the tested XEX hash to the issue.

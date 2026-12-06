@@ -4,6 +4,8 @@ name: Nightly Xbox 360 build
 # The cross toolchain is large, so it is cached by pinned xSDK revision.
 
 on:
+  push:
+    branches: [xbox360]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:

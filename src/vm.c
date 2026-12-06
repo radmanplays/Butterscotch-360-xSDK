@@ -264,7 +264,10 @@ static int gmlTypeNativeSize(uint8_t gmlType) {
 }
 
 static void stackPush(VMContext* ctx, RValue val) {
-    assert(VM_STACK_SIZE > ctx->stack.top);
+    if (ctx->stack.top < 0 || ctx->stack.top >= VM_STACK_SIZE) {
+        logError("VM: operand stack overflow (top=%d, capacity=%d)\n", ctx->stack.top, VM_STACK_SIZE);
+        abort();
+    }
 #ifdef ENABLE_VM_TRACING
     if (shouldTraceStack(ctx)) {
         char* valStr = RValue_toStringTyped(val);
@@ -297,7 +300,11 @@ static void logStackPopTrace(VMContext* ctx, RValue val) {
 #endif
 
 static inline RValue stackPop(VMContext* ctx) {
-    assert(ctx->stack.top > 0);
+    if (ctx->stack.top <= 0 || ctx->stack.top > VM_STACK_SIZE) {
+        logError("VM: operand stack underflow or invalid depth (top=%d, capacity=%d)\n",
+            ctx->stack.top, VM_STACK_SIZE);
+        abort();
+    }
 #ifdef ENABLE_VM_TRACING
     RValue val = ctx->stack.slots[--ctx->stack.top];
     logStackPopTrace(ctx, val);
@@ -315,7 +322,11 @@ static inline int32_t stackPopInt32(VMContext* ctx) {
 #if IS_WAD17_OR_HIGHER_ENABLED
 
 static RValue* stackPeek(VMContext* ctx) {
-    assert(ctx->stack.top > 0);
+    if (ctx->stack.top <= 0 || ctx->stack.top > VM_STACK_SIZE) {
+        logError("VM: operand stack underflow or invalid depth (top=%d, capacity=%d)\n",
+            ctx->stack.top, VM_STACK_SIZE);
+        abort();
+    }
     return &ctx->stack.slots[ctx->stack.top - 1];
 }
 
