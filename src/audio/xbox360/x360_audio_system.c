@@ -716,9 +716,10 @@ static uint32_t x360FeederEntry(void *context) {
     for (;;) {
         float *frame = NULL;
         const NTSTATUS status = xsdk_audio_next_frame(X360_AUDIO_FEED_WAIT_MS, &frame);
+        if (__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) break;
         if (status == STATUS_IO_TIMEOUT) continue;
         if (!NT_SUCCESS(status)) break; // closed
-        if (a->stop) break;
+        if (__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) break;
         x360MixFrame(a, frame);
         xsdk_audio_queue_frame();
     }
@@ -760,14 +761,19 @@ static void x360Destroy(AudioSystem *audio) {
     X360AudioSystem *a = (X360AudioSystem *)audio;
 
     if (a->opened) {
-        a->stop = true;
+        __atomic_store_n(&a->stop, true, __ATOMIC_RELEASE);
         const NTSTATUS closed = xsdk_audio_close(); // wakes the feeder out of xsdk_audio_next_frame
         if (!NT_SUCCESS(closed)) logWarn("X360 audio: xsdk_audio_close failed: 0x%08X\n", (unsigned)closed);
         if (a->feeder != 0) {
             const int64_t timeout = -50000000; // 5 s, relative
             const NTSTATUS joined = NtWaitForSingleObjectEx(a->feeder, USER_MODE, 0, &timeout);
-            if (joined != STATUS_SUCCESS)
-                logWarn("X360 audio: the feeder thread did not end: 0x%08X\n", (unsigned)joined);
+            if (joined != STATUS_SUCCESS) {
+                // The feeder may still be reading mixer, decoder and stream buffers. Leak the
+                // backend rather than closing its handle or freeing memory that the thread uses.
+                logWarn("X360 audio: feeder did not exit (0x%08X); retaining backend to avoid use-after-free\n",
+                    (unsigned)joined);
+                return;
+            }
             NtClose(a->feeder);
             a->feeder = 0;
         }
