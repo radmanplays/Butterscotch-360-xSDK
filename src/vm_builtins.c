@@ -7372,7 +7372,7 @@ static BuiltinFunc g_arraySortBuiltin;
 
 static int arraySortCompareCustom(const void* a, const void* b) {
     if (g_arraySortCtx->stack.top < 0 || g_arraySortCtx->stack.top > VM_STACK_SIZE - 2) {
-        logError("VM: array_sort callback operand stack overflow (top=%d, capacity=%d)\\n",
+        logError("VM: array_sort callback operand stack overflow (top=%d, capacity=%d)\n",
             g_arraySortCtx->stack.top, VM_STACK_SIZE);
         abort();
     }
@@ -19619,7 +19619,7 @@ typedef struct {
 
 static RValue jsonReviverCall(JsonReviver* reviver, const char* key, RValue value) {
     if (reviver->ctx->stack.top < 0 || reviver->ctx->stack.top > VM_STACK_SIZE - 2) {
-        logError("VM: JSON reviver operand stack overflow (top=%d, capacity=%d)\\n",
+        logError("VM: JSON reviver operand stack overflow (top=%d, capacity=%d)\n",
             reviver->ctx->stack.top, VM_STACK_SIZE);
         abort();
     }
