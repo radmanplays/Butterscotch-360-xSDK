@@ -2973,11 +2973,12 @@ static int32_t x360AllocTpagSlot(X360Renderer *r) {
     return (int32_t)index;
 }
 
-// Captures the top-left aligned part of a bound eDRAM surface into a tiled dynamic page with a
-// GPU resolve. The resolve copies the source region into the page at the same coordinates, so the
-// TPAG crops the requested rectangle with sourceX/sourceY. This is the path the old port proved on
-// hardware for the Muffet and Undying Undyne screen effects; it avoids the slow CPU readback and
-// re-upload and cannot invert or re-pitch the captured rows.
+// Attempts to capture the top-left aligned part of a bound eDRAM surface into a tiled dynamic page
+// with a GPU resolve. The resolve copies the source region into the page at the same coordinates,
+// so the TPAG crops the requested rectangle with sourceX/sourceY. The destination uses the xSDK
+// corner-base layout required by Xenos resolves. Synthetic capture tests cover the renderer plumbing,
+// but Muffet's pet stage and dying Undyne have not yet been verified in-game on this fork; keep the
+// CPU fallback available whenever the resolve constraints are not met.
 static bool x360ResolveSurfaceRegion(X360Renderer *r, int32_t surfaceID, X360Surface *s,
     int32_t x, int32_t y, int32_t w, int32_t h, uint32_t *outPageIndex,
     int32_t *outPageW, int32_t *outPageH)
@@ -3023,6 +3024,7 @@ static bool x360ResolveSurfaceRegion(X360Renderer *r, int32_t surfaceID, X360Sur
             (unsigned)status);
         return false;
     }
+    xsdk_texture_base_at_corner(&page->texture);
 
     // Do not let the capture clear the surface it is reading. The resolve undoes the target, so
     // put the surface back exactly as the room had it before returning to the caller.
