@@ -1,6 +1,9 @@
 # Porting Status
 
-**Last updated:** 2026-12-05 (VM local-slot regression, capture bounds and opt-in profiling). A clean
+**Last updated:** 2026-12-07 (view-surface ghosting fix prepared; physical-console retest pending).
+
+**2026-12-07 view-surface ghosting:** `Runner_drawViews()` now clears a view-backed surface every frame, even when `drawBackgroundColor` is false. The previous conditional allowed persistent surface pixels from the prior frame to remain visible behind moving objects. This mirrors the earlier upstream ghosting fix in commit `82bbf0f` (`Clear the surface on draw if we are using it as a view`). The change is source-reviewed only; no Xbox 360 build, Xenia scene run, or physical-console retest was available during this update. Ask the hardware tester to repeat the Muffet scene and confirm both surface creation and moving-object trails.
+ A clean
 Release build of the full engine produces SHA-256
 `4853d66637ce8a42176faaea448d658af47a098b647b48a71534a56fbd128b14`. Native AArch64 Xenia Edge,
 with local configuration and patches, previously booted Undertale, Deltarune and Pizza Tower; during

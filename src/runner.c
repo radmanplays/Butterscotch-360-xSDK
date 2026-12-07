@@ -1420,8 +1420,10 @@ void Runner_drawViews(Runner* runner, int32_t gameW, int32_t gameH, bool debugSh
                 Runner_surfaceSetTarget(runner, view->surfaceId);
                 if (renderer->vtable->clearDepth) renderer->vtable->clearDepth(renderer, 1.0f);
 
-                if (runner->drawBackgroundColor)
-                    renderer->vtable->clearScreen(renderer, runner->currentRoom->backgroundColor, 1.0f);
+                // View surfaces are persistent render targets, so clear them on every frame.
+                // Conditioning this on drawBackgroundColor leaves the previous frame's pixels
+                // behind when the room disables background drawing (visible as trails on Xenos).
+                renderer->vtable->clearScreen(renderer, runner->currentRoom->backgroundColor, 1.0f);
 
                 runner->viewCurrent = (int32_t) vi;
                 runner->renderer->cameraCurrent = runner->views[runner->viewCurrent].cameraId;

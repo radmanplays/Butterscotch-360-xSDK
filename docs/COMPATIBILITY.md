@@ -6,7 +6,10 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-12-05 (branch tip `9f1907e` plus uncommitted Issue #1 fixes). Native AArch64
+Last updated: 2026-12-07 (view-surface ghosting fix prepared; physical-console retest pending).
+
+**2026-12-07 view-surface ghosting patch:** `Runner_drawViews()` now clears each view-backed surface on every frame, independent of `drawBackgroundColor`, matching the earlier upstream ghosting correction (`82bbf0f`). This is a source-level fix only. Build, Xenia scene, and physical-console verification are pending; the Muffet scene is the requested hardware regression target.
+ Native AArch64
 Xenia Edge, with local patches/config, previously booted Undertale, Deltarune and Pizza Tower; the
 local Xenia Edge build now fails before presentation (`no guest frame presented in 2000 watchdog
 ticks`; some earlier runs also ended in SIGSEGV) even for an older XEX. A fresh clean-build run
