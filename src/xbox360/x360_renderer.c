@@ -3300,14 +3300,16 @@ static int32_t x360CreateSurface(Renderer *renderer, int32_t width, int32_t heig
         return -1;
     }
 
-    // Reuse the lowest free slot, as GLRenderer does, so a title that creates and frees surfaces
-    // in a loop does not grow the array without bound.
-    uint32_t id = 0;
-    while (id < r->surfaceCount && r->surfaces[id].exists) id++;
-    if (id == r->surfaceCount) {
-        x360EnsureSurfaceCapacity(r, id + 1);
-        r->surfaceCount = id + 1;
+    // GameMaker surface IDs are monotonic: surface_free() invalidates an ID permanently,
+    // and a later surface_create() must return a new one. Reusing a freed ID can make cached
+    // surface references point at a different resource (upstream Butterscotch PR #557).
+    if (r->surfaceCount == UINT32_MAX) {
+        logWarn("X360: surface ID space exhausted\n");
+        return -1;
     }
+    const uint32_t id = r->surfaceCount;
+    x360EnsureSurfaceCapacity(r, id + 1);
+    r->surfaceCount = id + 1;
 
     X360Surface *s = &r->surfaces[id];
     memset(s, 0, sizeof(*s));
