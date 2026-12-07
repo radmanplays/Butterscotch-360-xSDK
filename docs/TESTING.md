@@ -657,3 +657,24 @@ Record separate outcomes for physical Xbox 360 and Xenia Edge. An emulator pass 
 hardware pass, and a synthetic renderer self-test does not establish either scene pass. Do not close
 Issue #1 or describe it as fixed until both scenes pass on the intended hardware; attach fresh
 captures and the tested XEX hash to the issue.
+
+
+## Xbox 360 surface regression fixture
+
+A minimal GameMaker: Studio 1.4 / WAD16 fixture is in
+`tests/xbox360_surface_regression/`. It creates a 320x240 user surface, clears and
+redraws it each frame, moves one object inside the surface and another in the
+application surface, and draws four corner markers plus distinct screen-edge
+sentinels. Build the fixture as a small Windows `data.win` and place it beside
+the diagnostic `butterscotch.xex`; the fixture README contains the exact setup
+and expected output.
+
+The **Xbox 360 surface regression build** workflow cross-compiles a Debug XEX
+with `ENABLE_X360_SELFTESTS=ON`, packages the fixture sources, and uploads the
+result. It does not claim emulator or hardware success: Xenia is not configured
+on the hosted runner, and the fixture's `data.win` must be built with
+GameMaker. Run the artifact in Xenia or on an Xbox 360 and retain the complete
+screen capture and `butterscotch.log`.
+
+The Xenos capture self-test also checks that a freed surface ID is never reused,
+matching GameMaker's surface-ID semantics and upstream Butterscotch PR #557.

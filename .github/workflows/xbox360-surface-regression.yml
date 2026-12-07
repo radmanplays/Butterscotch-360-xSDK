@@ -1,0 +1,94 @@
+name: Xbox 360 surface regression build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [diagnostics/surface-regression]
+  pull_request:
+    branches: [xbox360]
+    paths:
+      - ".github/workflows/xbox360-surface-regression.yml"
+      - "src/xbox360/**"
+      - "tests/xbox360_surface_regression/**"
+      - "CMakeLists.txt"
+      - "tools/xbox360/**"
+      - "deps/xsdk.rev"
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic-xex:
+    name: Build diagnostic XEX
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out Butterscotch
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex texinfo m4 libgmp-dev \
+            libmpfr-dev libmpc-dev zlib1g-dev libzstd-dev \
+            cmake ninja-build python3 python3-pip git curl xz-utils \
+            glslang-tools
+
+      - name: Check out pinned xSDK
+        env:
+          XSDK_ROOT: ${{ runner.temp }}/xsdk
+          XSDK_REV: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
+        run: |
+          git clone https://github.com/xenosworks/xsdk "$XSDK_ROOT"
+          git -C "$XSDK_ROOT" checkout "$XSDK_REV"
+
+      - name: Build the xSDK PowerPC toolchain
+        env:
+          XSDK_ROOT: ${{ runner.temp }}/xsdk
+          PREFIX: ${{ runner.temp }}/xsdk-gcc
+          WORK: ${{ runner.temp }}/xsdk-gcc-work
+          JOBS: "2"
+        run: |
+          bash "$XSDK_ROOT/tools/toolchain/build.sh"
+
+      - name: Build xSDK libraries and host shader compiler
+        env:
+          XSDK_ROOT: ${{ runner.temp }}/xsdk
+          TOOLCHAIN: ${{ runner.temp }}/xsdk-gcc/bin/powerpc-xsdk-elf-
+        run: |
+          make -C "$XSDK_ROOT" -j2 build/libxsdk.a build/host/libxsc.so
+
+      - name: Configure diagnostic engine
+        env:
+          XSDK_ROOT: ${{ runner.temp }}/xsdk
+          XSDK_TOOLCHAIN: ${{ runner.temp }}/xsdk-gcc
+        run: |
+          cmake -S . -B build-xbox360 -G Ninja \
+            -DPLATFORM=xbox360 \
+            -DBUTTERSCOTCH_XBOX360_ENGINE=ON \
+            -DENABLE_XBOX360_RENDERER=ON \
+            -DENABLE_X360_SELFTESTS=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$XSDK_ROOT/cmake/xsdk.cmake" \
+            -DXSDK_TOOLCHAIN="$XSDK_TOOLCHAIN" \
+            -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build diagnostic XEX
+        run: cmake --build build-xbox360 --parallel 2
+
+      - name: Package diagnostic build and fixture
+        run: |
+          tools/xbox360/package.sh build-xbox360 dist/xbox360-surface-regression
+          mkdir -p dist/xbox360-surface-regression/test-game
+          cp tests/xbox360_surface_regression/*.gml tests/xbox360_surface_regression/README.md \
+            dist/xbox360-surface-regression/test-game/
+          sha256sum dist/xbox360-surface-regression/butterscotch.xex \
+            | tee dist/xbox360-surface-regression/butterscotch.xex.sha256
+
+      - name: Upload diagnostic package
+        uses: actions/upload-artifact@v4
+        with:
+          name: xbox360-surface-regression
+          path: dist/xbox360-surface-regression/
+          if-no-files-found: error
+          retention-days: 14
