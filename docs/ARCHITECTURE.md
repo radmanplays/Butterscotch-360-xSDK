@@ -342,6 +342,7 @@ This list must stay small and reviewed. Each entry names the file, the change an
 | `src/platformdefs.h` | Add `XBOX360` to `enum GraphicsAPI`. | Select the native renderer. | Applied (no selector yet) |
 | `src/loop.c` | Create `X360Renderer` (`ENABLE_XBOX360_RENDERER`), create `X360AudioSystem` (`USE_XBOX360_AUDIO`). | Shared loop must know the backend (D-004). | Applied |
 | `src/loop.c` | Exclude `PLATFORM_XBOX360` from the POSIX crash-signal handler (`sigaction` is not provided by newlib/xSDK). | The console kernel owns fatal-error handling; the code would not link/behave as on desktop. | Applied |
+| `src/runner.c` | Clear a view-backed surface on every frame, even when room background drawing is disabled. | View targets persist across frames; stale pixels produce trails. Mirrors the earlier upstream ghosting fix `82bbf0f`. | Applied; hardware retest pending |
 
 The platform layer itself is new code: `src/xbox360/main.c`, `platform.c`, `log.c`,
 `x360_input.c`, `x360_input.h`, `x360_platform.h`, `x360_renderer.{h,c}`, `shaders/*`.
