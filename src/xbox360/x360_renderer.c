@@ -2237,6 +2237,17 @@ static void x360RunCaptureSelfTest(X360Renderer *r) {
     } \
 } while (0)
 
+    // GameMaker never reuses a surface ID after surface_free(). Keep this as a runtime
+    // regression check so stale cached references cannot silently alias a new surface.
+    const int32_t retiredSurfaceId = x360CreateSurface(&r->base, 32, 32);
+    CT_CHECK(retiredSurfaceId >= 0, "surface ID test allocation failed");
+    if (retiredSurfaceId >= 0) {
+        x360SurfaceFree(&r->base, retiredSurfaceId);
+        const int32_t replacementSurfaceId = x360CreateSurface(&r->base, 32, 32);
+        CT_CHECK(replacementSurfaceId > retiredSurfaceId, "surface ID was reused after surface_free");
+        if (replacementSurfaceId >= 0) x360SurfaceFree(&r->base, replacementSurfaceId);
+    }
+
     x360FlushBatch(r);
     r->base.currentShader = -1;
     r->alphaTestEnable = false;
