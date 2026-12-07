@@ -55,6 +55,7 @@ jobs:
       - name: Build xSDK libraries and host shader compiler
         env:
           XSDK_ROOT: ${{ runner.temp }}/xsdk
+          TOOLCHAIN: ${{ runner.temp }}/xsdk-gcc/bin/powerpc-xsdk-elf-
         run: |
           make -C "$XSDK_ROOT" -j2 build/libxsdk.a build/host/libxsc.so
 
