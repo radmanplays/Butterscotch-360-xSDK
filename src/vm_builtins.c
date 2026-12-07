@@ -9937,6 +9937,18 @@ static RValue builtin_window_set_fullscreen(VMContext* ctx, RValue* args, MAYBE_
     return RValue_makeUndefined();
 }
 
+#ifdef PLATFORM_XBOX360
+// The Xbox 360 has no window decorations and always presents fullscreen.
+// Keep the GML builtin callable without pretending that a window mode changed.
+static RValue builtin_window_enable_borderless_fullscreen(
+    MAYBE_UNUSED VMContext* ctx,
+    MAYBE_UNUSED RValue* args,
+    MAYBE_UNUSED int32_t argCount
+) {
+    return RValue_makeUndefined();
+}
+#endif
+
 static RValue builtin_window_get_width(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     Runner* runner = ctx->runner;
     if (runner != nullptr && runner->getWindowSize != nullptr) {
@@ -25353,6 +25365,9 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     // Window
     VM_registerBuiltin(ctx, "window_get_fullscreen", builtin_window_get_fullscreen);
     VM_registerBuiltin(ctx, "window_set_fullscreen", builtin_window_set_fullscreen);
+#ifdef PLATFORM_XBOX360
+    VM_registerBuiltin(ctx, "window_enable_borderless_fullscreen", builtin_window_enable_borderless_fullscreen);
+#endif
     VM_registerBuiltin(ctx, "window_set_caption", builtin_window_set_caption);
     VM_registerBuiltin(ctx, "window_get_caption", builtin_window_get_caption);
     VM_registerBuiltin(ctx, "window_get_width", builtin_window_get_width);
