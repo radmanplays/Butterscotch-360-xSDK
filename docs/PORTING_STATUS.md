@@ -1,6 +1,8 @@
 # Porting Status
 
-**Last updated:** 2026-12-07 (view-surface ghosting fix prepared; physical-console retest pending).
+**Last updated:** 2026-12-07 (view-surface and application-surface exterior ghosting fixes prepared; physical-console retest pending).
+**2026-12-07 application-surface exterior trails:** `x360EndFrameEnd()` now clears the full host framebuffer before blitting the application surface when automatic application-surface presentation is active. The app surface only covers the letterboxed game rectangle; clearing the host target prevents previous-frame pixels from persisting outside it. Build and hardware retest pending.
+
 
 **2026-12-07 view-surface ghosting:** `Runner_drawViews()` now clears a view-backed surface every frame, even when `drawBackgroundColor` is false. The previous conditional allowed persistent surface pixels from the prior frame to remain visible behind moving objects. This mirrors the earlier upstream ghosting fix in commit `82bbf0f` (`Clear the surface on draw if we are using it as a view`). The change is source-reviewed only; no Xbox 360 build, Xenia scene run, or physical-console retest was available during this update. Ask the hardware tester to repeat the Muffet scene and confirm both surface creation and moving-object trails.
  A clean
