@@ -6,7 +6,9 @@ at every milestone. A feature is never marked working because it compiles.
 **Verification levels:** `none` → `cross-compiled` → `emulator` → `console`.
 "Aspired" means the code path exists but no game has exercised it.
 
-Last updated: 2026-12-07 (view-surface ghosting fix prepared; physical-console retest pending).
+Last updated: 2026-12-07 (view-surface and application-surface exterior ghosting fixes prepared; physical-console retest pending).
+**2026-12-07 application-surface exterior trails:** clear the full host framebuffer before the automatic application-surface blit, since the blit covers only the letterboxed game rectangle. Build and physical-console retest pending.
+
 
 **2026-12-07 view-surface ghosting patch:** `Runner_drawViews()` now clears each view-backed surface on every frame, independent of `drawBackgroundColor`, matching the earlier upstream ghosting correction (`82bbf0f`). This is a source-level fix only. Build, Xenia scene, and physical-console verification are pending; the Muffet scene is the requested hardware regression target.
  Native AArch64

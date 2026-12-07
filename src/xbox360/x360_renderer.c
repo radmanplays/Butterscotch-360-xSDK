@@ -1636,8 +1636,17 @@ static void x360EndFrameEnd(Renderer *renderer) {
     // the wrong region; put the host framebuffer back. (Well-behaved GML resets its target.)
     X360Renderer *r = (X360Renderer *)renderer;
     if (r->boundSurface >= 0) x360BindHostTarget(r);
-    // A title using a real application surface needs it blitted to the screen. The blit is a
-    // no-op when no surface exists, so the direct-to-backbuffer path is untouched.
+    // A title using a real application surface needs it blitted to the screen. Clear the
+    // host framebuffer first: the application surface only covers the letterboxed game rectangle,
+    // so without this clear pixels from the previous frame remain in the surrounding area.
+    Runner *runner = r->base.runner;
+    const bool presentAppSurface = runner == NULL ||
+        (runner->usingAppSurface && runner->appSurfaceAutoDraw);
+    if (r->appSurfaceId >= 0 && presentAppSurface) {
+        xsdk_gpu_set_viewport(0.0f, 0.0f, (float)r->frameW, (float)r->frameH, 0.0f, 1.0f);
+        xsdk_gpu_set_scissor(0, 0, (uint32_t)r->frameW, (uint32_t)r->frameH);
+        x360DrawFullTargetQuad(r, X360_EDRAM_CLEAR_ARGB, 0.0f);
+    }
     x360BlitApplicationSurface(r);
     // Resolve/present happens in platformSwapBuffers() after GUI drawing.
 }
