@@ -2595,9 +2595,34 @@ static void x360InitSurfaceStorage(X360Renderer *r, X360Surface *s) {
     const NTSTATUS status = xsdk_texture_create(
         &s->texture, XSDK_FORMAT_R8G8B8A8, s->targetWidth, s->targetHeight, 1, true);
     s->textureReady = NT_SUCCESS(status);
-    if (!s->textureReady)
+    if (!s->textureReady) {
         logWarn("X360: surface texture %ux%u creation failed: 0x%08X\n",
             (unsigned)s->targetWidth, (unsigned)s->targetHeight, (unsigned)status);
+    } else {
+        // Surface textures are sampled before and after target switches. Give the complete
+        // padded allocation a deterministic transparent-black value, not just the logical
+        // GML rectangle, so unwritten edge texels cannot bleed into linear samples.
+        xsdk_texture_base_at_corner(&s->texture);
+        const uint64_t rowBytes64 = (uint64_t)s->targetWidth * 4u;
+        if (rowBytes64 <= UINT32_MAX && rowBytes64 <= (uint64_t)((size_t)-1)) {
+            const uint32_t rowBytes = (uint32_t)rowBytes64;
+            uint8_t *zeroRow = (uint8_t *)safeCalloc(1, rowBytes);
+            if (zeroRow != NULL) {
+                for (uint32_t y = 0; y < s->targetHeight; y++)
+                    xsdk_texture_upload_rows(&s->texture, 0, y, 1, zeroRow, rowBytes);
+                xsdk_gpu_invalidate(s->texture.address, s->texture.size_bytes);
+                free(zeroRow);
+            } else {
+                logWarn("X360: could not initialise surface texture padding\n");
+                xsdk_texture_free(&s->texture);
+                s->textureReady = false;
+            }
+        } else {
+            logWarn("X360: surface texture row size is too large to initialise\n");
+            xsdk_texture_free(&s->texture);
+            s->textureReady = false;
+        }
+    }
 
     const uint32_t tiles = xsdk_gpu_target_tiles(s->targetWidth, s->targetHeight);
     const uint32_t tile = x360AllocTiles(r, tiles);
@@ -2699,6 +2724,23 @@ static void x360RestoreViewProjection(X360Renderer *r) {
 // Resolves the bound surface's region into its texture and leaves no surface bound. The resolve
 // drops the shaders and texture slot 0 and undoes the target, so the caller must set them again
 // before drawing.
+static void x360UnbindSurfaceResolveSamplers(X360Renderer *r) {
+    if (!r->whiteTextureReady) return;
+
+    // Ral-sei's D3D9 backend unbinds the resolve destination before Resolve().
+    // On Xenos, replace every fetch register this renderer may have left bound
+    // with the white texture. The next draw rebinds its GameMaker textures.
+    xsdk_gpu_set_texture(X360_FRAG_SAMPLER_0_0, &r->whiteTexture, &r->samplerState);
+    for (uint32_t shaderIndex = 0; r->gmShaders != NULL && shaderIndex < r->gmShaderCount; shaderIndex++) {
+        X360GmShader *shader = &r->gmShaders[shaderIndex];
+        if (shader->samplers == NULL) continue;
+        for (uint32_t samplerIndex = 0; samplerIndex < shader->samplerCount; samplerIndex++) {
+            xsdk_gpu_set_texture(shader->samplers[samplerIndex].fetchRegister,
+                &r->whiteTexture, &r->samplerState);
+        }
+    }
+}
+
 static void x360ResolveBoundSurface(X360Renderer *r) {
     if (r->boundSurface < 0) return;
     X360Surface *s = x360SurfaceAt(r, r->boundSurface);
@@ -2706,11 +2748,15 @@ static void x360ResolveBoundSurface(X360Renderer *r) {
     if (s == NULL || !s->hasRegion || !s->textureReady) return;
     if (!r->frameActive || !r->shadersReady) return;
 
-    // Clear neither colour (the surface keeps its contents) nor depth (it is the host's).
+    // Drain queued geometry and remove the resolve texture from all known sampler slots
+    // before reading the eDRAM target into it. Neither colour nor depth is cleared.
+    x360FlushBatch(r);
+    x360UnbindSurfaceResolveSamplers(r);
     const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     xsdk_gpu_set_resolve_clears(false, false);
     xsdk_gpu_resolve_target(0, &s->texture, zero);
     xsdk_gpu_set_resolve_clears(true, true);
+    r->boundShader = -2;
 }
 
 // Makes the host framebuffer the target again, resolving any bound surface first.
@@ -2770,11 +2816,23 @@ static bool x360BindSurfaceTarget(X360Renderer *r, int32_t surfaceID, X360Surfac
     renderer->CPortX = 0; renderer->CPortY = 0;
     renderer->CPortW = (int32_t)s->width; renderer->CPortH = (int32_t)s->height;
 
-    // Clear after the surface's own viewport and scissor are installed. When this ran before them
-    // the quad was rasterised with the host framebuffer's rectangle, so stale texels outside that
-    // rectangle were never overwritten and showed through as trails on real hardware.
+    // Resolve reads back the complete padded targetWidth x targetHeight allocation.
+    // Clear that whole allocation before the first draw; otherwise stale edge tiles/rows can
+    // be resolved and sampled as coloured strips. Restore the logical GML port afterwards.
     if (!s->regionCleared) {
+        xsdk_gpu_set_viewport(0.0f, 0.0f, (float)s->targetWidth, (float)s->targetHeight, 0.0f, 1.0f);
+        xsdk_gpu_set_scissor(0, 0, s->targetWidth, s->targetHeight);
+        const bool savedWriteR = r->colorWriteR;
+        const bool savedWriteG = r->colorWriteG;
+        const bool savedWriteB = r->colorWriteB;
+        const bool savedWriteA = r->colorWriteA;
+        r->colorWriteR = r->colorWriteG = r->colorWriteB = r->colorWriteA = true;
         x360DrawFullTargetQuad(r, 0x000000, 0.0f);
+        r->colorWriteR = savedWriteR;
+        r->colorWriteG = savedWriteG;
+        r->colorWriteB = savedWriteB;
+        r->colorWriteA = savedWriteA;
+        x360SetPort(r, 0, 0, s->width, s->height);
         s->regionCleared = true;
     }
     return true;
