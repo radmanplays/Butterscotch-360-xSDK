@@ -2,6 +2,8 @@ name: Xbox 360 surface regression build
 
 on:
   workflow_dispatch:
+  push:
+    branches: [diagnostics/surface-regression]
   pull_request:
     branches: [xbox360]
     paths:
